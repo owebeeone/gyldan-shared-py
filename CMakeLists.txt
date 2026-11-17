@@ -25,6 +25,8 @@ endif()
 install(TARGETS _native LIBRARY DESTINATION gyldan_shared RUNTIME DESTINATION gyldan_shared)
 install(DIRECTORY src/gyldan_shared/ DESTINATION gyldan_shared FILES_MATCHING PATTERN "*.py")
 option(GYLDAN_SHARED_PY_BUILD_TESTS "Build installed Python plugin tests" OFF)
+set(GYLDAN_SHARED_PY_TEST_TIMEOUT "2400" CACHE STRING
+    "Seconds allowed for installed-wheel builds and the native Python stress suite")
 if(GYLDAN_SHARED_PY_BUILD_TESTS)
     enable_testing()
     add_executable(shared_py_fixture tests/native_fixture.cpp)
@@ -34,5 +36,5 @@ if(GYLDAN_SHARED_PY_BUILD_TESTS)
         $<TARGET_FILE:shared_py_fixture> ${CMAKE_CXX_COMPILER}
         "${CMAKE_GENERATOR}" "${CMAKE_OSX_ARCHITECTURES}" "$<CONFIG>"
         "${CMAKE_GENERATOR_PLATFORM}" "${CMAKE_GENERATOR_TOOLSET}")
-    set_tests_properties(installed-shared-python PROPERTIES TIMEOUT 2400)
+    set_tests_properties(installed-shared-python PROPERTIES TIMEOUT "${GYLDAN_SHARED_PY_TEST_TIMEOUT}")
 endif()

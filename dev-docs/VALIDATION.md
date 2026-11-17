@@ -1,8 +1,103 @@
 # Validation
 
+## Core Py provider and generated objects — 18 November 2026
+
+Status: the complete installed-wheel GCI rerun is in progress. Qualification
+must not be inferred from a successful extension build or a connectivity probe.
+
+The corrected native source is frozen in an 870-file, 22-repository collection:
+`8d74f9599b25b788934eee0102cb312771428b5efefbe6cf5181ad686dfb1992`.
+The coordinating machine's reports are:
+
+- `~/.gci/runs/20261118-035129-yh6oy3ey/`: twelve Windows, WSL and macOS aliases.
+- `~/.gci/runs/20261118-035152-3z1a5r65/`: Pi filesystem profiles.
+- `~/.gci/runs/20261118-035420-pjmrer2z/`: Pi ext4 retry with GCC `-pipe`.
+- `~/.gci/runs/20261118-041820-2spdkulq/`: Mac ARM and Rosetta x86 retry with
+  an inherited worker open-file budget of 8,192.
+
+All captures have the same manifest. Both Debug and Release build real Core Py,
+object-layer and native-provider wheels and install them into isolated Python
+environments. The suite includes reusable model/query/single-parent history
+conformance, generated classes and folders, captured query/schema metadata,
+cached readings, pending snapshots, rollback, separate-process persistence,
+the generated `books.py` example and existing CLI/catalog/logging regressions.
+Typed bigint values and integer keys exceed CPython's decimal-digit conversion
+limit without modifying that process-wide guard.
+
+Completed GCI rows verified against the installed pytest reports so far:
+
+| Profile | Compiler | Debug | Release | Expected skips per configuration |
+| --- | --- | --- | --- | --- |
+| WSL x64 GCC | GCC 14.3 | 68 passed | 68 passed | 0 |
+| WSL x64 Clang | Clang 18.1 | 68 passed | 68 passed | 0 |
+| Windows 11 x64 NTFS (`win-x86`) | MSVC 19.44 | 67 passed | 67 passed | 1: native durable-directory creation |
+| Windows 10 x64 NTFS (`win-x86-magenta`) | MSVC 19.33 | 67 passed | 67 passed | 1: native durable-directory creation |
+
+The historical `win-x86` profile name selects an x64 compiler and interpreter;
+it is not a 32-bit Windows qualification. Completed profiles include all ten
+integer-boundary cases and both explicit-close lifetime cases in each preset.
+Installed interpreters for these rows are CPython 3.14.4 on WSL, 3.13.5 on
+Windows 11 and **3.14.0rc3** on Windows 10; the Windows 10 result is explicitly
+for that prerelease interpreter, not a final 3.14.0 build.
+
+Fresh installed Windows Debug checks have already passed:
+
+| Check | Result | Local evidence |
+| --- | --- | --- |
+| Generated Book objects, folders, reopen and example | 7 passed | Agent's isolated installed-wheel run |
+| Selected layer/history, two 700-step random query traces and integer boundaries | 17 passed, 47 deselected | `build/core-provider-native/python-checks/pytest.xml` |
+| Final history binding and explicit-close resource lifetime | 4 passed, 64 deselected | `build/lifetime-check/pytest.xml` |
+| Installed Core Py contracts | 30 passed | `../gyldan-core-py/build/shared-provider-regression/` |
+
+The Engine's native capture regression also built and passed. It checks pending
+snapshot immutability, rollback, selected changes and the ancestor cutoff while
+a child transaction is active. Formatting was checked with clang-format 19.1.5.
+
+The first GCI attempt exposed file retention after explicit session close on
+macOS. Connection close now revokes native handle, cursor and history payloads
+before releasing storage, and clears the Python handle cache. The regression
+retains native and generated-object/query/history facades across thirty reopen
+cycles, checks named closed-session refusals and bounds OS resource counts by
+the initial count plus eight. It does not claim a measured literal zero delta.
+The Pi's initial compilation also exhausted its system filesystem. The retry
+keeps database test files on ext4 while placing build caches elsewhere and
+avoiding temporary assembly files; it does not delete user data or change the
+source under test. Earlier failing runs are diagnostic evidence, not passes.
+
+The Mac stress workload also exceeds the shell's default 256-descriptor limit
+while a database is live. A separate 350-step seven-layer diagnostic measured
+1,054 descriptors across 27 database paths, returning from that peak to the
+original three descriptors on explicit close while 35 handles were retained,
+without garbage collection. Native publication history pins distinct mapped
+contexts, including repeated descriptors for the same physical file. The Mac
+rerun therefore gives only its GCI worker process an 8,192-descriptor budget;
+the library does not change application limits. Both Mac architectures rerun
+the exact verified frozen archive. Sharing descriptors across live historical
+contexts is a separate Shared scaling improvement and must preserve integrity
+validation for every open and mapping. Acceptance at a 256-descriptor limit
+is not claimed for this workload.
+
+### Qualification boundaries
+
+- Multi-parent handle inheritance remains explicitly unsupported by native
+  CORE-144; the suite checks the named refusal rather than pretending to run
+  the reference provider's multi-parent behavior.
+- Windows fresh catalog creation still refuses durable recursive-directory
+  creation. Prepared native UnitFiles fixtures qualify opening existing
+  databases and model operations, not production catalog creation.
+- Native journal errors preserve staging/unknown-outcome classification and
+  cleanup diagnostics. This matrix does not inject an actual UnitFiles append
+  failure and does not qualify that failure path or physical power-cut recovery.
+- The typed Core boundary accepts unrestricted Python bigint values. Legacy
+  explicit decimal `$bigint` JSON remains subject to Python's configured decimal
+  conversion guard.
+- macOS x86 uses Rosetta on Apple Silicon, not native Intel hardware.
+
+No GitHub Actions were run or checked.
+
 ## Native scripting, CLI and user documentation — 18 November 2026
 
-The new model/CLI surface passes the complete installed-wheel regression suite:
+This earlier scripting/CLI checkpoint passed its then-current regression suite:
 
 | Local environment | Configuration | Result |
 | --- | --- | --- |
@@ -24,9 +119,9 @@ seven-profile GCI matrix. The earlier matrix below qualifies only the initial
 catalog/logging source. Mac/Pi and all-profile Release execution have not been
 rerun for this model/CLI expansion. No GitHub Actions were run or checked.
 
-The scripting handle is not the complete Core Py/ObjectHandle provider. Generic
-condition-tree bindings and generated Python object/folder adapters remain
-outside this implementation. Historical reads do not restore or rewrite data.
+At that checkpoint the scripting handle did not yet implement the complete
+Core Py/ObjectHandle provider. The provider work described above supersedes
+that limitation. Historical reads do not restore or rewrite data.
 
 ## Initial catalog/logging plugin matrix — 18 November 2026
 
@@ -82,8 +177,7 @@ recursive-directory creation: `operation == "sync_folder"` and
 it. Opening existing native databases and logging are tested on Windows;
 creation succeeds on the tested Linux and macOS profiles.
 
-This qualification covers catalog administration, session ownership and logging.
-Core model handles, transactions and queries are not bound by this initial
-plugin, so no full Core model-provider conformance is claimed. Diagnostic logs
+The initial qualification covered catalog administration, session ownership and
+logging only; model/provider results are recorded separately above. Diagnostic logs
 do not request power-loss durability, and forced process termination cannot
 guarantee a drained logging queue.

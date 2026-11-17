@@ -142,6 +142,11 @@ cmake --build --preset debug --parallel 1
 ctest --preset debug
 ```
 
+On slower machines, configure `GYLDAN_SHARED_PY_TEST_TIMEOUT` to allow enough
+time for the installed-wheel build and the complete seeded native stress suite
+(for example, `-DGYLDAN_SHARED_PY_TEST_TIMEOUT=7200`). This changes only CTest's
+time budget; it does not reduce the test traces.
+
 Source builds use sibling C++ repositories or an installed `gyldan-shared`
 CMake package. Set `GYLDAN_DEPENDENCY_ROOT` / `CMAKE_PREFIX_PATH` as needed.
 Tests build real wheels, install them with `gyldan-python` into an isolated
