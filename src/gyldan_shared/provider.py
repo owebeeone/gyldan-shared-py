@@ -1,12 +1,15 @@
-"""Optional native Shared session and logging bridge.
-
-The model bridge exposes a script/CLI subset, not the complete Core Py provider.
-"""
+"""Native Shared Core Py storage sessions and logging controls."""
 
 import importlib
 import os
+from threading import RLock
+from weakref import WeakValueDictionary
 
-from gyldan_core import LoggingControl
+from gyldan_core import (
+    DatabaseIdentity, LoggingControl, NotAllowed, StorageIf,
+    TransactionOutcome, TransactionStatus,
+)
+from gyldan_core.values import _text, _uuid
 
 from . import _logging
 
@@ -52,28 +55,71 @@ class _NativeLoggingControl(LoggingControl):
         return self._extension.statistics(self._capsule)
 
 
-class NativeDatabaseSession:
+_identities = WeakValueDictionary()
+_identity_lock = RLock()
+
+
+class NativeDatabaseSession(StorageIf):
     """Own an actual Shared session; close stops logging before native teardown."""
 
     def __init__(self, extension, capsule):
         self._extension = extension
         self._capsule = capsule
+        self._pid = os.getpid()
+        self._handles = {}
         self._logging = _NativeLoggingControl(extension, extension.control(capsule))
+        key = self._core("database_identity")
+        with _identity_lock:
+            identity = _identities.get(key)
+            if identity is None:
+                identity = DatabaseIdentity()
+                _identities[key] = identity
+            self._identity = identity
+
+    def _check(self):
+        if self._pid != os.getpid():
+            raise NotAllowed("forked")
+        if self._extension.is_closed(self._capsule):
+            raise NotAllowed("storage_closed")
+
+    def _core(self, operation, *arguments):
+        self._check()
+        return self._extension.core_call(self._capsule, None, operation, arguments)
 
     def database_id(self):
+        self._check()
         return self._extension.database_id(self._capsule)
 
+    def database_identity(self):
+        self._check()
+        return self._identity
+
+    def is_read_only(self):
+        return self._core("is_read_only")
+
+    def transaction_outcome(self, handle_uuid, transaction_uuid):
+        result = self._core("transaction_outcome", _uuid(handle_uuid), _uuid(transaction_uuid))
+        return TransactionOutcome(TransactionStatus(result[0]), result[1])
+
     def get_handle(self, name="main"):
-        from .model import NativeHandle
-        return NativeHandle(self, self._extension.get_handle(self._capsule, name))
+        from .core_provider import CoreHandle
+        self._check()
+        _text(name, nonempty=True)
+        if name not in self._handles:
+            self._handles[name] = CoreHandle(self, self._extension.core_get_handle(self._capsule, name))
+        return self._handles[name]
 
     def logging_control(self):
         return self._logging
 
     def is_closed(self):
+        if self._pid != os.getpid():
+            raise NotAllowed("forked")
         return self._extension.is_closed(self._capsule)
 
     def close(self):
+        if self._pid != os.getpid():
+            raise NotAllowed("forked")
         _logging._closed(self._logging)
         self._extension.close(self._capsule)
 
@@ -161,8 +207,8 @@ def create_database(path, name, *, log_level=None, log_directory=None, segment_s
 class Catalog:
     """Folder-bound native file catalog. No memory-provider fallback.
 
-    Sessions expose ownership, logging and a native model scripting subset.
-    The full Core Py/ObjectHandle provider remains a separate surface.
+    Sessions implement Core Py StorageIf and retain the native model scripting
+    conveniences for the CLI.
     """
     def __init__(self, path):
         self.path = os.fspath(path)

@@ -5,7 +5,7 @@ build-backend = "scikit_build_core.build"
 [project]
 name = "gyldan-shared-py"
 version = "0.1.0"
-description = "Native file-backed Shared catalog and logging plugin for Gyldan Python"
+description = "Native file-backed Core-Py provider, catalog and logging for Gyldan Python"
 requires-python = ">=3.12"
 dependencies = ["gyldan-core-py>=0.1.0,<0.2"]
 
@@ -13,7 +13,8 @@ dependencies = ["gyldan-core-py>=0.1.0,<0.2"]
 gyldan-shared = "gyldan_shared.cli:main"
 
 [project.optional-dependencies]
-test = ["pytest>=8"]
+objects = ["gyldan-python>=0.1.0,<0.2"]
+test = ["pytest>=8", "gyldan-python>=0.1.0,<0.2"]
 
 [tool.scikit-build]
 cmake.version = ">=3.25"

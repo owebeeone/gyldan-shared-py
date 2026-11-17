@@ -9,11 +9,13 @@ neither discovers this plugin nor imports it automatically.
 are delegated to native Shared. Creation uses `Database<>::create`, opening uses
 `Database<>::open`, and listing uses `shared::list`. Returned sessions own the
 actual native `Storage`, with its normal process/authority/recovery semantics.
-Model algorithms remain in C++. `NativeHandle` adds a scripting subset through
-`native/model_bridge.h`: explicit transactions, concept lookup/creation,
-scalar/keyed values, record scans, committed versions and historical views.
-Python convenience helpers assemble ordinary schema/data calls; they do not
-implement persistence, validation, history or a reference database.
+Model algorithms remain in C++. Sessions implement Core Py `StorageIf` and return
+Core Py `Handle` wrappers. `core_provider.py` adapts instances, atomic builders,
+typed values, schema descriptors, captured queries, combined readings, history,
+single-parent child handles and merge through the native bridge. The wrapper
+also retains `NativeHandle`'s record-oriented scripting API through
+`native/model_bridge.h`, preserving scripts and the CLI. Python convenience
+helpers do not implement persistence, validation, query evaluation or history.
 
 Each native model capsule pairs a Core Handle with its owning connection.
 Calls reject foreign-session capsules and closed sessions. Python handles retain
@@ -29,9 +31,27 @@ commit acknowledgment, not a potentially newer live change. Historical commands
 never publish a restore. Tagged references and bigint values preserve their
 distinct kinds across JSON/Python/C++ boundaries.
 
-This subset is not a full Core Py Storage/Handle implementation, generated
-ObjectHandle adapter or condition-tree binding. Those remain separate work.
-Native folder helpers use ordinary FolderEntry inheritance and keyed references.
+The Core Py adapter converts every value with an explicit type tag; small bigint,
+null and targetless reference remain distinct. Keyed entries cross the boundary
+as ordered pairs, preserving boolean, integer, float and text key identities
+that a raw Python dictionary could collapse. Condition trees are translated to
+native query objects and evaluated by Engine. Query membership and immutable
+metadata capture one view, while returned instances retain the originating
+handle's live/pinned semantics required by Core Py.
+
+Schema descriptor graphs contain ordinary owned Core Py dataclasses. A combined
+reading includes the scalar/default or collection, reference class metadata and
+a captured version/transaction/revision token. A matching cached reading can be
+returned unchanged only after native lifecycle and view checks; changed views
+must refresh it. Committed reads and `snapshot(committed=True)` exclude staged
+transaction edits; a default snapshot captures the pending view when one exists.
+
+`gyldan.ObjectHandle` consumes those public Core Py contracts unchanged. Its YIDL
+templates produce the Python Book and inherited FolderEntry classes, while
+attribute writes and collection deltas use native transactions. Generic folder
+helpers use ordinary concept inheritance and UUID-keyed references. Native
+single-parent COW and overlay handles implement the current CORE-144 contract;
+multiple-parent lists receive a named unsupported refusal and are never truncated.
 
 The CPython module owns typed C++ objects behind named capsules. Every capsule
 has a destructor. Logging controls acquire `Storage::logging_owner()` rather

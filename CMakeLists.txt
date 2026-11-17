@@ -34,5 +34,5 @@ if(GYLDAN_SHARED_PY_BUILD_TESTS)
         $<TARGET_FILE:shared_py_fixture> ${CMAKE_CXX_COMPILER}
         "${CMAKE_GENERATOR}" "${CMAKE_OSX_ARCHITECTURES}" "$<CONFIG>"
         "${CMAKE_GENERATOR_PLATFORM}" "${CMAKE_GENERATOR_TOOLSET}")
-    set_tests_properties(installed-shared-python PROPERTIES TIMEOUT 1200)
+    set_tests_properties(installed-shared-python PROPERTIES TIMEOUT 2400)
 endif()

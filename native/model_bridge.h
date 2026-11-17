@@ -5,9 +5,16 @@ constexpr const char *handle_tag = "gyldan.shared.handle.v1";
 struct BoundHandle {
     Connection *owner;
     c::Handle value;
+    PyObject *database = nullptr;
+
+    ~BoundHandle() {
+        Py_XDECREF(database);
+    }
 };
 
 struct PythonFailure {};
+
+#include "integer_boundary.h"
 
 std::string model_text(PyObject *object) {
     Py_ssize_t size = 0;
@@ -88,11 +95,7 @@ c::Key model_key(PyObject *object) {
         return c::Key::flag(object == Py_True);
     }
     if (PyLong_Check(object)) {
-        PyOwner text(PyObject_Str(object));
-        if (!text.get()) {
-            throw PythonFailure{};
-        }
-        return c::Key::integer(c::BigInt::parse(model_text(text.get())));
+        return c::Key::integer(model_integer(object));
     }
     if (PyFloat_Check(object)) {
         return c::Key::real(PyFloat_AS_DOUBLE(object));
@@ -111,8 +114,7 @@ PyObject *model_key(const c::Key &key) {
     case c::KeyKind::real:
         return PyFloat_FromDouble(key.as_real());
     case c::KeyKind::integer: {
-        auto decimal = key.as_integer().to_string();
-        return PyLong_FromString(decimal.data(), nullptr, 10);
+        return model_integer(key.as_integer());
     }
     }
     throw std::invalid_argument("unknown key kind");
@@ -122,7 +124,7 @@ template <class Function> auto model_run(Connection &owner, Function &&action) {
     ReleasedGil released;
     std::lock_guard held(owner.mutex);
     if (!owner.storage) {
-        throw std::runtime_error("native database is closed");
+        throw c::StateError(c::StateFault::closed_handle);
     }
     return action();
 }
@@ -133,12 +135,12 @@ void destroy_handle(PyObject *capsule) {
         PyErr_Clear();
         return;
     }
-    ReleasedGil released;
     delete handle;
 }
 
-PyObject *wrap_handle(Connection &owner, c::Handle handle) {
-    auto owned = std::make_unique<BoundHandle>(BoundHandle{&owner, std::move(handle)});
+PyObject *wrap_handle(Connection &owner, c::Handle handle, PyObject *database = nullptr) {
+    auto owned = std::unique_ptr<BoundHandle>(
+        new BoundHandle{&owner, std::move(handle), Py_XNewRef(database)});
     auto *result = PyCapsule_New(owned.get(), handle_tag, destroy_handle);
     if (result) {
         static_cast<void>(owned.release());
@@ -157,8 +159,8 @@ PyObject *model_get_handle(PyObject *, PyObject *args) {
         return nullptr;
     }
     try {
-        return wrap_handle(*owner,
-                           model_run(*owner, [&] { return owner->storage->get_handle(name); }));
+        return wrap_handle(
+            *owner, model_run(*owner, [&] { return owner->storage->get_handle(name); }), database);
     } catch (...) {
         translate();
         return nullptr;
@@ -216,9 +218,14 @@ PyObject *model_call(PyObject *, PyObject *args) {
             if (PyErr_Occurred()) {
                 throw PythonFailure{};
             }
-            return wrap_handle(*owner, model_run(*owner, [&] {
-                return handle->at(c::NumericCodec::from_external<c::ChangeNumber>(change));
-            }));
+            return wrap_handle(
+                *owner,
+                model_run(*owner,
+                          [&] {
+                              return handle->at(
+                                  c::NumericCodec::from_external<c::ChangeNumber>(change));
+                          }),
+                database);
         }
         if (op == "previous") {
             const auto before = PyLong_AsUnsignedLongLong(item(0));

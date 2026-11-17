@@ -1,0 +1,326 @@
+"""Core Py and generated-object contracts against installed, persistent Shared."""
+
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+from gyldan import KeyMap, ObjectHandle, QueryKey, current, instance_id, query
+from gyldan import folders
+from gyldan_core import Handle, HandleEnum, NotAllowed, NotThere, PropertyKey, StorageIf
+from gyldan_core import PropertyType as T
+from gyldan_core import PropertyValue as V
+from gyldan_core.conformance.cases import ModelCases
+from gyldan_core.conformance.layer_cases import LayerCases
+from gyldan_core.conformance.query_cases import QueryCases
+import gyldan_shared as shared
+
+
+class TestNativeModel(ModelCases):
+    pass
+
+
+class TestNativeLayers:
+    # CORE-144 currently supports one parent. The reference-provider cases
+    # for multiple parents describe a deferred extension, not this contract.
+    test_history_validation_and_transaction_version_cutoff = (
+        LayerCases.test_history_validation_and_transaction_version_cutoff
+    )
+    test_per_layer_history_never_orders_unrelated_counters = (
+        LayerCases.test_per_layer_history_never_orders_unrelated_counters
+    )
+    test_derived_lookup_option_fallback_and_keyed_store_write = (
+        LayerCases.test_derived_lookup_option_fallback_and_keyed_store_write
+    )
+
+    def test_multiple_parents_preserve_native_unsupported_refusal(self, storage_factory):
+        root = storage_factory().get_handle("root")
+        left = root.create_handle(HandleEnum.OVERLAY)
+        right = root.create_handle(HandleEnum.OVERLAY)
+        with pytest.raises(NotAllowed, match="unsupported"):
+            left.create_handle(HandleEnum.OVERLAY, parents=(right,))
+
+
+class TestNativeQuery(QueryCases):
+    pass
+
+
+@pytest.fixture
+def library(native_catalog):
+    root, identity, _, _ = native_catalog
+    with shared.Catalog(root).open(database_id=identity) as database:
+        backend = database.get_handle("main")
+        objects = ObjectHandle(backend)
+        folders.install_folders(objects)
+
+        class Book:
+            title: str
+            pages: float
+            serial: int
+
+        with objects.transaction():
+            book = objects.define(Book)
+            folders.allow_in_folders(book)
+            book.properties["title"].default = "untitled"
+            for name, kind, shape in (
+                ("tags", "string", "list"),
+                ("ratings", "number", "map"),
+                ("misc", "unknown", "scalar"),
+                ("nullable", "null", "scalar"),
+            ):
+                book.properties[name] = objects.create(
+                    "property", name=name, property_type=kind, required=False, shape=shape
+                )
+            person = objects.create("concept", name="Person")
+            person.properties["name"] = objects.create(
+                "property", name="name", property_type="string", required=False
+            )
+        with objects.transaction():
+            book.properties["author"] = objects.create(
+                "property", name="author", property_type="concept_instance",
+                required=False, target_concept=person,
+            )
+        with objects.transaction():
+            frank = objects.create("Person", name="Frank Herbert")
+            dune = objects.create(
+                "Book", name="Dune", title="Dune", pages=412, serial=1 << 200,
+                tags=["sf", "classic"], author=frank,
+            )
+            blank = objects.create("Book")
+            shelf = objects.create("Folder", name="Reading")
+            folders.add(shelf, dune)
+        yield root, database, backend, objects, book, dune, blank, frank, shelf
+
+
+def test_generated_book_identity_inheritance_and_native_readings(library):
+    _, database, backend, objects, _, dune, blank, frank, shelf = library
+    assert isinstance(database, StorageIf) and isinstance(backend, Handle)
+    assert database.get_handle("main") is backend
+    assert database.database_identity() is backend.database_identity()
+    Book = objects.get_class("Book")
+    assert type(dune) is Book and Book.__name__ == "Book"
+    assert isinstance(dune, objects.get_class("FolderEntry"))
+    assert objects.get(instance_id(dune)) is dune
+    assert dune.author is frank and dune.serial == 1 << 200
+    assert dune.tags == ("sf", "classic") and blank.title == "untitled"
+    assert folders.entries(shelf) == (dune,)
+    assert folders.folders_of(dune) == (shelf,)
+    scalar = backend.reading(instance_id(dune), "author")
+    assert scalar.value == V(instance_id(frank), T.CONCEPT_INSTANCE)
+    assert scalar.reference.instance_id == instance_id(frank)
+    entries = backend.reading(instance_id(shelf), "entries", entries=True)
+    assert entries.entries == (
+        (QueryKey(instance_id(dune)), V(instance_id(dune), T.CONCEPT_INSTANCE)),
+    )
+    assert entries.references[QueryKey(instance_id(dune))].concept_id == (
+        backend.get_concept("Book").get_instance_id()
+    )
+
+
+def test_persistent_reopen_fixed_history_and_rollback(library):
+    root, database, backend, objects, _, dune, _, _, shelf = library
+    original = objects.get_version()
+    dune_id, shelf_id = instance_id(dune), instance_id(shelf)
+    with pytest.raises(ValueError, match="abort"), objects.transaction():
+        dune.title = "uncommitted"
+        dune.tags.append("discarded")
+        raise ValueError("abort")
+    assert dune.title == "Dune" and dune.tags == ("sf", "classic")
+    assert objects.get_version() == original
+    with objects.transaction():
+        dune.title = "Dune Messiah"
+        dune.pages = 500
+        folders.remove(shelf, dune)
+        assert current(dune).title == "Dune"
+    saved = objects.at(original)
+    assert saved.get(dune_id).title == "Dune"
+    assert folders.entries(saved.get(shelf_id))[0].title == "Dune"
+    with pytest.raises(NotAllowed), saved.transaction():
+        pass
+    assert backend.previous(dune_id).get_property("title") == V("Dune", T.STRING)
+    assert PropertyKey(dune_id, "title", None) in backend.changed_properties(
+        backend.last_change_number(dune_id)
+    )
+    identity = database.database_id()
+    database.close()
+    with shared.Catalog(root).open(database_id=identity, read_only=True) as reopened:
+        reader = ObjectHandle(reopened.get_handle("main"))
+        assert reopened.is_read_only()
+        assert reader.get(dune_id).title == "Dune Messiah"
+        assert reader.get(dune_id).serial == 1 << 200
+        assert folders.entries(reader.get(shelf_id)) == ()
+        assert reader.at(original).get(dune_id).pages == 412
+        assert reader.get(dune_id).author.name == "Frank Herbert"
+        with pytest.raises(NotAllowed), reader.transaction():
+            pass
+    source = """
+import sys
+from gyldan import ObjectHandle, folders
+from gyldan_shared import Catalog
+path, database_id, book_id, folder_id, change = sys.argv[1:]
+with Catalog(path).open(database_id=database_id, read_only=True) as database:
+    objects = ObjectHandle(database.get_handle('main'))
+    book = objects.get(book_id)
+    assert type(book) is objects.get_class('Book')
+    assert book.title == 'Dune Messiah' and book.serial == 1 << 200
+    assert objects.at(int(change)).get(book_id).title == 'Dune'
+    assert folders.entries(objects.get(folder_id)) == ()
+assert 'gyldan_testing' not in sys.modules
+"""
+    subprocess.run(
+        [sys.executable, "-I", "-c", source, str(root), identity, dune_id, shelf_id,
+         str(original.layers[0].change_number)],
+        check=True, capture_output=True, text=True, timeout=60,
+    )
+
+
+def test_typed_bigint_null_reference_and_heterogeneous_keys(library):
+    _, _, backend, objects, _, dune, _, _, _ = library
+    keys = (QueryKey(True), QueryKey(1), QueryKey(1.0), QueryKey("1"),
+            QueryKey(1 << 300), QueryKey("a\0λ"))
+    with objects.transaction():
+        dune.serial = 1  # The schema retains bigint even for a small integer.
+        dune.nullable = None
+        dune.author = None
+        dune.misc = True
+        dune.ratings = KeyMap((key, index) for index, key in enumerate(keys))
+    raw = backend.get_instance(instance_id(dune))
+    assert raw.get_property("serial") == V(1, T.BIGINT)
+    assert raw.get_property("nullable") == V(None, T.NULL)
+    assert raw.get_property("author") == V(None, T.CONCEPT_INSTANCE)
+    assert raw.get_property("nullable") != raw.get_property("author")
+    assert len(dune.ratings) == len(keys)
+    for index, key in enumerate(keys):
+        assert dune.ratings[key] == index
+        assert raw.get_keyed_property("ratings", key) == V(index, T.NUMBER)
+    q = query(type(dune))
+    assert list(q.where(q.misc == True)) == [dune]  # noqa: E712
+    assert list(q.where(q.misc == 1)) == []
+    for index, key in enumerate(keys):
+        assert list(q.where(q.ratings[key] == index)) == [dune]
+
+
+def test_native_queries_derived_classes_and_folder_graph(library):
+    _, _, backend, objects, book, dune, blank, frank, shelf = library
+    with objects.transaction():
+        novel = objects.create("concept", name="Novel")
+        novel.extends[instance_id(book)] = book
+    with objects.transaction():
+        sequel = objects.create("Novel", name="Messiah", title="Messiah", pages=256)
+        folders.add(shelf, sequel)
+    q = query(objects.get_class("Book"))
+    assert list(q.where((q.title == "Dune") & (q.pages.between(400, 500)))) == [dune]
+    assert list(q.where(q.tags.contains("classic"))) == [dune]
+    assert list(q.where(q.author == frank)) == [dune]
+    assert blank in list(q.where(q.title.missing()))
+    assert list(q.where(q.title == "untitled")) == []  # Queries do not apply defaults.
+    found = q.where(q.title == "Messiah").first()
+    assert found is sequel and type(found) is objects.get_class("Novel")
+    assert isinstance(found, objects.get_class("Book"))
+    folder_query = query(objects.get_class("Folder"))
+    assert list(folder_query.where(folder_query.entries.contains(sequel))) == [shelf]
+    assert set(instance_id(entry) for entry in folders.walk(shelf)) == {
+        instance_id(dune), instance_id(sequel)
+    }
+    concept_id = backend.get_concept("Book").get_instance_id()
+    cursor = backend.instances_of(concept_id)
+    rows = tuple(cursor)
+    before = cursor.metadata(rows[0])
+    with objects.transaction():
+        dune.pages = 600
+    assert cursor.metadata(rows[0]) == before
+    assert before.query_view.version != backend.get_version()
+
+
+def test_combined_reading_cache_view_and_transaction_revision(library):
+    _, _, backend, objects, book, dune, blank, _, _ = library
+    identity = instance_id(dune)
+    initial = backend.reading(identity, "pages")
+    assert backend.reading(identity, "pages", cached=initial) is initial
+    default = backend.reading(instance_id(blank), "title")
+    assert default.value is None and default.definition.default == V("untitled", T.STRING)
+    backend.start_transaction()
+    try:
+        pending = backend.reading(identity, "pages", cached=initial)
+        assert pending.view.transaction_uuid and pending.view != initial.view
+        assert backend.reading(identity, "pages", cached=pending) is pending
+        backend.get_instance(identity).set_property("pages", V(700, T.NUMBER))
+        changed = backend.reading(identity, "pages", cached=pending)
+        assert changed.value == V(700, T.NUMBER)
+        assert changed.view.transaction_uuid == pending.view.transaction_uuid
+        assert changed.view.revision > pending.view.revision
+        frozen_pending = backend.snapshot()
+        assert frozen_pending.is_fixed()
+        assert frozen_pending.get_instance(identity).get_property("pages") == V(700, T.NUMBER)
+        assert backend.snapshot(committed=True).get_instance(identity).get_property("pages") == (
+            V(412, T.NUMBER)
+        )
+        committed = backend.reading(identity, "pages", committed=True)
+        assert committed.value == V(412, T.NUMBER)
+    finally:
+        backend.rollback()
+    assert backend.reading(identity, "pages").value == V(412, T.NUMBER)
+    assert frozen_pending.get_instance(identity).get_property("pages") == V(700, T.NUMBER)
+    assert dune.pages == 412
+    with objects.transaction():
+        dune.pages = 800
+    latest = backend.reading(identity, "pages", cached=initial)
+    assert latest is not initial and latest.value == V(800, T.NUMBER)
+    Book = type(dune)
+    with objects.transaction():
+        book.properties["title"].default = "new default"
+    assert blank.title == "new default"
+    assert objects.get_class("Book") is Book
+    refreshed = backend.reading(instance_id(blank), "title", cached=default)
+    assert refreshed is not default
+    assert refreshed.definition.default == V("new default", T.STRING)
+
+
+def test_close_rejects_retained_handles_cursors_and_cached_values(library):
+    _, database, backend, _, _, dune, _, _, _ = library
+    identity = instance_id(dune)
+    reading = backend.reading(identity, "pages")
+    fixed = backend.snapshot()
+    cursor = backend.instances_of(backend.get_concept("Book").get_instance_id())
+    row = next(iter(cursor))
+    assert dune.pages == 412
+    database.close()
+    database.close()
+    assert backend.is_closed() and fixed.is_closed()
+    for action in (
+        backend.get_version,
+        fixed.get_version,
+        lambda: backend.reading(identity, "pages", cached=reading),
+        lambda: iter(cursor),
+        lambda: cursor.metadata(row),
+        lambda: dune.pages,
+    ):
+        with pytest.raises(NotAllowed):
+            action()
+
+
+def test_absent_native_removals_are_named_and_leave_the_transaction_usable(library):
+    _, _, backend, _, _, dune, _, _, _ = library
+    before = backend.get_version()
+    backend.start_transaction()
+    raw = backend.get_instance(instance_id(dune))
+    with pytest.raises(NotThere):
+        raw.remove_keyed_property("ratings", "absent")
+    with pytest.raises(NotThere):
+        raw.remove_property("misc")
+    assert backend.in_transaction()
+    backend.rollback()
+    assert backend.get_version() == before
+
+
+def test_books_example_uses_generated_classes_on_existing_native_catalog(native_catalog):
+    root, identity, _, _ = native_catalog
+    example = Path(__file__).resolve().parents[1] / "docs/examples/books.py"
+    result = subprocess.run(
+        [sys.executable, str(example), str(root), "--database-id", identity],
+        check=True, capture_output=True, text=True, timeout=60,
+    )
+    assert "Generated class: Book" in result.stdout
+    assert "Historical title: Dune" in result.stdout
+    assert "Current title: Dune Messiah" in result.stdout
+    assert "Folder entries: ['Dune Messiah']" in result.stdout

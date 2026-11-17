@@ -10,12 +10,13 @@ database record containing references; it is different from a filesystem directo
 - [Command-line guide](cli.md)
 - [Worked CLI examples](cli-examples.md)
 - [Complete CLI command and option reference](cli-reference.md)
-- [Complete runnable Python example](examples/books.py)
+- [Generated Book classes, queries and persistent history](examples/books.py)
+- [Record-oriented scripting example](examples/books_scripting.py)
 
 Install the `gyldan-shared-py` wheel into Python 3.12 or newer:
 
 ```sh
-python -m pip install gyldan-shared-py
+python -m pip install gyldan-shared-py gyldan-python
 gyldan-shared --help
 ```
 
@@ -24,6 +25,7 @@ build from this workspace. Run these commands from `gyldan-shared-py`:
 
 ```sh
 python -m pip install ../gyldan-core-py
+python -m pip install ../gyldan-python
 python -m pip install .
 ```
 
@@ -38,10 +40,18 @@ recursive-directory creation with `OSError`, `operation == "sync_folder"` and
 Create a new database on a supported Linux/macOS environment. Windows can open
 an existing compatible database. Merely calling `mkdir` is not a workaround.
 
-The scripting `NativeHandle` interface below is a subset of the C++ model API.
-It does not yet implement `gyldan_core.Handle` or plug into `gyldan.ObjectHandle`,
-the generated Python classes or the existing `gyldan.folders` helpers. The
-native folder helpers use the same ordinary concept/inheritance/reference model.
+`Catalog.open` and `Catalog.create` return native sessions implementing
+`gyldan_core.StorageIf`. Wrap their Core Py handles in `gyldan.ObjectHandle` to
+define concepts, obtain generated Python classes, edit object attributes and
+collections, query them and use `gyldan.folders`. The generated class source
+comes from the object layer's YIDL templates. Data, schema validation, query
+evaluation, transactions and history remain in C++ Shared/Core/Engine.
+
+The same handles retain record-oriented methods for scripts and the CLI. Their
+JSON `$ref`/`$bigint` representation is separate from the object layer's typed
+attributes. Choose the interface appropriate for the script; both read the same
+native database. Child handles support one parent, with COW or overlay semantics;
+multiple-parent handle inheritance is explicitly unsupported in this build.
 
 Use clean close/context managers. These examples make no physical power-cut
 survival claim. See [native validation](../dev-docs/VALIDATION.md) for platform

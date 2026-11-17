@@ -1,0 +1,664 @@
+"""Core Py facades over the file-backed C++ Engine.
+
+Only boundary conversion and owning Python facades live here. The native
+Engine validates model changes, captures views and evaluates the shared Query
+AST; this module never selects or imports a reference storage provider.
+"""
+
+from types import MappingProxyType
+
+from gyldan_core import (
+    AllKeysEnum, ConceptBuilder, ConceptDescriptor, ConceptInstance, Condition,
+    Handle, HandleEnum, LayerChange, NotAcceptable, NotAllowed, NotThere,
+    PropertyDescriptor, PropertyKey, PropertyReading, PropertyType, PropertyValue,
+    QueryCursor, QueryKey, QueryMetadata, QueryView, Version,
+)
+from gyldan_core.values import _text, _uuid
+
+from .model import NativeHandle
+
+
+def _value(value):
+    """Encode without conflating integer/real, bigint or the two null kinds."""
+    if not isinstance(value, PropertyValue):
+        raise NotAcceptable("invalid_value")
+    return value.property_type.value, value.value
+
+
+def _unvalue(value):
+    if value is None:
+        return None
+    kind, payload = value
+    kind = PropertyType(kind)
+    return PropertyValue(payload, kind)
+
+
+def _key(key):
+    return QueryKey(key).value
+
+
+def _version(value):
+    if isinstance(value, Version):
+        return value
+    return Version(tuple(LayerChange(identity, number) for identity, number in value))
+
+
+def _version_input(value):
+    if isinstance(value, Version):
+        return [(layer.handle_uuid, layer.change_number) for layer in value.layers]
+    if type(value) is int:
+        return value
+    raise NotAcceptable("invalid_version")
+
+
+def _change(value):
+    return None if value is None else LayerChange(*value)
+
+
+def _property_key(value):
+    if not isinstance(value, PropertyKey):
+        raise NotAcceptable("invalid_selection")
+    return value.record_id, value.property_name, _key(value.property_instance_id)
+
+
+def _property(value):
+    if isinstance(value, PropertyDescriptor):
+        return value
+    metadata = []
+    for name in ("target_concept", "python_name", "shape", "element_type", "value_type"):
+        item = value.get(name)
+        if item is not None:
+            if isinstance(item, (tuple, list)):
+                item = _unvalue(item)
+            else:
+                kind = PropertyType.CONCEPT_INSTANCE if name == "target_concept" else PropertyType.STRING
+                item = PropertyValue(item, kind)
+            metadata.append((name, item))
+    return PropertyDescriptor(
+        value["identity"], value["name"], PropertyType(value.get("type", value.get("property_type"))),
+        value["required"], _unvalue(value.get("default")), tuple(metadata),
+    )
+
+
+def _descriptors(values, schema_version):
+    version = _version(schema_version)
+    return MappingProxyType({
+        item["identity"]: ConceptDescriptor(
+            item["identity"], item["name"], tuple(item.get("parents", ())),
+            tuple(_property(prop) for prop in item["properties"]), version,
+            item.get("python_name"),
+        )
+        for item in values
+    })
+
+
+def _query_view(value):
+    return QueryView(
+        _version(value["version"]),
+        value.get("transaction_uuid", value.get("pending_revision")),
+        value.get("revision", 0),
+    )
+
+
+def _metadata(value, graph=None):
+    schema_version = value.get("schema_version", value["version"])
+    if graph is None:
+        graph = _descriptors(value["descriptors"], schema_version)
+    return QueryMetadata(
+        value["instance_id"], value["concept_id"], _query_view(value),
+        _version(schema_version), graph, value["class_available"],
+    )
+
+
+def _condition(condition):
+    if not isinstance(condition, Condition):
+        raise NotAcceptable("invalid_condition")
+    if condition.kind.value != "leaf":
+        return condition.kind.value, [_condition(part) for part in condition.children]
+    predicate = condition.test
+    kind = predicate.kind.value
+    if kind == "exists":
+        test = (kind,)
+    elif kind == "equals":
+        test = kind, _value(predicate.values[0])
+    elif kind == "one_of":
+        test = kind, [_value(value) for value in predicate.values]
+    else:
+        def bound(item):
+            return None if item is None else (_value(item.value), item.inclusive)
+        test = kind, bound(predicate.lower), bound(predicate.upper)
+    return "leaf", condition.property, condition.look.kind.value, _key(condition.look.key), test
+
+
+def _legacy_value(value):
+    if isinstance(value, PropertyValue):
+        return value
+    if value is None:
+        return PropertyValue(None, PropertyType.NULL)
+    if type(value) is bool:
+        return PropertyValue(value, PropertyType.BOOLEAN)
+    if type(value) is str:
+        return PropertyValue(value, PropertyType.STRING)
+    if type(value) in (int, float):
+        return PropertyValue(value, PropertyType.NUMBER)
+    if isinstance(value, dict) and len(value) == 1:
+        if "$ref" in value:
+            return PropertyValue(value["$ref"], PropertyType.CONCEPT_INSTANCE)
+        if "$bigint" in value:
+            return PropertyValue(int(value["$bigint"]), PropertyType.BIGINT)
+    raise NotAcceptable("invalid_value")
+
+
+def _legacy_output(value):
+    value = _unvalue(value)
+    if value.property_type is PropertyType.CONCEPT_INSTANCE:
+        return {"$ref": value.value}
+    if value.property_type is PropertyType.BIGINT:
+        return {"$bigint": str(value.value)}
+    return value.value
+
+
+class CoreHandle(NativeHandle, Handle):
+    """An owning Core Py handle with the existing scripting conveniences."""
+
+    def _core(self, operation, *arguments):
+        self._database._check()
+        return self._database._extension.core_call(
+            self._database._capsule, self._capsule, operation, arguments,
+        )
+
+    def _wrap(self, capsule):
+        return CoreHandle(self._database, capsule)
+
+    def _call(self, operation, *arguments):
+        # NativeHandle's CLI helpers use their original untyped scalar wire.
+        if operation == "version":
+            return self._core("get_version")
+        if operation in ("begin", "commit", "rollback", "at"):
+            return self._core(operation, *arguments)
+        if operation == "previous":
+            result = self._core("previous_transaction", *arguments)
+            return None if result is None else result[1]
+        if operation == "find_concept":
+            result = self._core(operation, *arguments)
+            if result is None:
+                raise NotThere("concept")
+            return result
+        if operation == "create":
+            concept, name, initial = arguments
+            return self._core("create_instance", concept, name, [
+                (prop, _key(key), _value(_legacy_value(value)))
+                for prop, key, value in initial
+            ])
+        if operation == "set":
+            identity, prop, key, value = arguments
+            return self._core("set", identity, prop, _key(key), _value(_legacy_value(value)))
+        if operation == "remove":
+            identity, prop, key = arguments
+            return self._core("remove", identity, prop, _key(key))
+        if operation == "instances":
+            return [item.get_instance_id() for item in self.instances_of(*arguments)]
+        if operation == "read":
+            identity, = arguments
+            view = self.snapshot()
+            concept = view._core("concept_of", identity)
+            fields = []
+            for definition in view._core("definitions", concept, False):
+                name = definition["name"]
+                scalar = view._core("try_get", identity, name, None)
+                if scalar is not None:
+                    fields.append((name, None, _legacy_output(scalar)))
+                for key in view._core("keys", identity, name):
+                    if key is None:
+                        continue
+                    value = view._core("try_get", identity, name, key)
+                    if value is not None:
+                        fields.append((name, key, _legacy_output(value)))
+            return view._core("concept_name", concept), fields
+        raise NotAcceptable("unknown_model_operation")
+
+    def database_identity(self):
+        return self._database.database_identity()
+
+    def in_transaction(self):
+        return self._core("in_transaction")
+
+    def is_fixed(self):
+        return self._core("is_fixed")
+
+    def is_closed(self):
+        if self._database.is_closed():
+            return True
+        return self._core("is_closed")
+
+    def get_id(self):
+        return self._core("get_id")
+
+    def get_version(self):
+        return _version(self._core("get_version"))
+
+    def close(self):
+        self._core("close_handle")
+
+    def start_transaction(self):
+        self._core("begin")
+        return self
+
+    def commit(self):
+        self.last_commit = self._core("commit")
+        return self.last_commit
+
+    def rollback(self):
+        self._core("rollback")
+
+    def at(self, version):
+        if type(version) is int and not 0 <= version < (1 << 64):
+            raise NotThere("change")
+        requested = _version_input(version)
+        if isinstance(version, Version) and any(layer.change_number >= (1 << 64) for layer in version.layers):
+            raise NotThere("version")
+        try:
+            return self._wrap(self._core("at", requested))
+        except (NotThere, NotAcceptable) as error:
+            if isinstance(version, Version) and error.reason in ("unknown_change", "invalid_version"):
+                raise NotThere("version") from error
+            raise
+
+    def snapshot(self, *, committed=False):
+        if type(committed) is not bool:
+            raise NotAcceptable("invalid_read_options")
+        return self._wrap(self._core("snapshot", committed))
+
+    def concept_is_a(self, concept_id, ancestor_id):
+        return self._core("concept_is_a", _uuid(concept_id), _uuid(ancestor_id))
+
+    def get_instance(self, instance_id):
+        instance_id = _uuid(instance_id)
+        self._core("concept_of", instance_id)
+        return NativeInstance(self, instance_id)
+
+    def get_concept(self, concept_name):
+        _text(concept_name)
+        identity = self._core("find_concept", concept_name)
+        if identity is None:
+            raise NotThere("concept")
+        return NativeInstance(self, identity)
+
+    def get_concept_instance(self, concept_name, instance_id, *, include_derived=False):
+        if type(include_derived) is not bool:
+            raise NotAcceptable("invalid_lookup_options")
+        concept = self.get_concept(concept_name).get_instance_id()
+        actual = self._core("concept_of", _uuid(instance_id))
+        if actual != concept and not (include_derived and self.concept_is_a(actual, concept)):
+            raise NotThere("concept_instance")
+        return NativeInstance(self, instance_id)
+
+    def instances_of(self, concept_id):
+        return NativeQueryCursor(self, self._core("instances_of", _uuid(concept_id)))
+
+    def find(self, concept_id, condition):
+        return NativeQueryCursor(self, self._core("find", _uuid(concept_id), _condition(condition)))
+
+    def describe_instance(self, instance_id):
+        return _metadata(self._core("describe_instance", _uuid(instance_id)))
+
+    def schema(self, concept_id):
+        # Native schema captures its version together with its descriptor graph.
+        result = self._core("schema", _uuid(concept_id))
+        if isinstance(result, dict):
+            return _descriptors(result["descriptors"], result["version"])
+        return _descriptors(result, self.get_version())
+
+    def reading(self, instance_id, property_name, key=None, *, cached=None,
+                entries=False, committed=False):
+        if type(entries) is not bool or type(committed) is not bool:
+            raise NotAcceptable("invalid_read_options")
+        _uuid(instance_id)
+        _text(property_name)
+        selector = QueryKey(key)
+        scope = self.database_identity()
+        cache_token = None
+        if isinstance(cached, PropertyReading) and (
+            cached.database_identity is scope and cached.instance_id == instance_id
+            and cached.property_name == property_name and cached.key == selector
+            and (cached.entries is not None) == entries
+        ):
+            cache_token = (
+                _version_input(cached.view.version), cached.view.transaction_uuid,
+                cached.view.revision,
+            )
+        result = self._core("reading", instance_id, property_name, selector.value,
+                            cache_token, entries, committed)
+        if result is None and cache_token is not None:
+            return cached
+        reference = result.get("reference")
+        pairs = result.get("entries")
+        references = result.get("references") or ()
+        owner = result["metadata"]
+        graph_items = {item["identity"]: item for item in owner["descriptors"]}
+        for related in ([reference] if reference is not None else []) + [row for _, row in references]:
+            graph_items.update((item["identity"], item) for item in related["descriptors"])
+        graph = _descriptors(graph_items.values(), owner.get("schema_version", owner["version"]))
+        metadata = _metadata(owner, graph)
+        return PropertyReading(
+            scope, instance_id, property_name, selector, _unvalue(result["value"]),
+            _property(result["definition"]), metadata.query_view, metadata,
+            None if reference is None else _metadata(reference, metadata.descriptors),
+            None if pairs is None else tuple((QueryKey(k), _unvalue(v)) for k, v in pairs),
+            MappingProxyType({QueryKey(k): _metadata(v, metadata.descriptors) for k, v in references}),
+        )
+
+    def get_store_property(self, property_name):
+        return self.get_keyed_property(property_name, None)
+
+    def get_keyed_property(self, property_name, property_instance_id):
+        _text(property_name)
+        result = _unvalue(self._core("try_get_store", property_name, _key(property_instance_id)))
+        if result is None:
+            raise NotThere("store_property")
+        return result
+
+    def set_store_property(self, property_name, value):
+        self.set_keyed_store_property(property_name, None, value)
+
+    def set_keyed_store_property(self, property_name, key, value):
+        _text(property_name)
+        self._core("set_store", property_name, _key(key), _value(value))
+
+    def get_parent_ids(self):
+        return tuple(self._core("get_parent_ids"))
+
+    def iterator(self):
+        result, seen = [], set()
+        def visit(handle):
+            identity = handle.get_version().layers[0].handle_uuid
+            if identity in seen:
+                return
+            seen.add(identity)
+            result.append(handle)
+            for capsule in handle._core("children"):
+                visit(self._wrap(capsule))
+        visit(self)
+        return iter(result)
+
+    def create_handle(self, mode, *, parents=()):
+        if not isinstance(mode, HandleEnum):
+            raise NotAcceptable("invalid_mode")
+        if not isinstance(parents, (tuple, list)) or any(not isinstance(p, CoreHandle) for p in parents):
+            raise NotAcceptable("invalid_parents")
+        for parent in parents:
+            if parent.database_identity() is not self.database_identity():
+                raise NotAcceptable("foreign_parent")
+        return self._wrap(self._core("create_handle", mode.value, [p._capsule for p in parents]))
+
+    def _parent(self, parent):
+        if parent is None:
+            return None
+        if not isinstance(parent, CoreHandle) or parent.database_identity() is not self.database_identity():
+            raise NotAcceptable("foreign_parent")
+        return parent._capsule
+
+    def merge(self, *, parent=None):
+        return self.merge_to_parent(AllKeysEnum.ALL, parent=parent)
+
+    def merge_to_parent(self, keys, *, parent=None):
+        if keys is AllKeysEnum.ALL:
+            selection = None
+        elif isinstance(keys, (set, frozenset)):
+            selection = [_property_key(key) for key in keys]
+        else:
+            raise NotAcceptable("invalid_selection")
+        return self._core("merge_to_parent", selection, self._parent(parent))
+
+    def history(self, instance_id, *, layer_uuid=None):
+        return tuple(_change(row[0]) for row in self._history(instance_id, layer_uuid))
+
+    def _layer_call(self, operation, *arguments, layer_uuid=None):
+        selected = None if layer_uuid is None else _uuid(layer_uuid)
+        try:
+            return self._core(operation, *arguments, selected)
+        except NotThere as error:
+            if selected is not None and error.reason == "unknown_change":
+                raise NotThere("layer") from error
+            raise
+
+    def _history(self, instance_id, layer_uuid=None):
+        rows = self._layer_call("history", _uuid(instance_id), layer_uuid=layer_uuid)
+        return sorted(rows, key=lambda row: row[0][1])
+
+    def last_change_number(self, instance_id, *, layer_uuid=None):
+        rows = self.history(instance_id, layer_uuid=layer_uuid)
+        if not rows:
+            raise NotThere("change")
+        return rows[-1]
+
+    def previous(self, instance_id, *, layer_uuid=None):
+        rows = self._history(instance_id, layer_uuid)
+        if len(rows) < 2:
+            return None
+        return self._history_instance(instance_id, rows[-2])
+
+    def _history_instance(self, instance_id, row):
+        source, capsule, concept_id = row
+        return NativeInstance(self, instance_id, concept_id=concept_id, history=capsule)
+
+    def record_at(self, instance_id, version):
+        return self.at(version).get_instance(instance_id)
+
+    def changed_properties(self, change):
+        if not isinstance(change, LayerChange):
+            raise NotAcceptable("invalid_change")
+        rows = self._core("changed_properties", (change.handle_uuid, change.change_number))
+        return tuple(PropertyKey(*row) for row in rows)
+
+    def last_property_change(self, property, *, layer_uuid=None):
+        row = self._layer_call("last_property_change", _property_key(property), layer_uuid=layer_uuid)
+        return _change(row)
+
+    def iterator_for(self, properties, *, layer_uuid=None):
+        if not isinstance(properties, (set, frozenset)):
+            raise NotAcceptable("invalid_selection")
+        return iter(tuple(self._wrap(capsule) for capsule in self._layer_call(
+            "iterator_for", [_property_key(prop) for prop in properties],
+            layer_uuid=layer_uuid,
+        )))
+
+
+class NativeInstance(ConceptInstance):
+    def __init__(self, handle, identity, *, concept_id=None, history=None):
+        self._handle, self._identity = handle, identity
+        self._concept_id, self._history = concept_id, history
+
+    def get_handle(self):
+        self._handle._database._check()
+        return self._handle
+
+    def get_instance_id(self):
+        self._handle._database._check()
+        return self._identity
+
+    def get_concept_id(self):
+        self._handle._database._check()
+        return self._concept_id if self._concept_id is not None else self._handle._core("concept_of", self._identity)
+
+    def get_concept_name(self):
+        identity = self.get_concept_id()
+        from gyldan_core import ROOT_CONCEPT_ID
+        if identity == ROOT_CONCEPT_ID:
+            return self.get_property("name").value
+        return self._handle._core("concept_name", identity)
+
+    def _definitions(self, own):
+        return {item["name"]: NativeInstance(self._handle, item["identity"])
+                for item in self._handle._core("definitions", self._identity, own)}
+
+    def get_property_definitions(self):
+        return self._definitions(False)
+
+    def get_own_property_definitions(self):
+        return self._definitions(True)
+
+    def get_property_definition(self, property_name):
+        _text(property_name)
+        definitions = self.get_property_definitions()
+        if property_name not in definitions:
+            raise NotAcceptable("undefined_property")
+        return definitions[property_name]
+
+    def define_property(self, name, property_type, required, default=None):
+        self._writable()
+        _text(name, nonempty=True)
+        if not isinstance(property_type, PropertyType) or type(required) is not bool:
+            raise NotAcceptable("invalid_definition")
+        if default is not None and (not isinstance(default, PropertyValue) or default.property_type is not property_type):
+            raise NotAcceptable("invalid_definition")
+        return self._handle._core("define_property", self._identity, name, property_type.value,
+                                 required, None if default is None else _value(default))
+
+    def use_property(self, property_id):
+        self._writable()
+        self._handle._core("use_property", self._identity, _uuid(property_id))
+
+    def create_instance(self):
+        return NativeBuilder(self._handle, self._identity, "").build()
+
+    def get_concept_builder(self, concept_name):
+        self._handle._database._check()
+        return NativeBuilder(self._handle, self._identity, concept_name)
+
+    def _raw(self, name, key=None):
+        _text(name)
+        key = _key(key)
+        if self._history is not None:
+            return _unvalue(self._handle._core("history_get", self._history, name, key))
+        return _unvalue(self._handle._core("try_get", self._identity, name, key))
+
+    def get_property_or(self, property_name, default=None):
+        value = self._raw(property_name)
+        return default if value is None else value
+
+    def get_property(self, property_name):
+        return self.get_keyed_property(property_name, None)
+
+    def get_keyed_property(self, property_name, property_instance_id):
+        _text(property_name)
+        key = _key(property_instance_id)
+        if key is None:
+            reading = (
+                self._handle._core("instance_reading", self._identity, property_name)
+                if self._history is None else
+                self._handle._core("history_reading", self._history, property_name)
+            )
+            value = _unvalue(reading["value"])
+            if value is not None:
+                return value
+            if reading["definition"] is None:
+                raise NotAcceptable("undefined_property")
+            if reading["required"]:
+                raise NotAcceptable("required_property")
+            default = _unvalue(reading["default"])
+            if default is None:
+                raise NotThere("property")
+            return default
+        value = self._raw(property_name, key)
+        if value is None:
+            raise NotThere("property")
+        return value
+
+    def get_property_keys(self, property_name):
+        _text(property_name)
+        if self._history is not None:
+            rows = self._handle._core("history_keys", self._history, property_name)
+        else:
+            rows = self._handle._core("keys", self._identity, property_name)
+        return tuple(sorted(QueryKey(key) for key in rows if key is not None))
+
+    def _writable(self):
+        if self._history is not None:
+            raise NotAllowed("fixed")
+
+    def set_property(self, property_name, value):
+        self.set_keyed_property(property_name, None, value)
+
+    def set_keyed_property(self, property_name, property_instance_id, value):
+        self._writable()
+        _text(property_name)
+        self._handle._core("set", self._identity, property_name, _key(property_instance_id), _value(value))
+
+    def remove_property(self, property_name):
+        self._writable()
+        _text(property_name)
+        self._handle._core("remove", self._identity, property_name, None)
+
+    def remove_keyed_property(self, property_name, key):
+        self._writable()
+        _text(property_name)
+        key = _key(key)
+        if key is None:
+            raise NotAcceptable("no_entry_key")
+        self._handle._core("remove", self._identity, property_name, key)
+
+
+class NativeBuilder(ConceptBuilder):
+    def __init__(self, handle, concept, name):
+        self._handle, self._concept, self._name = handle, concept, name
+        self._values = {}
+        self._built = False
+
+    def _check(self):
+        self._handle._database._check()
+        if self._built:
+            raise NotAllowed("builder_consumed")
+
+    def get_concept_name(self):
+        self._check()
+        return self._name
+
+    def set_property(self, property_name, value):
+        self.set_keyed_property(property_name, None, value)
+
+    def set_keyed_property(self, property_name, property_instance_id, value):
+        self._check()
+        _text(property_name)
+        key = QueryKey(property_instance_id)
+        self._values[property_name, key] = _value(value)
+
+    def build(self):
+        self._check()
+        _text(self._name)
+        result = self._handle._core("create_instance", self._concept, self._name, [
+            (name, key.value, value) for (name, key), value in self._values.items()
+        ])
+        self._built = True
+        return result
+
+
+class NativeQueryCursor(QueryCursor):
+    def __init__(self, handle, capsule):
+        self._handle, self._capsule = handle, capsule
+        self._metadata = {}
+        self._rows = []
+        self._finished = False
+
+    def __iter__(self):
+        self._handle._database._check()
+        while not self._finished:
+            row = self._handle._core("cursor_next", self._capsule)
+            if row is None:
+                self._finished = True
+                break
+            metadata = _metadata(row)
+            instance = NativeInstance(self._handle, metadata.instance_id, concept_id=metadata.concept_id)
+            self._metadata[id(instance)] = (instance, metadata)
+            self._rows.append(instance)
+        return iter(self._rows)
+
+    def metadata(self, instance):
+        self._handle._database._check()
+        item = self._metadata.get(id(instance))
+        if item is None or item[0] is not instance:
+            raise NotAcceptable("foreign_query_instance")
+        return item[1]
+
+
+__all__ = ["CoreHandle", "NativeInstance", "NativeBuilder", "NativeQueryCursor"]

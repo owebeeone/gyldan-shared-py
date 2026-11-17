@@ -1,8 +1,9 @@
 # gyldan-shared-py
 
-The Python plugin for Gyldan's native, file-backed Shared catalog and diagnostic
-logging. It calls the existing C++ Shared implementation; there is no alternate
-storage algorithm, Python delivery thread or memory-provider fallback.
+The Python provider for Gyldan's native, file-backed Shared database, catalog and
+diagnostic logging. It implements the Core Py storage/handle interfaces and runs
+`gyldan.ObjectHandle`, generated Python classes, queries and folder helpers over
+the existing C++ Shared implementation.
 
 ```python
 import gyldan_shared as shared
@@ -28,16 +29,42 @@ durable recursive-directory creation; the exception exposes
 existing native database works. This plugin preserves that error rather than
 weakening durability or substituting an in-memory database.
 
-The bridge exposes catalog create/list/open, session ownership, logging and a
-native scripting handle for concepts, records, transactions, folders and
-historical reads. It is not yet the full Core Py / `ObjectHandle` provider or
-query-expression binding. The pure Python object layer remains separate.
+Sessions implement `gyldan_core.StorageIf`; `database.get_handle("main")` returns
+a Core Py handle suitable for `gyldan.ObjectHandle`. The handle also retains the
+record-oriented scripting methods used by the CLI. Typed values, condition trees,
+captured query metadata, schema, combined cached readings, transactions, history,
+single-parent COW/overlay handles and merge delegate to native Core/Engine.
+Multiple-parent handle inheritance remains an explicitly unsupported native
+capability under CORE-144. The object layer and its YIDL generated class templates
+remain in the separate `gyldan-python` package; this provider supplies persistence.
+
+```python
+from gyldan import ObjectHandle, query
+
+with catalog.open(name="example") as database:
+    objects = ObjectHandle(database.get_handle("main"))
+    class BookDeclaration:
+        title: str
+        catalog_number: int  # int annotations declare arbitrary-size bigint.
+
+    with objects.transaction():
+        objects.define(BookDeclaration, name="Book")
+    Book = objects.get_class("Book")
+    with objects.transaction():
+        dune = objects.create("Book", title="Dune", catalog_number=1 << 100)
+    assert type(dune) is Book
+    books = query(Book)
+    print([book.title for book in books.where(books.title == "Dune")])
+```
 
 ## User guide and CLI
 
 See [the user guide](docs/README.md), [Python examples](docs/getting-started.md),
 [folders](docs/folders.md), [worked CLI examples](docs/cli-examples.md) and
-[CLI reference](docs/cli-reference.md).
+[CLI reference](docs/cli-reference.md). The [books example](docs/examples/books.py)
+defines generated classes, writes native files and verifies objects, folder
+membership and historical reads after closing and reopening. The original
+[record-oriented example](docs/examples/books_scripting.py) is also retained.
 
 ```sh
 gyldan-shared --catalog ./data create example
@@ -97,6 +124,7 @@ core and CMake are build tools.
 
 ```sh
 python -m pip install ../gyldan-core-py
+python -m pip install ../gyldan-python
 python -m pip install .
 cmake --preset debug
 cmake --build --preset debug --parallel 1
@@ -105,7 +133,10 @@ ctest --preset debug
 
 Source builds use sibling C++ repositories or an installed `gyldan-shared`
 CMake package. Set `GYLDAN_DEPENDENCY_ROOT` / `CMAKE_PREFIX_PATH` as needed.
-Tests build real wheels, install them into an isolated environment, and use
-public UnitFiles APIs to seed an existing native database on every platform.
-They do not invent database bytes or bypass the production creation refusal.
+Tests build real wheels, install them with `gyldan-python` into an isolated
+environment, and use public UnitFiles APIs to seed an existing native database
+on every platform. Provider-neutral model, query and single-parent history
+cases run against actual Shared, alongside generated-object, folder, typed-key,
+reading-cache, close/reopen and CLI regression tests. The fixtures do not invent
+database bytes or bypass the production creation refusal.
 See [validation](dev-docs/VALIDATION.md).

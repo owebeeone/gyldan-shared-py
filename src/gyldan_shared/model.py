@@ -1,7 +1,7 @@
-"""Small native model interface for scripts and the CLI.
+"""Native scripting conveniences inherited by the complete Core Py adapter.
 
-This is not an implementation of Core Py's complete ObjectHandle provider.
-All model validation, storage and history are supplied by the C++ engine.
+Sessions return CoreHandle, which adds the Core Py provider methods to these
+script and CLI helpers. The C++ Engine owns validation, storage and history.
 """
 from contextlib import contextmanager
 

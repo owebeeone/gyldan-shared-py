@@ -26,6 +26,7 @@ def main():
     env.pop("PYTHONHOME", None)
     env.pop("GYLDAN_ENABLE_LOGS", None)
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["ASTICHI_LOWER_ENGINE"] = "python"
     env["CMAKE_BUILD_PARALLEL_LEVEL"] = "1"
     # Keep the worker-selected compiler/architecture in the wheel build too.
     env["CMAKE_GENERATOR"] = generator
@@ -42,7 +43,7 @@ def main():
     wheels = build / "wheels"
     wheels.mkdir(exist_ok=True)
     run(python, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", wheels,
-        root.parent / "gyldan-core-py", environment=env)
+        root.parent / "gyldan-core-py", root.parent / "gyldan-python", environment=env)
     run(python, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", wheels, *options, root, environment=env)
     run(python, "-m", "pip", "install", "--force-reinstall", *sorted(wheels.glob("*.whl")), "pytest>=8", environment=env)
     run(python, "-m", "pip", "check", environment=env)
@@ -52,6 +53,7 @@ def main():
         "assert 'gyldan_testing' not in sys.modules; "
         "assert 'gyldan_shared._native' not in sys.modules; "
         "assert len(threading.enumerate())==1", environment=env)
+    run(python, root.parent / "gyldan-python" / "tools" / "compile_generator.py", "--check", environment=env)
     run(python, "-m", "pytest", "-q", "--import-mode=importlib", "-p", "no:cacheprovider",
         "--junitxml=" + str(build / "pytest.xml"), root / "tests", cwd=build, environment=env)
 

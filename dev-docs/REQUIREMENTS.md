@@ -1,4 +1,4 @@
-# Initial catalog and logging binding
+# Native Shared Core Py provider
 
 1. Ship the native file-backed binding as a separate Python plugin. Do not mix
    in the reference or native heap-memory implementation or select a fallback.
@@ -21,14 +21,30 @@
    contents, bypass missing durability or emulate Shared with the memory provider.
 9. Build installable native wheels and exercise installed packages through GCI
    on the configured Windows, Mac, WSL and Pi environments in Debug and Release.
-10. The initial catalog/logging surface now also supplies a native scripting
-    handle: concepts, records, transactions, keyed folder references and
-    committed historical views. It does not claim full Core Py Storage/Handle
-    provider or query-expression conformance, subinterpreters or free-threaded
-    qualification. The existing C++ Engine owns model behavior throughout.
+10. Sessions implement Core Py `StorageIf` and handles implement `Handle`,
+    `ConceptInstance`, `ConceptBuilder` and `QueryCursor` contracts through native
+    Shared/Core/Engine. Preserve typed values and keys, immutable schema/query
+    metadata, combined `PropertyReading` cache tokens, committed and pending
+    views, lifecycle guards, transactions, single-parent COW/overlay handles,
+    merge, store properties and per-layer history. Multiple-parent handle
+    inheritance remains explicitly unsupported under current CORE-144.
 11. Ship user documentation and a runnable example under `docs/`, plus an
     argparse CLI (`gyldan-shared` and `python -m gyldan_shared`). Modifications
     are atomic transactions; historical reads are read-only, not restoration.
     Preserve JSON value/reference kinds and return nonzero on errors. Exercise
     creation/reopening, schema/data, folders, rollback and history through the
     actual installed native wheel; never use a reference-memory fallback.
+12. Run `gyldan.ObjectHandle`, YIDL generated classes, typed attribute/collection
+    access, generic object queries and `gyldan.folders` without provider-private
+    access. Keep the existing record-oriented scripting and CLI API compatible.
+    Model algorithms, validation and query evaluation belong to native Engine;
+    Python adapts public contracts and transports typed values and descriptors.
+13. Exercise reusable Core Py model/query and current single-parent layer cases
+    plus generated Book objects, folder references, typed bigint/null-reference
+    distinctions, heterogeneous keys, reading-cache freshness, rollback, retained
+    closed objects and persistent reopen/history through real Shared sessions on
+    Windows as well as POSIX. Public UnitFiles fixture creation may prepare an
+    existing native database; never treat it as production creation qualification.
+14. Keep qualification claims tied to recorded source and observed results.
+    Subinterpreter/free-threaded support and physical power-cut survival require
+    separate qualification; neither follows from provider conformance tests.

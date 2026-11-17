@@ -1,0 +1,1070 @@
+// Included after model_bridge.h. This boundary owns wire conversion; Engine owns the model.
+constexpr const char *core_cursor_tag = "gyldan.shared.core.cursor.v1";
+constexpr const char *core_history_tag = "gyldan.shared.core.history.v1";
+
+PyObject *core_item(PyObject *sequence, Py_ssize_t index) {
+    if (!PyTuple_Check(sequence) || index >= PyTuple_Size(sequence)) {
+        throw std::invalid_argument("missing Core wire argument");
+    }
+    return PyTuple_GetItem(sequence, index);
+}
+
+c::ChangeNumber core_change(PyObject *object) {
+    const auto number = PyLong_AsUnsignedLongLong(object);
+    if (PyErr_Occurred()) {
+        throw PythonFailure{};
+    }
+    return c::NumericCodec::from_external<c::ChangeNumber>(number);
+}
+
+c::LayerChange core_layer(PyObject *object) {
+    return {c::Uuid::parse(model_text(core_item(object, 0))), core_change(core_item(object, 1))};
+}
+
+PyObject *core_layer(const c::LayerChange &layer) {
+    return Py_BuildValue(
+        "(sK)", layer.handle.text().c_str(),
+        static_cast<unsigned long long>(c::NumericCodec::to_external(layer.change)));
+}
+
+c::Version core_version(PyObject *object) {
+    PyOwner sequence(PySequence_Fast(object, "version must contain layer coordinates"));
+    if (!sequence.get()) {
+        throw PythonFailure{};
+    }
+    std::vector<c::LayerChange> layers;
+    for (Py_ssize_t index = 0; index < PySequence_Fast_GET_SIZE(sequence.get()); ++index) {
+        layers.push_back(core_layer(PySequence_Fast_GET_ITEM(sequence.get(), index)));
+    }
+    return c::Version(std::move(layers));
+}
+
+PyObject *core_version(const c::Version &version) {
+    PyOwner result(PyList_New(0));
+    if (!result.get()) {
+        throw PythonFailure{};
+    }
+    for (const auto &layer : version.layers()) {
+        PyOwner row(core_layer(layer));
+        if (!row.get() || PyList_Append(result.get(), row.get()) < 0) {
+            throw PythonFailure{};
+        }
+    }
+    return result.release();
+}
+
+c::Value core_value(PyObject *object) {
+    const auto type = model_text(core_item(object, 0));
+    auto *payload = core_item(object, 1);
+    if (type == "string") {
+        return c::Value::string(model_text(payload));
+    }
+    if (type == "boolean") {
+        if (!PyBool_Check(payload)) {
+            throw c::ValueError(c::ValueFault::wrong_value_kind);
+        }
+        return c::Value::boolean(payload == Py_True);
+    }
+    if (type == "number") {
+        if (PyLong_Check(payload) && !PyBool_Check(payload)) {
+            const auto number = PyLong_AsLongLong(payload);
+            if (PyErr_Occurred()) {
+                throw PythonFailure{};
+            }
+            return c::Value::integer(c::NumericCodec::integer(number));
+        }
+        if (PyFloat_Check(payload)) {
+            return c::Value::real(PyFloat_AS_DOUBLE(payload));
+        }
+        throw c::ValueError(c::ValueFault::wrong_value_kind);
+    }
+    if (type == "bigint") {
+        return c::Value::bigint(model_integer(payload));
+    }
+    if (type == "null" && payload == Py_None) {
+        return c::Value::null();
+    }
+    if (type == "concept_instance") {
+        return payload == Py_None ? c::Value::null_reference()
+                                  : c::Value::reference(c::Uuid::parse(model_text(payload)));
+    }
+    throw c::ValueError(c::ValueFault::wrong_value_kind);
+}
+
+PyObject *core_value(const c::Value &value) {
+    PyOwner payload(nullptr);
+    switch (value.kind()) {
+    case c::ValueKind::null: {
+        payload = PyOwner(Py_NewRef(Py_None));
+        break;
+    }
+    case c::ValueKind::text: {
+        payload = PyOwner(model_text(value.as_string()));
+        break;
+    }
+    case c::ValueKind::integer: {
+        payload = PyOwner(PyLong_FromLongLong(c::NumericCodec::to_external(value.as_integer())));
+        break;
+    }
+    case c::ValueKind::real: {
+        payload = PyOwner(PyFloat_FromDouble(value.as_real()));
+        break;
+    }
+    case c::ValueKind::boolean: {
+        payload = PyOwner(PyBool_FromLong(value.as_boolean()));
+        break;
+    }
+    case c::ValueKind::bigint: {
+        payload = PyOwner(model_integer(value.as_bigint()));
+        break;
+    }
+    case c::ValueKind::reference: {
+        payload = PyOwner(value.is_null_reference() ? Py_NewRef(Py_None)
+                                                    : model_text(value.as_reference()->text()));
+        break;
+    }
+    }
+    if (!payload.get()) {
+        throw PythonFailure{};
+    }
+    return Py_BuildValue("(sO)", std::string(c::type_name(value.type())).c_str(), payload.get());
+}
+
+PyObject *core_optional(const std::optional<c::Value> &value) {
+    return value ? core_value(*value) : Py_NewRef(Py_None);
+}
+
+void core_field(PyObject *dict, const char *name, PyObject *value) {
+    PyOwner owned(value);
+    if (!value || PyDict_SetItemString(dict, name, value) < 0) {
+        throw PythonFailure{};
+    }
+}
+
+PyObject *core_property_reading(const c::PropertyReading &reading) {
+    PyOwner result(PyDict_New());
+    if (!result.get()) {
+        throw PythonFailure{};
+    }
+    core_field(result.get(), "value", core_optional(reading.value));
+    core_field(result.get(), "required",
+               PyBool_FromLong(reading.required == c::Required::required));
+    core_field(result.get(), "default", core_optional(reading.default_value));
+    core_field(result.get(), "definition",
+               reading.definition ? model_text(reading.definition->text()) : Py_NewRef(Py_None));
+    return result.release();
+}
+
+PyObject *core_optional_text(const std::optional<std::string> &text) {
+    return text ? model_text(*text) : Py_NewRef(Py_None);
+}
+
+PyObject *core_definition(const c::PropertyDefinition &definition) {
+    PyOwner result(PyDict_New());
+    if (!result.get()) {
+        throw PythonFailure{};
+    }
+    core_field(result.get(), "identity", model_text(definition.definition.text()));
+    core_field(result.get(), "name", model_text(definition.name));
+    core_field(result.get(), "type", model_text(std::string(c::type_name(definition.type))));
+    core_field(result.get(), "required",
+               PyBool_FromLong(definition.required == c::Required::required));
+    core_field(result.get(), "default", core_optional(definition.default_value));
+    core_field(result.get(), "target_concept",
+               definition.target_concept ? model_text(definition.target_concept->text())
+                                         : Py_NewRef(Py_None));
+    core_field(result.get(), "python_name", core_optional_text(definition.python_name));
+    core_field(result.get(), "shape", core_optional_text(definition.shape));
+    core_field(result.get(), "element_type", core_optional_text(definition.element_type));
+    core_field(result.get(), "value_type", core_optional_text(definition.value_type));
+    return result.release();
+}
+
+template <class Range, class Convert> PyObject *core_list(const Range &range, Convert convert) {
+    PyOwner result(PyList_New(0));
+    if (!result.get()) {
+        throw PythonFailure{};
+    }
+    for (const auto &item : range) {
+        PyOwner value(convert(item));
+        if (!value.get() || PyList_Append(result.get(), value.get()) < 0) {
+            throw PythonFailure{};
+        }
+    }
+    return result.release();
+}
+
+PyObject *core_descriptors(const std::vector<c::ConceptDescriptor> &descriptors) {
+    return core_list(descriptors, [](const c::ConceptDescriptor &descriptor) {
+        PyOwner result(PyDict_New());
+        if (!result.get()) {
+            throw PythonFailure{};
+        }
+        core_field(result.get(), "identity", model_text(descriptor.concept_id.text()));
+        core_field(result.get(), "name", model_text(descriptor.name));
+        core_field(result.get(), "parents", core_list(descriptor.extends, [](const auto &id) {
+                       return model_text(id.text());
+                   }));
+        core_field(result.get(), "properties", core_list(descriptor.properties, core_definition));
+        core_field(result.get(), "python_name", core_optional_text(descriptor.python_name));
+        return result.release();
+    });
+}
+
+struct CoreMetadata {
+    c::Uuid instance;
+    c::Uuid concept_id;
+    c::ViewIdentity matching;
+    c::ViewIdentity schema;
+    std::vector<c::ConceptDescriptor> descriptors;
+    c::SchemaAvailability available;
+};
+
+CoreMetadata core_capture(const c::QueryResult &row) {
+    return {row.instance_uuid(),          row.concept_uuid(),        row.metadata().matching_view(),
+            row.metadata().schema_view(), row.metadata().concepts(), row.schema_availability()};
+}
+
+CoreMetadata core_describe(const c::Handle &handle, const c::Uuid &instance) {
+    const auto concept_id = handle.concept_of(instance);
+    auto cursor = handle.instances_of(concept_id);
+    while (const auto row = cursor.next()) {
+        if (row->instance_uuid() == instance) {
+            return core_capture(*row);
+        }
+    }
+    throw c::KeyError(c::KeyFault::unknown_instance);
+}
+
+PyObject *core_metadata(const CoreMetadata &metadata) {
+    PyOwner result(PyDict_New());
+    if (!result.get()) {
+        throw PythonFailure{};
+    }
+    core_field(result.get(), "instance_id", model_text(metadata.instance.text()));
+    core_field(result.get(), "concept_id", model_text(metadata.concept_id.text()));
+    core_field(result.get(), "version", core_version(metadata.matching.version));
+    core_field(result.get(), "schema_version", core_version(metadata.schema.version));
+    core_field(result.get(), "pending_revision",
+               metadata.matching.pending_revision
+                   ? model_text(metadata.matching.pending_revision->text())
+                   : Py_NewRef(Py_None));
+    core_field(result.get(), "transaction_uuid",
+               metadata.matching.transaction_uuid
+                   ? model_text(metadata.matching.transaction_uuid->text())
+                   : Py_NewRef(Py_None));
+    core_field(
+        result.get(), "revision",
+        PyLong_FromUnsignedLongLong(c::NumericCodec::to_external(metadata.matching.revision)));
+    core_field(result.get(), "descriptors", core_descriptors(metadata.descriptors));
+    core_field(result.get(), "class_available",
+               PyBool_FromLong(metadata.available == c::SchemaAvailability::available));
+    return result.release();
+}
+
+PyObject *core_token(const c::ViewIdentity &view) {
+    PyOwner version(core_version(view.version));
+    PyOwner pending(view.transaction_uuid ? model_text(view.transaction_uuid->text())
+                                          : Py_NewRef(Py_None));
+    if (!version.get() || !pending.get()) {
+        throw PythonFailure{};
+    }
+    return Py_BuildValue(
+        "(OOK)", version.get(), pending.get(),
+        static_cast<unsigned long long>(c::NumericCodec::to_external(view.revision)));
+}
+
+std::vector<c::ConceptDescriptor> core_schema(const c::Handle &handle, const c::Uuid &concept_id) {
+    std::vector<c::ConceptDescriptor> result;
+    std::set<c::Uuid> seen;
+    const auto visit = [&](const auto &self, const c::Uuid &id) -> void {
+        if (!seen.insert(id).second) {
+            return;
+        }
+        c::ConceptDescriptor descriptor{
+            id, handle.concept_name(id), {}, handle.all_property_definitions(id)};
+        for (const auto &key : handle.keys(id, "extends")) {
+            const auto parent = handle.try_get(id, "extends", key);
+            if (parent && parent->is_reference() && !parent->is_null_reference()) {
+                descriptor.extends.push_back(*parent->as_reference());
+            }
+        }
+        if (const auto name = handle.try_get(id, "python_name")) {
+            if (name->is_string()) {
+                descriptor.python_name = name->as_string();
+            }
+        }
+        const auto parents = descriptor.extends;
+        const auto properties = descriptor.properties;
+        result.push_back(std::move(descriptor));
+        for (const auto &parent : parents) {
+            self(self, parent);
+        }
+        for (const auto &property : properties) {
+            if (property.target_concept) {
+                self(self, *property.target_concept);
+            }
+        }
+    };
+    visit(visit, concept_id);
+    return result;
+}
+
+c::Condition core_condition(PyObject *object) {
+    const auto kind = model_text(core_item(object, 0));
+    if (kind != "leaf") {
+        PyOwner sequence(
+            PySequence_Fast(core_item(object, 1), "condition parts must be a sequence"));
+        if (!sequence.get()) {
+            throw PythonFailure{};
+        }
+        std::vector<c::Condition> parts;
+        for (Py_ssize_t index = 0; index < PySequence_Fast_GET_SIZE(sequence.get()); ++index) {
+            parts.push_back(core_condition(PySequence_Fast_GET_ITEM(sequence.get(), index)));
+        }
+        if (kind == "all_of") {
+            return c::Conditions::all_of(std::move(parts));
+        }
+        if (kind == "any_of") {
+            return c::Conditions::any_of(std::move(parts));
+        }
+        if (kind == "negation" && parts.size() == 1) {
+            return c::Conditions::negation(std::move(parts.front()));
+        }
+        throw c::ValueError(c::ValueFault::invalid_condition);
+    }
+    const auto property = model_text(core_item(object, 1));
+    const auto look_kind = model_text(core_item(object, 2));
+    auto look = c::Conditions::single_value();
+    if (look_kind == "entry") {
+        look = c::Conditions::entry(model_key(core_item(object, 3)));
+    } else if (look_kind == "any_entry") {
+        look = c::Conditions::any_entry();
+    } else if (look_kind != "single_value") {
+        throw c::ValueError(c::ValueFault::invalid_condition);
+    }
+    auto *test = core_item(object, 4);
+    const auto test_kind = model_text(core_item(test, 0));
+    if (test_kind == "exists") {
+        return c::Conditions::leaf(property, std::move(look), c::Conditions::exists());
+    }
+    if (test_kind == "equals") {
+        return c::Conditions::leaf(property, std::move(look),
+                                   c::Conditions::equals(core_value(core_item(test, 1))));
+    }
+    if (test_kind == "one_of") {
+        PyOwner sequence(PySequence_Fast(core_item(test, 1), "one_of values must be a sequence"));
+        if (!sequence.get()) {
+            throw PythonFailure{};
+        }
+        std::vector<c::Value> values;
+        for (Py_ssize_t index = 0; index < PySequence_Fast_GET_SIZE(sequence.get()); ++index) {
+            values.push_back(core_value(PySequence_Fast_GET_ITEM(sequence.get(), index)));
+        }
+        return c::Conditions::leaf(property, std::move(look),
+                                   c::Conditions::one_of(std::move(values)));
+    }
+    if (test_kind == "in_range") {
+        const auto bound = [](PyObject *object) -> std::optional<c::Bound> {
+            if (object == Py_None) {
+                return std::nullopt;
+            }
+            auto value = core_value(core_item(object, 0));
+            return core_item(object, 1) == Py_True ? c::Conditions::inclusive(std::move(value))
+                                                   : c::Conditions::exclusive(std::move(value));
+        };
+        return c::Conditions::leaf(
+            property, std::move(look),
+            c::Conditions::in_range(bound(core_item(test, 1)), bound(core_item(test, 2))));
+    }
+    throw c::ValueError(c::ValueFault::invalid_condition);
+}
+
+struct CoreCursor {
+    Connection *owner;
+    c::InstanceCursor value;
+    PyObject *database;
+
+    ~CoreCursor() {
+        Py_DECREF(database);
+    }
+};
+
+struct CoreHistory {
+    Connection *owner;
+    c::HistorySnapshot value;
+    PyObject *database;
+
+    ~CoreHistory() {
+        Py_DECREF(database);
+    }
+};
+
+void core_destroy_cursor(PyObject *capsule) {
+    auto *value = static_cast<CoreCursor *>(PyCapsule_GetPointer(capsule, core_cursor_tag));
+    if (!value) {
+        PyErr_Clear();
+        return;
+    }
+    delete value;
+}
+
+void core_destroy_history(PyObject *capsule) {
+    auto *value = static_cast<CoreHistory *>(PyCapsule_GetPointer(capsule, core_history_tag));
+    if (!value) {
+        PyErr_Clear();
+        return;
+    }
+    delete value;
+}
+
+PyObject *core_wrap_cursor(Connection &owner, c::InstanceCursor value, PyObject *database) {
+    auto owned =
+        std::unique_ptr<CoreCursor>(new CoreCursor{&owner, std::move(value), Py_NewRef(database)});
+    auto *result = PyCapsule_New(owned.get(), core_cursor_tag, core_destroy_cursor);
+    if (result) {
+        static_cast<void>(owned.release());
+    }
+    return result;
+}
+
+PyObject *core_wrap_history(Connection &owner, c::HistorySnapshot value, PyObject *database) {
+    auto owned = std::unique_ptr<CoreHistory>(
+        new CoreHistory{&owner, std::move(value), Py_NewRef(database)});
+    auto *result = PyCapsule_New(owned.get(), core_history_tag, core_destroy_history);
+    if (result) {
+        static_cast<void>(owned.release());
+    }
+    return result;
+}
+
+c::PropertyRef core_property_ref(PyObject *object) {
+    return {c::Uuid::parse(model_text(core_item(object, 0))), model_text(core_item(object, 1)),
+            model_key(core_item(object, 2))};
+}
+
+PyObject *core_property_ref(const c::PropertyRef &property) {
+    PyOwner name(model_text(property.property));
+    PyOwner key(model_key(property.key));
+    if (!name.get() || !key.get()) {
+        throw PythonFailure{};
+    }
+    return Py_BuildValue("(sOO)", property.instance.text().c_str(), name.get(), key.get());
+}
+
+std::vector<c::PropertyRef> core_selection(PyObject *object) {
+    PyOwner sequence(PySequence_Fast(object, "selection must be a sequence"));
+    if (!sequence.get()) {
+        throw PythonFailure{};
+    }
+    std::vector<c::PropertyRef> result;
+    for (Py_ssize_t index = 0; index < PySequence_Fast_GET_SIZE(sequence.get()); ++index) {
+        result.push_back(core_property_ref(PySequence_Fast_GET_ITEM(sequence.get(), index)));
+    }
+    return result;
+}
+
+c::Handle core_history_source(const c::Handle &receiver, const std::optional<c::Uuid> &selected) {
+    return selected ? receiver.ancestor(*selected) : receiver;
+}
+
+PyObject *core_get_handle(PyObject *, PyObject *arguments) {
+    PyObject *database = nullptr;
+    PyObject *label = nullptr;
+    if (!PyArg_ParseTuple(arguments, "OO", &database, &label)) {
+        return nullptr;
+    }
+    auto *owner = connection(database);
+    if (!owner) {
+        return nullptr;
+    }
+    try {
+        const auto name = model_text(label);
+        return wrap_handle(
+            *owner, model_run(*owner, [&] { return owner->storage->get_handle(name); }), database);
+    } catch (const PythonFailure &) {
+        return nullptr;
+    } catch (...) {
+        translate();
+        return nullptr;
+    }
+}
+
+PyObject *core_call(PyObject *, PyObject *arguments) {
+    PyObject *database = nullptr;
+    PyObject *capsule = nullptr;
+    PyObject *args = nullptr;
+    const char *operation = nullptr;
+    if (!PyArg_ParseTuple(arguments, "OOsO!", &database, &capsule, &operation, &PyTuple_Type,
+                          &args)) {
+        return nullptr;
+    }
+    auto *owner = connection(database);
+    if (!owner) {
+        return nullptr;
+    }
+    try {
+        const std::string_view op(operation);
+        const auto item = [&](Py_ssize_t index) { return core_item(args, index); };
+        const auto text = [&](Py_ssize_t index) { return model_text(item(index)); };
+        const auto id = [&](Py_ssize_t index) { return c::Uuid::parse(text(index)); };
+        if (op == "database_identity") {
+            model_run(*owner, [] {});
+            return PyLong_FromUnsignedLongLong(owner->identity);
+        }
+        if (op == "is_read_only") {
+            model_run(*owner, [] {});
+            return PyBool_FromLong(owner->read_only);
+        }
+        if (op == "transaction_outcome") {
+            const auto handle_id = id(0);
+            const auto attempt = id(1);
+            const auto outcome = model_run(
+                *owner, [&] { return owner->storage->transaction_outcome(handle_id, attempt); });
+            const auto status = outcome.status() == c::TransactionStatus::committed ? "committed"
+                                : outcome.status() == c::TransactionStatus::not_committed
+                                    ? "not_committed"
+                                    : "unknown";
+            PyOwner change(outcome.change() ? PyLong_FromUnsignedLongLong(
+                                                  c::NumericCodec::to_external(*outcome.change()))
+                                            : Py_NewRef(Py_None));
+            if (!change.get()) {
+                return nullptr;
+            }
+            return Py_BuildValue("(sO)", status, change.get());
+        }
+        auto *bound = static_cast<BoundHandle *>(PyCapsule_GetPointer(capsule, handle_tag));
+        if (!bound) {
+            return nullptr;
+        }
+        if (bound->owner != owner) {
+            throw std::invalid_argument("handle belongs to another native session");
+        }
+        auto &handle = bound->value;
+        if (op == "get_id") {
+            return model_text(model_run(*owner, [&] { return handle.uuid().text(); }));
+        }
+        if (op == "get_version") {
+            return core_version(model_run(*owner, [&] { return handle.version(); }));
+        }
+        if (op == "in_transaction") {
+            return PyBool_FromLong(model_run(
+                *owner, [&] { return handle.in_transaction() == c::InTransaction::open; }));
+        }
+        if (op == "is_fixed") {
+            return PyBool_FromLong(
+                model_run(*owner, [&] { return handle.pinning() == c::Pinning::fixed; }));
+        }
+        if (op == "is_closed") {
+            return PyBool_FromLong(
+                model_run(*owner, [&] { return handle.closure() == c::ClosureState::closed; }));
+        }
+        if (op == "at") {
+            if (PyLong_Check(item(0))) {
+                const auto change = core_change(item(0));
+                return wrap_handle(*owner, model_run(*owner, [&] { return handle.at(change); }),
+                                   database);
+            }
+            const auto version = core_version(item(0));
+            return wrap_handle(*owner, model_run(*owner, [&] { return handle.at(version); }),
+                               database);
+        }
+        if (op == "snapshot") {
+            const auto state =
+                item(0) == Py_True ? c::SnapshotState::committed : c::SnapshotState::visible;
+            return wrap_handle(*owner, model_run(*owner, [&] { return handle.snapshot(state); }),
+                               database);
+        }
+        if (op == "begin" || op == "rollback" || op == "close_handle") {
+            model_run(*owner, [&] {
+                if (op == "begin") {
+                    handle.start_transaction();
+                } else if (op == "rollback") {
+                    handle.rollback();
+                } else {
+                    if (handle.closure() != c::ClosureState::closed) {
+                        handle.close();
+                    }
+                }
+            });
+            Py_RETURN_NONE;
+        }
+        if (op == "commit") {
+            return PyLong_FromUnsignedLongLong(
+                c::NumericCodec::to_external(model_run(*owner, [&] { return handle.commit(); })));
+        }
+        if (op == "find_concept") {
+            const auto name = text(0);
+            const auto found = model_run(*owner, [&] { return handle.try_find_concept(name); });
+            return found ? model_text(found->text()) : Py_NewRef(Py_None);
+        }
+        if (op == "concept_of" || op == "concept_name") {
+            const auto identity = id(0);
+            return model_text(model_run(*owner, [&] {
+                return op == "concept_of" ? handle.concept_of(identity).text()
+                                          : handle.concept_name(identity);
+            }));
+        }
+        if (op == "concept_is_a") {
+            const auto concept_id = id(0);
+            const auto ancestor = id(1);
+            return PyBool_FromLong(
+                model_run(*owner, [&] { return handle.concept_is_a(concept_id, ancestor); }));
+        }
+        if (op == "create_instance") {
+            const auto concept_id = id(0);
+            const auto name = text(1);
+            PyOwner sequence(PySequence_Fast(item(2), "initial properties must be a sequence"));
+            if (!sequence.get()) {
+                throw PythonFailure{};
+            }
+            std::vector<c::InitialProperty> initial;
+            for (Py_ssize_t index = 0; index < PySequence_Fast_GET_SIZE(sequence.get()); ++index) {
+                auto *row = PySequence_Fast_GET_ITEM(sequence.get(), index);
+                initial.push_back({model_text(core_item(row, 0)), model_key(core_item(row, 1)),
+                                   core_value(core_item(row, 2))});
+            }
+            return model_text(model_run(
+                *owner, [&] { return handle.create_instance(concept_id, name, initial).text(); }));
+        }
+        if (op == "try_get" || op == "set" || op == "remove") {
+            const auto instance = id(0);
+            const auto property = text(1);
+            const auto key = model_key(item(2));
+            if (op == "try_get") {
+                return core_optional(
+                    model_run(*owner, [&] { return handle.try_get(instance, property, key); }));
+            }
+            if (op == "set") {
+                const auto value = core_value(item(3));
+                model_run(*owner, [&] { handle.set(instance, property, key, value); });
+            } else {
+                model_run(*owner, [&] { handle.remove(instance, property, key); });
+            }
+            Py_RETURN_NONE;
+        }
+        if (op == "keys") {
+            const auto instance = id(0);
+            const auto property = text(1);
+            return core_list(model_run(*owner, [&] { return handle.keys(instance, property); }),
+                             [](const auto &key) { return model_key(key); });
+        }
+        if (op == "definitions") {
+            const auto concept_id = id(0);
+            const auto own = item(1) == Py_True;
+            return core_list(model_run(*owner,
+                                       [&] {
+                                           return own ? handle.own_property_definitions(concept_id)
+                                                      : handle.all_property_definitions(concept_id);
+                                       }),
+                             core_definition);
+        }
+        if (op == "property_definition") {
+            const auto concept_id = id(0);
+            const auto property = text(1);
+            const auto definition =
+                model_run(*owner, [&] { return handle.property_definition(concept_id, property); });
+            return definition ? core_definition(*definition) : Py_NewRef(Py_None);
+        }
+        if (op == "instance_reading") {
+            const auto instance = id(0);
+            const auto property = text(1);
+            return core_property_reading(
+                model_run(*owner, [&] { return handle.reading(instance, property); }));
+        }
+        if (op == "define_property") {
+            const auto concept_id = id(0);
+            const auto name = text(1);
+            const auto type = c::parse_type(text(2));
+            const auto required = item(3) == Py_True;
+            const auto default_value =
+                item(4) == Py_None ? std::nullopt : std::optional(core_value(item(4)));
+            const auto property_id = model_run(*owner, [&] {
+                for (const auto &existing : handle.own_property_definitions(concept_id)) {
+                    if (existing.name == name) {
+                        handle.remove(existing.definition, "default");
+                        handle.set(existing.definition, "property_type", c::Key::none(),
+                                   c::Value::string(std::string(c::type_name(type))));
+                        handle.set(existing.definition, "required", c::Key::none(),
+                                   c::Value::boolean(required));
+                        if (default_value) {
+                            handle.set(existing.definition, "default", c::Key::none(),
+                                       *default_value);
+                        }
+                        return existing.definition;
+                    }
+                }
+                std::vector<c::InitialProperty> initial{
+                    {"property_type", c::Key::none(),
+                     c::Value::string(std::string(c::type_name(type)))},
+                    {"required", c::Key::none(), c::Value::boolean(required)}};
+                if (default_value) {
+                    initial.push_back({"default", c::Key::none(), *default_value});
+                }
+                const auto property =
+                    handle.create_instance(c::builtins::property_id, name, initial);
+                handle.set(concept_id, "properties", c::Key::text(name),
+                           c::Value::reference(property));
+                return property;
+            });
+            return model_text(property_id.text());
+        }
+        if (op == "use_property") {
+            const auto concept_id = id(0);
+            const auto property_id = id(1);
+            model_run(*owner, [&] {
+                const auto name = handle.get(property_id, "name");
+                handle.set(concept_id, "properties", c::Key::text(name.as_string()),
+                           c::Value::reference(property_id));
+            });
+            Py_RETURN_NONE;
+        }
+        if (op == "try_get_store" || op == "set_store") {
+            const auto property = text(0);
+            const auto key = model_key(item(1));
+            if (op == "try_get_store") {
+                return core_optional(
+                    model_run(*owner, [&] { return handle.try_get_store(property, key); }));
+            }
+            const auto value = core_value(item(2));
+            model_run(*owner, [&] { handle.set_store(property, key, value); });
+            Py_RETURN_NONE;
+        }
+        if (op == "instances_of" || op == "find") {
+            const auto concept_id = id(0);
+            if (op == "instances_of") {
+                return core_wrap_cursor(
+                    *owner, model_run(*owner, [&] { return handle.instances_of(concept_id); }),
+                    database);
+            }
+            const auto condition = core_condition(item(1));
+            return core_wrap_cursor(
+                *owner, model_run(*owner, [&] { return handle.find(concept_id, condition); }),
+                database);
+        }
+        if (op == "cursor_next") {
+            auto *cursor =
+                static_cast<CoreCursor *>(PyCapsule_GetPointer(item(0), core_cursor_tag));
+            if (!cursor) {
+                return nullptr;
+            }
+            if (cursor->owner != owner) {
+                throw std::invalid_argument("cursor belongs to another native session");
+            }
+            const auto metadata = model_run(*owner, [&]() -> std::optional<CoreMetadata> {
+                const auto row = cursor->value.next();
+                return row ? std::optional(core_capture(*row)) : std::nullopt;
+            });
+            return metadata ? core_metadata(*metadata) : Py_NewRef(Py_None);
+        }
+        if (op == "describe_instance") {
+            const auto instance = id(0);
+            return core_metadata(
+                model_run(*owner, [&] { return core_describe(handle.snapshot(), instance); }));
+        }
+        if (op == "schema") {
+            const auto concept_id = id(0);
+            const auto captured = model_run(*owner, [&] {
+                const auto schema = handle.fixed();
+                return std::pair{schema.version(), core_schema(schema, concept_id)};
+            });
+            PyOwner result(PyDict_New());
+            if (!result.get()) {
+                throw PythonFailure{};
+            }
+            core_field(result.get(), "version", core_version(captured.first));
+            core_field(result.get(), "descriptors", core_descriptors(captured.second));
+            return result.release();
+        }
+        if (op == "reading") {
+            const auto instance = id(0);
+            const auto property = text(1);
+            const auto key = model_key(item(2));
+            auto *cached = item(3);
+            const auto entries = item(4) == Py_True;
+            const auto state =
+                item(5) == Py_True ? c::SnapshotState::committed : c::SnapshotState::visible;
+            const auto captured = model_run(*owner, [&] {
+                auto snapshot = handle.snapshot(state);
+                return std::pair{snapshot, snapshot.view_identity()};
+            });
+            PyOwner token(core_token(captured.second));
+            if (cached != Py_None) {
+                const auto equal = PyObject_RichCompareBool(cached, token.get(), Py_EQ);
+                if (equal < 0) {
+                    throw PythonFailure{};
+                }
+                if (equal != 0) {
+                    Py_RETURN_NONE;
+                }
+            }
+            const auto metadata =
+                model_run(*owner, [&] { return core_describe(captured.first, instance); });
+
+            struct Reading {
+                c::PropertyDefinition definition;
+                std::optional<c::Value> value;
+                std::vector<std::pair<c::Key, c::Value>> entries;
+                std::optional<CoreMetadata> reference;
+                std::vector<std::pair<c::Key, CoreMetadata>> references;
+            };
+
+            const auto reading = model_run(*owner, [&] {
+                const auto &snapshot = captured.first;
+                const auto definition =
+                    snapshot.property_definition(snapshot.concept_of(instance), property);
+                if (!definition) {
+                    throw c::KeyError(c::KeyFault::unknown_property);
+                }
+                Reading result{*definition, snapshot.try_get(instance, property, key), {}, {}, {}};
+                const auto describe_reference =
+                    [&](const c::Value &value) -> std::optional<CoreMetadata> {
+                    if (value.is_reference() && !value.is_null_reference()) {
+                        return core_describe(snapshot, *value.as_reference());
+                    }
+                    return std::nullopt;
+                };
+                if (result.value) {
+                    result.reference = describe_reference(*result.value);
+                } else if (definition->default_value) {
+                    result.reference = describe_reference(*definition->default_value);
+                }
+                if (entries) {
+                    for (const auto &entry_key : snapshot.keys(instance, property)) {
+                        if (entry_key.is_none()) {
+                            continue;
+                        }
+                        if (const auto value = snapshot.try_get(instance, property, entry_key)) {
+                            result.entries.emplace_back(entry_key, *value);
+                            if (const auto reference = describe_reference(*value)) {
+                                result.references.emplace_back(entry_key, *reference);
+                            }
+                        }
+                    }
+                }
+                return result;
+            });
+            PyOwner result(PyDict_New());
+            if (!result.get()) {
+                throw PythonFailure{};
+            }
+            core_field(result.get(), "metadata", core_metadata(metadata));
+            core_field(result.get(), "definition", core_definition(reading.definition));
+            core_field(result.get(), "value", core_optional(reading.value));
+            core_field(result.get(), "token", token.release());
+            core_field(result.get(), "reference",
+                       reading.reference ? core_metadata(*reading.reference) : Py_NewRef(Py_None));
+            core_field(result.get(), "entries",
+                       entries ? core_list(reading.entries,
+                                           [](const auto &entry) {
+                                               PyOwner key_object(model_key(entry.first));
+                                               PyOwner value(core_value(entry.second));
+                                               return Py_BuildValue("(OO)", key_object.get(),
+                                                                    value.get());
+                                           })
+                               : Py_NewRef(Py_None));
+            core_field(result.get(), "references",
+                       entries ? core_list(reading.references,
+                                           [](const auto &entry) {
+                                               PyOwner key_object(model_key(entry.first));
+                                               PyOwner metadata(core_metadata(entry.second));
+                                               return Py_BuildValue("(OO)", key_object.get(),
+                                                                    metadata.get());
+                                           })
+                               : PyList_New(0));
+            return result.release();
+        }
+        if (op == "get_parent_ids") {
+            const auto version = model_run(*owner, [&] { return handle.version(); });
+            if (version.layers().size() > 1) {
+                return Py_BuildValue("[s]", version.layers()[1].handle.text().c_str());
+            }
+            return PyList_New(0);
+        }
+        if (op == "create_handle") {
+            const auto mode = text(0);
+            if (PyTuple_Size(args) > 1 && PySequence_Size(item(1)) != 0) {
+                reason_error("NotAllowed", "multiple_parents_unsupported");
+                return nullptr;
+            }
+            if (mode != "overlay" && mode != "cow") {
+                throw std::invalid_argument("unknown child handle mode");
+            }
+            return wrap_handle(*owner,
+                               model_run(*owner,
+                                         [&] {
+                                             return handle.create_handle(
+                                                 mode == "overlay" ? c::HandleMode::overlay
+                                                                   : c::HandleMode::cow);
+                                         }),
+                               database);
+        }
+        if (op == "children") {
+            return core_list(
+                model_run(*owner, [&] { return handle.children(); }),
+                [&](const auto &child) { return wrap_handle(*owner, child, database); });
+        }
+        if (op == "merge_to_parent") {
+            if (PyTuple_Size(args) > 1 && item(1) != Py_None) {
+                auto *parent =
+                    static_cast<BoundHandle *>(PyCapsule_GetPointer(item(1), handle_tag));
+                if (!parent) {
+                    return nullptr;
+                }
+                if (parent->owner != owner) {
+                    throw std::invalid_argument("merge parent belongs to another native session");
+                }
+                const auto correct = model_run(*owner, [&] {
+                    const auto layers = handle.version().layers();
+                    return layers.size() > 1 && layers[1].handle == parent->value.uuid();
+                });
+                if (!correct) {
+                    reason_error("NotAllowed", "unsupported_merge_parent");
+                    return nullptr;
+                }
+            }
+            const auto all = item(0) == Py_None;
+            const auto selection = all ? std::vector<c::PropertyRef>{} : core_selection(item(0));
+            return PyLong_FromUnsignedLongLong(c::NumericCodec::to_external(model_run(*owner, [&] {
+                return all ? handle.merge_all_to_parent() : handle.merge_to_parent(selection);
+            })));
+        }
+        if (op == "last_change") {
+            const auto instance = id(0);
+            return core_layer(model_run(*owner, [&] { return handle.last_change(instance); }));
+        }
+        if (op == "change_before") {
+            const auto instance = id(0);
+            const auto before = core_layer(item(1));
+            const auto change =
+                model_run(*owner, [&] { return handle.change_before(instance, before); });
+            return change ? core_layer(*change) : Py_NewRef(Py_None);
+        }
+        if (op == "previous_transaction" || op == "next_transaction") {
+            const auto coordinate = core_change(item(0));
+            const auto change = model_run(*owner, [&] {
+                return op == "previous_transaction" ? handle.previous_transaction(coordinate)
+                                                    : handle.next_transaction(coordinate);
+            });
+            return change ? core_layer(*change) : Py_NewRef(Py_None);
+        }
+        if (op == "changes_touching") {
+            const auto selection = core_selection(item(0));
+            return core_list(model_run(*owner, [&] { return handle.changes_touching(selection); }),
+                             [](const auto &change) { return core_layer(change); });
+        }
+        if (op == "last_property_change") {
+            const auto property = core_property_ref(item(0));
+            const auto selected = item(1) != Py_None ? std::optional(id(1)) : std::nullopt;
+            const auto change = model_run(*owner, [&]() -> std::optional<c::LayerChange> {
+                const auto source = core_history_source(handle, selected);
+                const auto layer = source.uuid();
+                auto cursor = source.property_history(property);
+                if (auto entry = cursor.current()) {
+                    do {
+                        if (entry->source.handle == layer) {
+                            return entry->source;
+                        }
+                        if (!cursor.previous()) {
+                            break;
+                        }
+                        entry = cursor.current();
+                    } while (entry);
+                }
+                return std::nullopt;
+            });
+            return change ? core_layer(*change) : Py_NewRef(Py_None);
+        }
+        if (op == "iterator_for") {
+            const auto selection = core_selection(item(0));
+            const auto selected = item(1) != Py_None ? std::optional(id(1)) : std::nullopt;
+            const auto snapshots = model_run(*owner, [&] {
+                const auto source = core_history_source(handle, selected);
+                const auto layer = source.uuid();
+                auto changes = source.changes_touching(selection);
+                std::ranges::sort(changes, {}, &c::LayerChange::change);
+                std::vector<c::Handle> result;
+                std::optional<c::LayerChange> previous;
+                for (const auto &change : changes) {
+                    if (change.handle == layer && (!previous || *previous != change)) {
+                        result.push_back(source.at(change.change));
+                        previous = change;
+                    }
+                }
+                return result;
+            });
+            return core_list(snapshots, [&](const auto &snapshot) {
+                return wrap_handle(*owner, snapshot, database);
+            });
+        }
+        if (op == "changed_properties") {
+            const auto coordinate = core_layer(item(0));
+            return core_list(
+                model_run(*owner, [&] { return handle.changed_properties(coordinate); }),
+                [](const auto &property) { return core_property_ref(property); });
+        }
+        if (op == "history" || op == "property_history") {
+            const auto instance = op == "history" ? id(0) : core_property_ref(item(0)).instance;
+            const auto property =
+                op == "property_history" ? std::optional(core_property_ref(item(0))) : std::nullopt;
+            const auto selected =
+                PyTuple_Size(args) > 1 && item(1) != Py_None ? std::optional(id(1)) : std::nullopt;
+            const auto rows = model_run(*owner, [&] {
+                const auto source = core_history_source(handle, selected);
+                const auto layer = source.uuid();
+                auto cursor = property ? source.property_history(*property)
+                                       : source.instance_history(instance);
+                std::vector<c::HistoryEntry> result;
+                if (auto entry = cursor.current()) {
+                    if (entry->source.handle == layer) {
+                        result.push_back(*entry);
+                    }
+                    while (cursor.previous()) {
+                        entry = cursor.current();
+                        if (entry->source.handle == layer) {
+                            result.push_back(*entry);
+                        }
+                    }
+                }
+                std::ranges::reverse(result);
+                return result;
+            });
+            return core_list(rows, [&](const auto &row) {
+                PyOwner coordinate(core_layer(row.source));
+                PyOwner snapshot(core_wrap_history(*owner, row.state, database));
+                const auto concept_id = model_run(*owner, [&] { return row.state.concept_uuid(); });
+                return Py_BuildValue("(OOs)", coordinate.get(), snapshot.get(),
+                                     concept_id.text().c_str());
+            });
+        }
+        if (op == "history_get" || op == "history_keys" || op == "history_reading") {
+            auto *snapshot =
+                static_cast<CoreHistory *>(PyCapsule_GetPointer(item(0), core_history_tag));
+            if (!snapshot) {
+                return nullptr;
+            }
+            if (snapshot->owner != owner) {
+                throw std::invalid_argument("history belongs to another native session");
+            }
+            const auto property = text(1);
+            if (op == "history_reading") {
+                const auto reading =
+                    model_run(*owner, [&] { return snapshot->value.reading(property); });
+                return core_property_reading(reading);
+            }
+            if (op == "history_keys") {
+                return core_list(model_run(*owner, [&] { return snapshot->value.keys(property); }),
+                                 [](const auto &key) { return model_key(key); });
+            }
+            const auto key = model_key(item(2));
+            return core_optional(
+                model_run(*owner, [&] { return snapshot->value.try_get(property, key); }));
+        }
+        throw std::invalid_argument("unknown Core provider operation");
+    } catch (const PythonFailure &) {
+        return nullptr;
+    } catch (...) {
+        translate();
+        return nullptr;
+    }
+}

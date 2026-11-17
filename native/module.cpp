@@ -1,4 +1,6 @@
 #include "python_api.h"
+#include <algorithm>
+#include <atomic>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -167,9 +169,187 @@ const char *operation_name(f::IoFault operation) noexcept {
     return "native_io";
 }
 
+void translate() noexcept;
+
+void expose_cleanup(PyObject *primary, const std::exception_ptr &failure) noexcept {
+    if (!failure) {
+        return;
+    }
+    try {
+        std::rethrow_exception(failure);
+    } catch (...) {
+        translate();
+    }
+
+    PyObject *type = nullptr;
+    PyObject *cleanup = nullptr;
+    PyObject *traceback = nullptr;
+    PyErr_Fetch(&type, &cleanup, &traceback);
+    PyErr_NormalizeException(&type, &cleanup, &traceback);
+    if (cleanup) {
+        if (PyObject_SetAttrString(primary, "cleanup_error", cleanup) < 0) {
+            PyErr_Clear();
+        }
+        PyObject *note = PyUnicode_FromFormat("Cleanup also failed: %S", cleanup);
+        if (note) {
+            PyObject *added = PyObject_CallMethod(primary, "add_note", "O", note);
+            Py_XDECREF(added);
+            Py_DECREF(note);
+        }
+    }
+    // Secondary diagnostics must never replace the original journal failure.
+    PyErr_Clear();
+    Py_XDECREF(type);
+    Py_XDECREF(cleanup);
+    Py_XDECREF(traceback);
+}
+
+void translate_journal(const s::JournalError &error) noexcept {
+    if (error.result().cause) {
+        try {
+            std::rethrow_exception(error.result().cause);
+        } catch (...) {
+            translate();
+        }
+    } else {
+        PyErr_SetString(PyExc_OSError, error.what());
+    }
+
+    PyObject *cause_type = nullptr;
+    PyObject *cause = nullptr;
+    PyObject *traceback = nullptr;
+    PyErr_Fetch(&cause_type, &cause, &traceback);
+    PyErr_NormalizeException(&cause_type, &cause, &traceback);
+    if (!cause_type || !cause) {
+        Py_XDECREF(cause_type);
+        Py_XDECREF(cause);
+        Py_XDECREF(traceback);
+        return;
+    }
+    expose_cleanup(cause, error.result().cleanup);
+
+    const auto staging = error.phase() == s::JournalErrorPhase::staging &&
+                         error.known_noncommit() && error.result().failure == s::JournalFailure::io;
+    const auto unknown = error.result().durability == s::Durability::unknown;
+    if ((staging || unknown) && error.handle_uuid() && error.attempt_uuid()) {
+        PyObject *package = PyImport_ImportModule("gyldan_core");
+        PyObject *type = package ? PyObject_GetAttrString(package, staging ? "StagingIOError"
+                                                                           : "CommitOutcomeUnknown")
+                                 : nullptr;
+        Py_XDECREF(package);
+        PyObject *wrapped = nullptr;
+        if (type) {
+            if (staging) {
+                wrapped =
+                    PyObject_CallFunction(type, "Oss", cause, error.handle_uuid()->text().c_str(),
+                                          error.attempt_uuid()->text().c_str());
+            } else {
+                wrapped = PyObject_CallFunction(type, "sss", "outcome_unknown",
+                                                error.handle_uuid()->text().c_str(),
+                                                error.attempt_uuid()->text().c_str());
+                if (wrapped) {
+                    PyException_SetCause(wrapped, Py_NewRef(cause));
+                }
+            }
+        }
+        if (wrapped) {
+            for (const auto *name :
+                 {"operation", "unsupported_capability", "native_category", "cleanup_error"}) {
+                PyObject *attribute = PyObject_GetAttrString(cause, name);
+                if (attribute) {
+                    if (PyObject_SetAttrString(wrapped, name, attribute) < 0) {
+                        PyErr_Clear();
+                    }
+                    Py_DECREF(attribute);
+                } else {
+                    PyErr_Clear();
+                }
+            }
+            PyErr_SetObject(type, wrapped);
+            Py_DECREF(wrapped);
+        }
+        Py_XDECREF(type);
+        Py_DECREF(cause_type);
+        Py_DECREF(cause);
+        Py_XDECREF(traceback);
+        return;
+    }
+    PyObject *phase =
+        PyUnicode_FromString(error.phase() == s::JournalErrorPhase::staging ? "staging" : "commit");
+    PyObject *known_noncommit = PyBool_FromLong(error.known_noncommit());
+    if (phase && known_noncommit && PyObject_SetAttrString(cause, "phase", phase) == 0 &&
+        PyObject_SetAttrString(cause, "known_noncommit", known_noncommit) == 0) {
+        PyErr_SetObject(cause_type, cause);
+    }
+    Py_XDECREF(phase);
+    Py_XDECREF(known_noncommit);
+    Py_DECREF(cause_type);
+    Py_DECREF(cause);
+    Py_XDECREF(traceback);
+}
+
 void translate() noexcept {
     try {
         throw;
+    } catch (const s::JournalError &error) {
+        translate_journal(error);
+    } catch (const gyldan::core::CommitOutcomeUnknown &error) {
+        PyObject *package = PyImport_ImportModule("gyldan_core");
+        if (!package) {
+            return;
+        }
+        PyObject *type = PyObject_GetAttrString(package, "CommitOutcomeUnknown");
+        Py_DECREF(package);
+        if (!type) {
+            return;
+        }
+        PyObject *value =
+            PyObject_CallFunction(type, "sss", "outcome_unknown", error.handle().text().c_str(),
+                                  error.transaction().text().c_str());
+        if (value) {
+            PyErr_SetObject(type, value);
+            Py_DECREF(value);
+        }
+        Py_DECREF(type);
+    } catch (const gyldan::core::KeyError &error) {
+        const char *reason = "missing_value";
+        switch (error.reason()) {
+        case gyldan::core::KeyFault::unknown_instance: {
+            reason = "unknown_instance";
+            break;
+        }
+        case gyldan::core::KeyFault::unknown_concept: {
+            reason = "unknown_concept";
+            break;
+        }
+        case gyldan::core::KeyFault::unknown_property: {
+            reason = "unknown_property";
+            break;
+        }
+        case gyldan::core::KeyFault::unknown_change: {
+            reason = "unknown_change";
+            break;
+        }
+        case gyldan::core::KeyFault::missing_value: {
+            break;
+        }
+        }
+        reason_error("NotThere", reason);
+    } catch (const gyldan::core::StateError &error) {
+        std::string reason(error.what());
+        std::replace(reason.begin(), reason.end(), ' ', '_');
+        if (error.reason() == gyldan::core::StateFault::forked_session) {
+            reason = "forked_session";
+        }
+        if (error.reason() == gyldan::core::StateFault::invalid_cursor) {
+            reason = "invalid_cursor";
+        }
+        if (error.reason() == gyldan::core::StateFault::missing_metadata) {
+            reason = "missing_metadata";
+        }
+        reason_error(error.reason() == gyldan::core::StateFault::writer_busy ? "WriterBusy"
+                                                                             : "NotAllowed",
+                     reason.c_str());
     } catch (const f::IoError &error) {
         PyObject *path = error.subject().path() ? path_object(error.subject().path()->get())
                                                 : Py_NewRef(Py_None);
@@ -196,10 +376,42 @@ void translate() noexcept {
             Py_DECREF(value);
         }
     } catch (const gyldan::core::ValueError &error) {
-        reason_error("NotAcceptable",
-                     error.reason() == gyldan::core::ValueFault::invalid_segment_size
-                         ? "invalid_segment_size"
-                         : "native_value_refused");
+        std::string reason(error.what());
+        std::replace(reason.begin(), reason.end(), ' ', '_');
+        switch (error.reason()) {
+        case gyldan::core::ValueFault::invalid_segment_size: {
+            reason = "invalid_segment_size";
+            break;
+        }
+        case gyldan::core::ValueFault::invalid_version: {
+            reason = "invalid_version";
+            break;
+        }
+        case gyldan::core::ValueFault::no_entry_key: {
+            reason = "no_entry_key";
+            break;
+        }
+        case gyldan::core::ValueFault::nan_condition_value: {
+            reason = "nan_condition_value";
+            break;
+        }
+        case gyldan::core::ValueFault::unordered_condition_range: {
+            reason = "unordered_condition_range";
+            break;
+        }
+        case gyldan::core::ValueFault::mixed_condition_bounds: {
+            reason = "mixed_condition_bounds";
+            break;
+        }
+        case gyldan::core::ValueFault::value_too_large: {
+            reason = "value_too_large";
+            break;
+        }
+        default: {
+            break;
+        }
+        }
+        reason_error("NotAcceptable", reason.c_str());
     } catch (const s::DatabaseRefused &error) {
         reason_error("DatabaseRefused", refusal_name(error.reason()));
     } catch (const std::invalid_argument &error) {
@@ -249,12 +461,20 @@ struct Connection {
     std::unique_ptr<s::Storage> storage;
     ControlOwner control;
     std::string database;
+    bool read_only = false;
+    const std::uint64_t identity;
     std::mutex mutex;
 
-    explicit Connection(s::OpenedDatabase opened)
+    explicit Connection(s::OpenedDatabase opened, bool read_only_access = false)
         : storage(std::move(opened.storage)),
           control(std::make_shared<Control>(storage->logging_owner())),
-          database(opened.database.uuid().text()) {}
+          database(opened.database.uuid().text()), read_only(read_only_access),
+          identity(next_identity()) {}
+
+    static std::uint64_t next_identity() {
+        static std::atomic<std::uint64_t> next{1};
+        return next.fetch_add(1);
+    }
 
     void close() {
         std::lock_guard held(mutex);
@@ -335,9 +555,12 @@ PyObject *open_database(PyObject *, PyObject *args) {
                 }
             }
             f::DiskFolders folders;
-            result = std::make_unique<Connection>(s::Database<>::open(
-                folders, f::FolderPath::from_native(path_of(path)), std::move(selector),
-                read_only ? s::Access::read_only : s::Access::read_write, {}, std::move(sources)));
+            result = std::make_unique<Connection>(
+                s::Database<>::open(folders, f::FolderPath::from_native(path_of(path)),
+                                    std::move(selector),
+                                    read_only ? s::Access::read_only : s::Access::read_write, {},
+                                    std::move(sources)),
+                read_only != 0);
         }
         auto *capsule = PyCapsule_New(result.get(), connection_tag, destroy_connection);
         if (capsule) {
@@ -456,6 +679,16 @@ class PyOwner {
 
     PyOwner(const PyOwner &) = delete;
     PyOwner &operator=(const PyOwner &) = delete;
+
+    PyOwner(PyOwner &&other) noexcept : value_(other.release()) {}
+
+    PyOwner &operator=(PyOwner &&other) noexcept {
+        if (this != &other) {
+            Py_XDECREF(value_);
+            value_ = other.release();
+        }
+        return *this;
+    }
 
     PyObject *get() const noexcept {
         return value_;
@@ -704,7 +937,10 @@ PyObject *statistics(PyObject *, PyObject *capsule) {
 }
 
 #include "model_bridge.h"
+#include "core_provider.h"
 PyMethodDef methods[] = {
+    {"core_get_handle", core_get_handle, METH_VARARGS, "Open a complete native Core Py handle."},
+    {"core_call", core_call, METH_VARARGS, "Invoke the native Core Py provider."},
     {"get_handle", model_get_handle, METH_VARARGS, "Open a native Core model handle."},
     {"model_call", model_call, METH_VARARGS, "Invoke an operation on a native Core handle."},
     {"create_database", create_database, METH_VARARGS,
