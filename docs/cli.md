@@ -1,5 +1,9 @@
 # Command-line guide
 
+For a sequential walkthrough, see [worked examples](cli-examples.md). For every
+command, argument, option, default and response format, see the
+[CLI reference](cli-reference.md).
+
 The wheel installs `gyldan-shared`. `python -m gyldan_shared` provides the same
 commands. Global options go **before** the command. Output is JSON on stdout;
 errors go to stderr. Success exits 0, an operation failure exits 1 and argparse

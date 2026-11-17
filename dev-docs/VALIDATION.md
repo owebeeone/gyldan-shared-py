@@ -1,6 +1,34 @@
 # Validation
 
-## Native plugin matrix — 18 November 2026
+## Native scripting, CLI and user documentation — 18 November 2026
+
+The new model/CLI surface passes the complete installed-wheel regression suite:
+
+| Local environment | Configuration | Result |
+| --- | --- | --- |
+| Windows 11, MSVC 19.44, CPython 3.13.5 | Debug wheel | 25 passed, one expected Windows creation-capability skip |
+| WSL Linux, GCC 14.3, CPython 3.14.4 | Debug wheel | 26 passed, zero skips |
+| Windows 11, MSVC 19.44 | Release extension build | Built successfully with strict warnings |
+
+Both test runs build real wheels, install into isolated environments, run pip
+dependency checks and exercise the existing catalog/logging regressions plus
+native concepts, properties, bigint/reference transport, folders, rollback,
+read-only history and separate-process CLI reopening. The installed console
+entry point and `python -m gyldan_shared` are exercised. WSL also creates a
+fresh database and executes `docs/examples/books.py` against real native files.
+Windows creation remains the actual inherited durability refusal, not a bypass.
+
+Evidence: `build/user-cli/python-checks/pytest.xml` and
+`build/user-cli-wsl/python-checks/pytest.xml`. These are local results, not a new
+seven-profile GCI matrix. The earlier matrix below qualifies only the initial
+catalog/logging source. Mac/Pi and all-profile Release execution have not been
+rerun for this model/CLI expansion. No GitHub Actions were run or checked.
+
+The scripting handle is not the complete Core Py/ObjectHandle provider. Generic
+condition-tree bindings and generated Python object/folder adapters remain
+outside this implementation. Historical reads do not restore or rewrite data.
+
+## Initial catalog/logging plugin matrix — 18 November 2026
 
 All seven GCI profiles passed in both Debug and Release using the same source
 snapshot, `807da8b772292000a7771029144428c67a2a52cc8727ecabc5fef598f3bba1fd`.

@@ -8,6 +8,8 @@ database record containing references; it is different from a filesystem directo
 - [Create, reopen, define concepts and add records](getting-started.md)
 - [Folders and references](folders.md)
 - [Command-line guide](cli.md)
+- [Worked CLI examples](cli-examples.md)
+- [Complete CLI command and option reference](cli-reference.md)
 - [Complete runnable Python example](examples/books.py)
 
 Install the `gyldan-shared-py` wheel into Python 3.12 or newer:

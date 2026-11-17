@@ -36,11 +36,15 @@ query-expression binding. The pure Python object layer remains separate.
 ## User guide and CLI
 
 See [the user guide](docs/README.md), [Python examples](docs/getting-started.md),
-[folders](docs/folders.md) and [CLI reference](docs/cli.md).
+[folders](docs/folders.md), [worked CLI examples](docs/cli-examples.md) and
+[CLI reference](docs/cli-reference.md).
 
 ```sh
 gyldan-shared --catalog ./data create example
 gyldan-shared --catalog ./data --database example concepts
+gyldan-shared --catalog ./data --database example define Book --properties '{"title":"string","pages":"number"}'
+gyldan-shared --catalog ./data --database example add Book --values '{"title":"Dune","pages":412}'
+gyldan-shared --catalog ./data --database example list Book
 gyldan-shared --catalog ./data --database example versions
 ```
 
