@@ -411,7 +411,10 @@ PyObject* statistics(PyObject*, PyObject* capsule) {
             "failed", static_cast<unsigned long long>(value.failed.value()));
     } catch (...) { translate(); return nullptr; }
 }
+#include "model_bridge.h"
 PyMethodDef methods[] = {
+    {"get_handle", model_get_handle, METH_VARARGS, "Open a native Core model handle."},
+    {"model_call", model_call, METH_VARARGS, "Invoke an operation on a native Core handle."},
     {"create_database", create_database, METH_VARARGS, "Create through native Shared capabilities."},
     {"databases", databases, METH_O, "Inventory the native file-backed catalog."},
     {"open_database", open_database, METH_VARARGS, "Open Shared storage with optional pre-recovery logging."},

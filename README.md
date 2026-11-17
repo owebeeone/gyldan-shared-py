@@ -28,10 +28,25 @@ durable recursive-directory creation; the exception exposes
 existing native database works. This plugin preserves that error rather than
 weakening durability or substituting an in-memory database.
 
-This first native bridge exposes catalog create/list/open, session ownership,
-close and logging. It does **not** yet expose Core model handles, transactions,
-queries or the `ObjectHandle` provider API. The pure Python object layer and
-its reference provider remain usable independently.
+The bridge exposes catalog create/list/open, session ownership, logging and a
+native scripting handle for concepts, records, transactions, folders and
+historical reads. It is not yet the full Core Py / `ObjectHandle` provider or
+query-expression binding. The pure Python object layer remains separate.
+
+## User guide and CLI
+
+See [the user guide](docs/README.md), [Python examples](docs/getting-started.md),
+[folders](docs/folders.md) and [CLI reference](docs/cli.md).
+
+```sh
+gyldan-shared --catalog ./data create example
+gyldan-shared --catalog ./data --database example concepts
+gyldan-shared --catalog ./data --database example versions
+```
+
+The wheel installs `gyldan-shared`; `python -m gyldan_shared` is equivalent.
+Historical `list`/`show --at` reads never rewind the database. See the guide for
+the Windows creation capability limit, JSON value tags and transaction rules.
 
 ## Logging
 

@@ -1,0 +1,153 @@
+"""Command-line access to native Shared databases; all output is JSON."""
+import argparse
+from dataclasses import asdict
+import json
+from pathlib import Path
+import sys
+
+from . import Catalog
+
+
+def _nonnegative(text):
+    value = int(text)
+    if value < 0:
+        raise argparse.ArgumentTypeError("must be nonnegative")
+    return value
+
+
+def parser():
+    result = argparse.ArgumentParser(prog="gyldan-shared", description=__doc__)
+    result.add_argument("--catalog", default=".", help="directory containing native database files")
+    result.add_argument("--database", help="database name (required when the catalog has several databases)")
+    result.add_argument("--handle", default="main", help="logical root label, or an existing child UUID")
+    result.add_argument("--log-level", choices=("off", "trace", "debug", "info", "warning", "error", "critical"))
+    commands = result.add_subparsers(dest="command", required=True)
+    create = commands.add_parser("create", help="create a database and its builtin schema")
+    create.add_argument("name")
+    commands.add_parser("databases", help="inventory this catalog")
+    commands.add_parser("info", help="show database identity and current handle version")
+    commands.add_parser("versions", help="list committed changes in the selected handle, newest first")
+    for command, help_text in (("concepts", "list concept definitions"), ("list", "list instances of a concept"),
+                               ("show", "show one instance by UUID")):
+        sub = commands.add_parser(command, help=help_text)
+        if command == "list":
+            sub.add_argument("concept")
+        if command == "show":
+            sub.add_argument("id")
+        sub.add_argument("--at", help="read-only change number, or 'previous'; never rewinds the database")
+        if command != "show":
+            sub.add_argument("--limit", type=_nonnegative)
+            sub.add_argument("--offset", type=_nonnegative, default=0)
+    define = commands.add_parser("define", help="create a concept and its property definitions atomically")
+    define.add_argument("name")
+    definition = define.add_mutually_exclusive_group()
+    definition.add_argument("--properties", default="{}", help="JSON object: property name to type/metadata")
+    definition.add_argument("--properties-file", type=Path, help="UTF-8 JSON property definitions")
+    define.add_argument("--extends", action="append", default=[], metavar="CONCEPT")
+    for command in ("add", "set"):
+        sub = commands.add_parser(command, help="add a record" if command == "add" else "update scalar properties")
+        sub.add_argument("concept" if command == "add" else "id")
+        values = sub.add_mutually_exclusive_group(required=True)
+        values.add_argument("--values", help="JSON object of scalar property values")
+        values.add_argument("--file", type=Path, help="read values from UTF-8 JSON, avoiding shell quoting")
+    remove = commands.add_parser("remove-property", help="remove one scalar or keyed value (not an instance)")
+    remove.add_argument("id")
+    remove.add_argument("property")
+    remove.add_argument("--key", help="JSON key, e.g. a quoted UUID string")
+    commands.add_parser("folders-install", help="install FolderEntry and Folder schema once")
+    folder = commands.add_parser("folder-create", help="create a Folder instance")
+    folder.add_argument("name")
+    for command in ("folder-add", "folder-remove"):
+        sub = commands.add_parser(command, help="add/remove folder membership")
+        sub.add_argument("folder", help="Folder instance UUID")
+        sub.add_argument("entry", help="FolderEntry-derived instance UUID")
+    return result
+
+
+def _object(text=None, file=None):
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"duplicate JSON field: {key}")
+            result[key] = value
+        return result
+    def invalid_constant(value):
+        raise ValueError(f"nonstandard JSON number: {value}")
+    value = json.loads(file.read_text(encoding="utf-8") if file else text,
+                       object_pairs_hook=unique, parse_constant=invalid_constant)
+    if not isinstance(value, dict):
+        raise ValueError("expected a JSON object")
+    return value
+
+
+def execute(args):
+    catalog = Catalog(args.catalog)
+    if args.command == "databases":
+        return [asdict(info) for info in catalog.databases()]
+    if args.command == "create":
+        with catalog.create(args.name, log_level=args.log_level) as database:
+            return {"database_id": database.database_id(), "name": args.name,
+                    "version": database.get_handle(args.handle).version}
+    write = args.command in {"define", "add", "set", "remove-property", "folders-install",
+                             "folder-create", "folder-add", "folder-remove"}
+    # Validate caller JSON before opening native storage or starting an attempt.
+    values = None
+    if args.command in {"add", "set"}:
+        values = _object(args.values, args.file)
+    if args.command == "define":
+        values = _object(args.properties, args.properties_file)
+    key = json.loads(args.key) if args.command == "remove-property" and args.key is not None else None
+    with catalog.open(name=args.database, read_only=not write, log_level=args.log_level) as database:
+        handle = database.get_handle(args.handle)
+        at = getattr(args, "at", None)
+        if at is not None:
+            change = handle.previous_change() if at == "previous" else int(at)
+            if change is None:
+                raise ValueError("no previous committed change")
+            handle = handle.at(change)
+        if args.command == "info":
+            return {"database_id": database.database_id(), "version": handle.version}
+        if args.command == "versions":
+            return list(handle.versions())
+        if args.command in {"concepts", "list"}:
+            return handle.records("concept" if args.command == "concepts" else args.concept,
+                                  offset=args.offset, limit=args.limit)
+        if args.command == "show":
+            return handle.record(args.id)
+        with handle.transaction():
+            identity = None
+            if args.command == "define":
+                identity = handle.define_concept(args.name, values, extends=args.extends)
+            elif args.command == "add":
+                identity = handle.create_record(args.concept, values)
+            elif args.command == "set":
+                identity = args.id
+                for name, value in values.items():
+                    handle.set(identity, name, value)
+            elif args.command == "remove-property":
+                handle.remove(args.id, args.property, key=key)
+            elif args.command == "folders-install":
+                handle.install_folders()
+            elif args.command == "folder-create":
+                identity = handle.create_record("Folder", {"name": args.name})
+            elif args.command == "folder-add":
+                handle.add_to_folder(args.folder, args.entry)
+            elif args.command == "folder-remove":
+                handle.remove_from_folder(args.folder, args.entry)
+        return {"id": identity, "change": handle.last_commit}
+
+
+def main(argv=None):
+    args = parser().parse_args(argv)
+    try:
+        output = execute(args)
+        print(json.dumps(output, ensure_ascii=True, allow_nan=False, indent=2))
+        return 0
+    except (OSError, RuntimeError, ValueError, KeyError, TypeError, ImportError) as error:
+        print(f"gyldan-shared: {error}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

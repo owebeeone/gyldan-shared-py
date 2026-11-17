@@ -1,0 +1,110 @@
+import json
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import gyldan_shared as shared
+
+
+def test_native_schema_records_folders_history_and_reopen(native_catalog):
+    path, identity, _, _ = native_catalog
+    with shared.Catalog(path).open() as database:
+        handle = database.get_handle()
+        with handle.transaction():
+            handle.install_folders()
+        with handle.transaction():
+            handle.define_concept("Book", {"title": "string", "pages": "number", "large": "bigint"},
+                                  extends=("FolderEntry",))
+        with handle.transaction():
+            book = handle.create_record("Book", {"title": "Dune", "pages": 412,
+                                                 "large": {"$bigint": str(2**100)}})
+            shelf = handle.create_record("Folder", {"name": "Reading"})
+            handle.add_to_folder(shelf, book)
+        old = handle.change
+        assert handle.record(book)["properties"]["title"] == "Dune"
+        assert handle.record(book)["properties"]["large"] == {"$bigint": str(2**100)}
+        assert handle.record(shelf)["keyed"]["entries"] == [{"key": book, "value": {"$ref": book}}]
+        with pytest.raises(ValueError, match="abort"):
+            with handle.transaction():
+                handle.set(book, "title", "Not committed")
+                raise ValueError("abort")
+        assert handle.change == old
+        with handle.transaction():
+            handle.set(book, "title", "Dune Messiah")
+        assert handle.at(old).record(book)["properties"]["title"] == "Dune"
+        assert handle.previous_change() == old
+        with pytest.raises(RuntimeError):
+            handle.at(old).start_transaction()
+        assert len(handle.records("Book", limit=1)) == 1
+        assert handle.records("Book", offset=1) == []
+        assert handle.version[0][1] == old + 1
+    with pytest.raises(RuntimeError, match="closed"):
+        handle.record(book)
+    with shared.Catalog(path).open(database_id=identity, read_only=True) as reopened:
+        view = reopened.get_handle()
+        assert view.record(book)["properties"]["title"] == "Dune Messiah"
+        assert view.at(old).record(book)["properties"]["title"] == "Dune"
+
+
+def test_cli_real_native_database_across_processes(native_catalog, tmp_path):
+    path, _, _, _ = native_catalog
+    # The cross-platform native fixture seeds an unready root journal, not a
+    # completed database creation. Bootstrap through the public writable API.
+    with shared.Catalog(path).open() as database:
+        database.get_handle()
+    def run(*args, ok=True):
+        result = subprocess.run([sys.executable, "-m", "gyldan_shared", "--catalog", str(path),
+                                 "--database", "alpha", *args], capture_output=True, text=True,
+                                encoding="utf-8", timeout=60)
+        assert (result.returncode == 0) == ok, result.stderr
+        return json.loads(result.stdout) if ok else result
+    assert len(run("databases")) == 1
+    assert {r["properties"]["name"] for r in run("concepts")} >= {"concept", "property"}
+    run("define", "Note", "--properties", '{"text":"string"}')
+    source = tmp_path / "note.json"
+    source.write_text('{"text":"hello"}', encoding="utf-8")
+    created = run("add", "Note", "--file", str(source))
+    identity, change = created["id"], created["change"]
+    assert run("list", "Note")[0]["id"] == identity
+    run("set", identity, "--values", '{"text":"updated"}')
+    assert run("show", identity)["properties"]["text"] == "updated"
+    assert run("show", identity, "--at", str(change))["properties"]["text"] == "hello"
+    assert run("show", identity, "--at", "previous")["properties"]["text"] == "hello"
+    assert run("versions")[0] == change + 1
+    before = run("info")["version"]
+    run("add", "Note", "--values", '{"unknown":1}', ok=False)
+    assert run("info")["version"] == before
+    run("add", "Note", "--values", '{"text":"a","text":"b"}', ok=False)
+    assert run("info")["version"] == before
+    run("folders-install")
+    run("define", "Entry", "--extends", "FolderEntry")
+    entry = run("add", "Entry", "--values", '{"name":"One"}')["id"]
+    folder = run("folder-create", "Shelf")["id"]
+    run("folder-add", folder, entry)
+    assert run("show", folder)["keyed"]["entries"][0]["value"] == {"$ref": entry}
+    run("folder-remove", folder, entry)
+    assert "entries" not in run("show", folder)["keyed"]
+
+
+def test_cli_help_and_argument_errors_do_not_load_native():
+    code = "from gyldan_shared.cli import parser; import sys; parser().format_help(); assert 'gyldan_shared._native' not in sys.modules"
+    subprocess.run([sys.executable, "-I", "-c", code], check=True, timeout=30)
+    script = Path(sys.executable).parent / ("gyldan-shared.exe" if os.name == "nt" else "gyldan-shared")
+    result = subprocess.run([str(script), "--help"], check=True, capture_output=True, text=True, timeout=30)
+    assert "folders-install" in result.stdout and "versions" in result.stdout
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows refuses durable recursive-directory creation")
+def test_cli_create_new_database(tmp_path):
+    root = tmp_path / "new-catalog"
+    result = subprocess.run([sys.executable, "-m", "gyldan_shared", "--catalog", str(root), "create", "books"],
+                            check=True, capture_output=True, text=True, timeout=60)
+    identity = json.loads(result.stdout)["database_id"]
+    with shared.Catalog(root).open(name="books", read_only=True) as database:
+        assert database.database_id() == identity
+        assert database.get_handle().records("concept")
+    example = Path(__file__).resolve().parents[1] / "docs/examples/books.py"
+    subprocess.run([sys.executable, str(example), str(tmp_path / "example")],
+                   check=True, capture_output=True, text=True, timeout=60)

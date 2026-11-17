@@ -21,6 +21,14 @@
    contents, bypass missing durability or emulate Shared with the memory provider.
 9. Build installable native wheels and exercise installed packages through GCI
    on the configured Windows, Mac, WSL and Pi environments in Debug and Release.
-10. This initial surface is native catalog/session management and logging. It
-    does not claim the full Core Py Storage/Handle model-provider conformance,
-    model transactions/queries, subinterpreters or free-threaded qualification.
+10. The initial catalog/logging surface now also supplies a native scripting
+    handle: concepts, records, transactions, keyed folder references and
+    committed historical views. It does not claim full Core Py Storage/Handle
+    provider or query-expression conformance, subinterpreters or free-threaded
+    qualification. The existing C++ Engine owns model behavior throughout.
+11. Ship user documentation and a runnable example under `docs/`, plus an
+    argparse CLI (`gyldan-shared` and `python -m gyldan_shared`). Modifications
+    are atomic transactions; historical reads are read-only, not restoration.
+    Preserve JSON value/reference kinds and return nonzero on errors. Exercise
+    creation/reopening, schema/data, folders, rollback and history through the
+    actual installed native wheel; never use a reference-memory fallback.

@@ -9,10 +9,13 @@ description = "Native file-backed Shared catalog and logging plugin for Gyldan P
 requires-python = ">=3.12"
 dependencies = ["gyldan-core-py>=0.1.0,<0.2"]
 
+[project.scripts]
+gyldan-shared = "gyldan_shared.cli:main"
+
 [project.optional-dependencies]
 test = ["pytest>=8"]
 
 [tool.scikit-build]
 cmake.version = ">=3.25"
 wheel.packages = ["src/gyldan_shared"]
-sdist.include = ["CMakeLists.txt", "native/**", "src/gyldan_shared/**"]
+sdist.include = ["CMakeLists.txt", "native/**", "src/gyldan_shared/**", "docs/**"]

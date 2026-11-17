@@ -9,8 +9,29 @@ neither discovers this plugin nor imports it automatically.
 are delegated to native Shared. Creation uses `Database<>::create`, opening uses
 `Database<>::open`, and listing uses `shared::list`. Returned sessions own the
 actual native `Storage`, with its normal process/authority/recovery semantics.
-No model operations are implemented in Python and no model-handle binding is
-claimed by this initial administrative/logging surface.
+Model algorithms remain in C++. `NativeHandle` adds a scripting subset through
+`native/model_bridge.h`: explicit transactions, concept lookup/creation,
+scalar/keyed values, record scans, committed versions and historical views.
+Python convenience helpers assemble ordinary schema/data calls; they do not
+implement persistence, validation, history or a reference database.
+
+Each native model capsule pairs a Core Handle with its owning connection.
+Calls reject foreign-session capsules and closed sessions. Python handles retain
+their database wrapper. Arguments are converted while holding the GIL; native
+work releases it and serializes with connection close. Return values own their
+data and are converted only after restoring the GIL. The committed record-list
+path captures a fixed view before scanning and materializing records.
+
+The argparse CLI uses the same public native scripting API. Read commands open
+read-only sessions; writes use one explicit transaction. JSON validation precedes
+opening for schema/data inputs. Modifying commands print their own successful
+commit acknowledgment, not a potentially newer live change. Historical commands
+never publish a restore. Tagged references and bigint values preserve their
+distinct kinds across JSON/Python/C++ boundaries.
+
+This subset is not a full Core Py Storage/Handle implementation, generated
+ObjectHandle adapter or condition-tree binding. Those remain separate work.
+Native folder helpers use ordinary FolderEntry inheritance and keyed references.
 
 The CPython module owns typed C++ objects behind named capsules. Every capsule
 has a destructor. Logging controls acquire `Storage::logging_owner()` rather

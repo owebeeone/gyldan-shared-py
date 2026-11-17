@@ -1,7 +1,6 @@
 """Optional native Shared session and logging bridge.
 
-This initial bridge exposes native database opening, ownership and logging.
-It does not yet implement the Core Py model/Handle interfaces.
+The model bridge exposes a script/CLI subset, not the complete Core Py provider.
 """
 
 import importlib
@@ -64,6 +63,10 @@ class NativeDatabaseSession:
     def database_id(self):
         return self._extension.database_id(self._capsule)
 
+    def get_handle(self, name="main"):
+        from .model import NativeHandle
+        return NativeHandle(self, self._extension.get_handle(self._capsule, name))
+
     def logging_control(self):
         return self._logging
 
@@ -110,7 +113,7 @@ def open_database(path, *, database_id=None, name=None, root_journal=None,
     try:
         extension = importlib.import_module("gyldan_shared._native")
     except ImportError as error:
-        raise ImportError("native logging requires the gyldan-shared-py native extension") from error
+        raise ImportError("native Shared requires the gyldan-shared-py native extension") from error
     path = os.fspath(path)
     if not isinstance(path, str) or not path or "\0" in path:
         raise ValueError("database path must be a nonempty text path without NUL")
@@ -158,8 +161,8 @@ def create_database(path, name, *, log_level=None, log_directory=None, segment_s
 class Catalog:
     """Folder-bound native file catalog. No memory-provider fallback.
 
-    Returned sessions expose native ownership and logging. Core model/Handle
-    bindings are a separate surface and are not claimed by this initial plugin.
+    Sessions expose ownership, logging and a native model scripting subset.
+    The full Core Py/ObjectHandle provider remains a separate surface.
     """
     def __init__(self, path):
         self.path = os.fspath(path)
