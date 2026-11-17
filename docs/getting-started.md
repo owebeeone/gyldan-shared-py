@@ -83,6 +83,18 @@ be defined through ordinary `concept`/`property` objects, as used by
 `gyldan.folders`. Schema changes must commit before their new classes are used.
 Generated classes belong to their `ObjectHandle` view; retain instance UUIDs
 across sessions and look the objects up again after reopening.
+The object package includes its compiled YIDL template assembly and uses the
+YIDL/Astichi runtime to generate these wrappers. Installing `gyldan-python`
+supplies those runtime dependencies; the example needs no additional YIDL
+compilation command.
+
+At the Core Py boundary, values carry explicit `PropertyType` tags. A
+`PropertyValue(1, PropertyType.BIGINT)` remains bigint even though it fits in a
+normal number, and `PropertyValue(None, PropertyType.CONCEPT_INSTANCE)` remains
+a targetless reference distinct from `PropertyValue(None, PropertyType.NULL)`.
+For object maps, use `gyldan.KeyMap` with `QueryKey` keys to retain separate
+entries for `True`, `1` and `1.0`; a plain Python dictionary collapses those
+keys before the provider can inspect them.
 
 Queries send typed condition trees to native Engine. They test stored values,
 including pending values flushed by the object transaction; they do not match an
@@ -158,8 +170,10 @@ Records are plain dictionaries with `id`, `concept`, `properties` for scalar
 values and `keyed` for lists of `{key, value}` entries. Explicit null is `None`.
 A reference is `{"$ref": "target-uuid"}`; `{"$ref": None}` is a targetless
 reference, distinct from null. A bigint is `{"$bigint": "decimal digits"}`.
-Ordinary Python integers use the signed 64-bit number type; use the bigint tag
-for arbitrary-size values. Unicode strings preserve embedded NULs and length.
+In this record-oriented interface, bare Python integers use the signed 64-bit
+number type; use the bigint tag for arbitrary-size values. Object attributes
+instead follow their declared schema type, including `int` declarations for
+bigint. Unicode strings preserve embedded NULs and length.
 
 `records` reads a committed snapshot, including inherited instances. Its
 pagination currently scans the concept's identities; it is not an indexed
@@ -184,6 +198,15 @@ state or rewinds history. There may be no Book concept in an early version.
 Root bootstrap occupies change 1; rolled-back and no-op attempts add no committed
 change. Viewing old data and destructively restoring it are different actions;
 no destructive restore command is provided.
+
+Core Py handles also expose record and property history. `history`, `previous`,
+`last_change_number`, `last_property_change` and `iterator_for` accept an optional
+`layer_uuid` to select one visible ancestor. They report that layer's local
+changes only, bounded by the ancestor coordinate captured in the receiver's
+view. An active transaction or fixed view therefore cannot inspect a newer
+ancestor commit. `changed_properties` takes a `LayerChange`, preserving both the
+handle UUID and its local number. Numbers from different handles have no shared
+chronological ordering.
 
 ## Diagnostics
 

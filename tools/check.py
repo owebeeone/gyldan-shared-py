@@ -34,6 +34,11 @@ def main():
         env["CMAKE_GENERATOR_PLATFORM"] = generator_platform
     if toolset:
         env["CMAKE_GENERATOR_TOOLSET"] = toolset
+    # Build scratch can live on a roomier volume without moving the native
+    # database tests off the filesystem selected by the worker's TMPDIR.
+    build_env = dict(env)
+    if scratch := env.get("GYLDAN_SHARED_PY_BUILD_TMPDIR"):
+        build_env.update(TMPDIR=scratch, TEMP=scratch, TMP=scratch)
     definitions = {"GYLDAN_DEPENDENCY_ROOT": str(root.parent), "CMAKE_CXX_COMPILER": compiler,
                    "GYLDAN_SHARED_PY_BUILD_TESTS": "OFF"}
     if architectures:
@@ -43,8 +48,8 @@ def main():
     wheels = build / "wheels"
     wheels.mkdir(exist_ok=True)
     run(python, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", wheels,
-        root.parent / "gyldan-core-py", root.parent / "gyldan-python", environment=env)
-    run(python, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", wheels, *options, root, environment=env)
+        root.parent / "gyldan-core-py", root.parent / "gyldan-python", environment=build_env)
+    run(python, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", wheels, *options, root, environment=build_env)
     run(python, "-m", "pip", "install", "--force-reinstall", *sorted(wheels.glob("*.whl")), "pytest>=8", environment=env)
     run(python, "-m", "pip", "check", environment=env)
     env["GYLDAN_SHARED_PY_FIXTURE"] = str(fixture)

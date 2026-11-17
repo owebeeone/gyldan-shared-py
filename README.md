@@ -37,6 +37,10 @@ single-parent COW/overlay handles and merge delegate to native Core/Engine.
 Multiple-parent handle inheritance remains an explicitly unsupported native
 capability under CORE-144. The object layer and its YIDL generated class templates
 remain in the separate `gyldan-python` package; this provider supplies persistence.
+That package ships the compiled YIDL template assembly and uses the YIDL/Astichi
+runtime to generate wrapper classes from each view's validated schema facts.
+Applications install `gyldan-python` and its runtime dependencies; they do not
+need to compile a Book-specific YIDL file before using `ObjectHandle`.
 
 ```python
 from gyldan import ObjectHandle, query
@@ -56,6 +60,13 @@ with catalog.open(name="example") as database:
     books = query(Book)
     print([book.title for book in books.where(books.title == "Dune")])
 ```
+
+Core Py preserves explicit value types: `PropertyValue(1, PropertyType.BIGINT)`
+stays bigint, and targetless references stay distinct from null. Use `QueryKey`
+and `gyldan.KeyMap` when a map must contain Python-equal keys such as `True`, `1`
+and `1.0` together. Historical counters belong to individual handles; use the
+history APIs' `layer_uuid` selector to inspect one ancestor within the captured
+view's cutoff rather than comparing unrelated counters.
 
 ## User guide and CLI
 

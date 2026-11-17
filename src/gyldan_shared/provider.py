@@ -122,6 +122,7 @@ class NativeDatabaseSession(StorageIf):
             raise NotAllowed("forked")
         _logging._closed(self._logging)
         self._extension.close(self._capsule)
+        self._handles.clear()
 
     def __enter__(self):
         if self.is_closed():

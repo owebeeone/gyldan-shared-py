@@ -52,6 +52,16 @@ attribute writes and collection deltas use native transactions. Generic folder
 helpers use ordinary concept inheritance and UUID-keyed references. Native
 single-parent COW and overlay handles implement the current CORE-144 contract;
 multiple-parent lists receive a named unsupported refusal and are never truncated.
+The object package ships the compiled template assembly with provenance checked
+by its generator tool. Runtime class generation still uses the released
+YIDL/Astichi runtime; compiling the assembly in advance does not remove those
+runtime dependencies or imply handwritten substitute wrapper classes.
+
+History selection remains native. A `layer_uuid` selects one receiver-visible
+ancestor, bounded by that ancestor's captured version coordinate. History rows
+and changed-property results retain their layer UUID; local counters from
+unrelated handles are never sorted into a synthetic global timeline. Fixed and
+transaction-pinned views preserve their ancestor cutoffs.
 
 The CPython module owns typed C++ objects behind named capsules. Every capsule
 has a destructor. Logging controls acquire `Storage::logging_owner()` rather

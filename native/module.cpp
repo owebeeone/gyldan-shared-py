@@ -4,7 +4,9 @@
 #include <filesystem>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
+#include <vector>
 #include <gyldan/shared/shared.h>
 
 namespace {
@@ -457,6 +459,30 @@ struct Control {
 
 using ControlOwner = std::shared_ptr<Control>;
 
+class NativeResource {
+  public:
+    virtual ~NativeResource() = default;
+    virtual void release() noexcept = 0;
+};
+
+template <class Value> class NativePayload final : public NativeResource {
+    std::optional<Value> value_;
+
+  public:
+    explicit NativePayload(Value value) : value_(std::move(value)) {}
+
+    Value &get() {
+        if (!value_) {
+            throw gyldan::core::StateError(gyldan::core::StateFault::closed_handle);
+        }
+        return *value_;
+    }
+
+    void release() noexcept override {
+        value_.reset();
+    }
+};
+
 struct Connection {
     std::unique_ptr<s::Storage> storage;
     ControlOwner control;
@@ -464,6 +490,7 @@ struct Connection {
     bool read_only = false;
     const std::uint64_t identity;
     std::mutex mutex;
+    std::vector<std::weak_ptr<NativeResource>> resources;
 
     explicit Connection(s::OpenedDatabase opened, bool read_only_access = false)
         : storage(std::move(opened.storage)),
@@ -479,6 +506,12 @@ struct Connection {
     void close() {
         std::lock_guard held(mutex);
         control->shutdown();
+        for (const auto &resource : resources) {
+            if (const auto retained = resource.lock()) {
+                retained->release();
+            }
+        }
+        resources.clear();
         storage.reset();
     }
 
@@ -489,6 +522,25 @@ struct Connection {
         }
     }
 };
+
+template <class Value>
+std::shared_ptr<NativePayload<Value>> native_payload(Connection &owner, Value value) {
+    ReleasedGil released;
+    auto resource = std::make_shared<NativePayload<Value>>(std::move(value));
+    std::lock_guard held(owner.mutex);
+    if (!owner.storage) {
+        resource->release();
+        throw gyldan::core::StateError(gyldan::core::StateFault::closed_handle);
+    }
+    std::erase_if(owner.resources, [](const auto &existing) { return existing.expired(); });
+    try {
+        owner.resources.emplace_back(resource);
+    } catch (...) {
+        resource->release();
+        throw;
+    }
+    return resource;
+}
 
 Connection *connection(PyObject *capsule) {
     return static_cast<Connection *>(PyCapsule_GetPointer(capsule, connection_tag));

@@ -4,10 +4,14 @@ constexpr const char *handle_tag = "gyldan.shared.handle.v1";
 
 struct BoundHandle {
     Connection *owner;
-    c::Handle value;
+    std::shared_ptr<NativePayload<c::Handle>> payload;
     PyObject *database = nullptr;
 
     ~BoundHandle() {
+        {
+            ReleasedGil released;
+            payload.reset();
+        }
         Py_XDECREF(database);
     }
 };
@@ -140,7 +144,7 @@ void destroy_handle(PyObject *capsule) {
 
 PyObject *wrap_handle(Connection &owner, c::Handle handle, PyObject *database = nullptr) {
     auto owned = std::unique_ptr<BoundHandle>(
-        new BoundHandle{&owner, std::move(handle), Py_XNewRef(database)});
+        new BoundHandle{&owner, native_payload(owner, std::move(handle)), Py_XNewRef(database)});
     auto *result = PyCapsule_New(owned.get(), handle_tag, destroy_handle);
     if (result) {
         static_cast<void>(owned.release());
@@ -186,7 +190,7 @@ PyObject *model_call(PyObject *, PyObject *args) {
         PyErr_SetString(PyExc_ValueError, "handle belongs to another session");
         return nullptr;
     }
-    auto *handle = &bound->value;
+    const auto handle = [&]() -> c::Handle & { return bound->payload->get(); };
     try {
         const auto item = [&](Py_ssize_t index) {
             if (index >= PyTuple_Size(arguments)) {
@@ -198,7 +202,7 @@ PyObject *model_call(PyObject *, PyObject *args) {
         const auto id = [&](Py_ssize_t index) { return c::Uuid::parse(text(index)); };
         const std::string_view op(operation);
         if (op == "version") {
-            const auto view = model_run(*owner, [&] { return handle->version(); });
+            const auto view = model_run(*owner, [&] { return handle().version(); });
             PyOwner result(PyList_New(0));
             if (!result.get()) {
                 return nullptr;
@@ -222,7 +226,7 @@ PyObject *model_call(PyObject *, PyObject *args) {
                 *owner,
                 model_run(*owner,
                           [&] {
-                              return handle->at(
+                              return handle().at(
                                   c::NumericCodec::from_external<c::ChangeNumber>(change));
                           }),
                 database);
@@ -233,7 +237,7 @@ PyObject *model_call(PyObject *, PyObject *args) {
                 throw PythonFailure{};
             }
             const auto value = model_run(*owner, [&] {
-                return handle->previous_transaction(
+                return handle().previous_transaction(
                     c::NumericCodec::from_external<c::ChangeNumber>(before));
             });
             if (!value) {
@@ -244,14 +248,14 @@ PyObject *model_call(PyObject *, PyObject *args) {
         if (op == "begin" || op == "rollback" || op == "commit") {
             const auto change = model_run(*owner, [&]() -> std::uint64_t {
                 if (op == "begin") {
-                    handle->start_transaction();
+                    handle().start_transaction();
                     return 0;
                 }
                 if (op == "rollback") {
-                    handle->rollback();
+                    handle().rollback();
                     return 0;
                 }
-                return c::NumericCodec::to_external(handle->commit());
+                return c::NumericCodec::to_external(handle().commit());
             });
             if (op == "commit") {
                 return PyLong_FromUnsignedLongLong(change);
@@ -260,7 +264,8 @@ PyObject *model_call(PyObject *, PyObject *args) {
         }
         if (op == "find_concept") {
             const auto name = text(0);
-            return model_text(model_run(*owner, [&] { return handle->find_concept(name).text(); }));
+            return model_text(
+                model_run(*owner, [&] { return handle().find_concept(name).text(); }));
         }
         if (op == "create") {
             const auto concept_id = id(0);
@@ -280,7 +285,7 @@ PyObject *model_call(PyObject *, PyObject *args) {
                                   model_value(PyTuple_GetItem(row, 2))});
             }
             return model_text(model_run(
-                *owner, [&] { return handle->create_instance(concept_id, name, values).text(); }));
+                *owner, [&] { return handle().create_instance(concept_id, name, values).text(); }));
         }
         if (op == "set" || op == "remove") {
             const auto instance = id(0);
@@ -288,9 +293,9 @@ PyObject *model_call(PyObject *, PyObject *args) {
             const auto key = model_key(item(2));
             if (op == "set") {
                 const auto value = model_value(item(3));
-                model_run(*owner, [&] { handle->set(instance, property, key, value); });
+                model_run(*owner, [&] { handle().set(instance, property, key, value); });
             } else {
-                model_run(*owner, [&] { handle->remove(instance, property, key); });
+                model_run(*owner, [&] { handle().remove(instance, property, key); });
             }
             Py_RETURN_NONE;
         }
@@ -298,7 +303,7 @@ PyObject *model_call(PyObject *, PyObject *args) {
             const auto concept_id = id(0);
             const auto rows = model_run(*owner, [&] {
                 std::vector<std::string> result;
-                auto cursor = handle->instances_of(concept_id);
+                auto cursor = handle().instances_of(concept_id);
                 while (const auto next = cursor.next()) {
                     result.push_back(next->instance_uuid().text());
                 }
@@ -319,22 +324,22 @@ PyObject *model_call(PyObject *, PyObject *args) {
         if (op == "read") {
             const auto instance = id(0);
             const auto record = model_run(*owner, [&] {
-                const auto concept_id = handle->concept_of(instance);
+                const auto concept_id = handle().concept_of(instance);
                 std::vector<c::InitialProperty> fields;
-                for (const auto &definition : handle->all_property_definitions(concept_id)) {
-                    if (auto scalar = handle->try_get(instance, definition.name)) {
+                for (const auto &definition : handle().all_property_definitions(concept_id)) {
+                    if (auto scalar = handle().try_get(instance, definition.name)) {
                         fields.push_back({definition.name, c::Key::none(), std::move(*scalar)});
                     }
-                    for (const auto &key : handle->keys(instance, definition.name)) {
+                    for (const auto &key : handle().keys(instance, definition.name)) {
                         if (key.is_none()) {
                             continue;
                         }
-                        if (auto value = handle->try_get(instance, definition.name, key)) {
+                        if (auto value = handle().try_get(instance, definition.name, key)) {
                             fields.push_back({definition.name, key, std::move(*value)});
                         }
                     }
                 }
-                return std::pair{handle->concept_name(concept_id), std::move(fields)};
+                return std::pair{handle().concept_name(concept_id), std::move(fields)};
             });
             PyOwner fields(PyList_New(0));
             if (!fields.get()) {

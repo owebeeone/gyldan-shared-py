@@ -46,6 +46,9 @@ define concepts, obtain generated Python classes, edit object attributes and
 collections, query them and use `gyldan.folders`. The generated class source
 comes from the object layer's YIDL templates. Data, schema validation, query
 evaluation, transactions and history remain in C++ Shared/Core/Engine.
+The object package ships a compiled template assembly and installs its
+YIDL/Astichi runtime dependencies. Runtime class generation uses schema facts;
+the Book example does not require a separate template compilation step.
 
 The same handles retain record-oriented methods for scripts and the CLI. Their
 JSON `$ref`/`$bigint` representation is separate from the object layer's typed

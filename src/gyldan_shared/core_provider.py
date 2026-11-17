@@ -439,8 +439,8 @@ class CoreHandle(NativeHandle, Handle):
         return self._history_instance(instance_id, rows[-2])
 
     def _history_instance(self, instance_id, row):
-        source, capsule, concept_id = row
-        return NativeInstance(self, instance_id, concept_id=concept_id, history=capsule)
+        source, capsule, concept_id, handle = row
+        return NativeInstance(self._wrap(handle), instance_id, concept_id=concept_id, history=capsule)
 
     def record_at(self, instance_id, version):
         return self.at(version).get_instance(instance_id)
@@ -520,9 +520,11 @@ class NativeInstance(ConceptInstance):
         self._handle._core("use_property", self._identity, _uuid(property_id))
 
     def create_instance(self):
+        self._writable()
         return NativeBuilder(self._handle, self._identity, "").build()
 
     def get_concept_builder(self, concept_name):
+        self._writable()
         self._handle._database._check()
         return NativeBuilder(self._handle, self._identity, concept_name)
 
@@ -574,6 +576,7 @@ class NativeInstance(ConceptInstance):
         return tuple(sorted(QueryKey(key) for key in rows if key is not None))
 
     def _writable(self):
+        self._handle._database._check()
         if self._history is not None:
             raise NotAllowed("fixed")
 
