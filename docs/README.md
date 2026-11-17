@@ -34,11 +34,12 @@ and the sibling C++ repositories (or installed Shared CMake packages). Pass
 `-Ccmake.define.GYLDAN_DEPENDENCY_ROOT=/absolute/path/to/gyldan-wz` to pip when
 the dependencies live elsewhere. This package uses the real native backend.
 
-Native creation currently inherits a Windows limitation: Files refuses durable
-recursive-directory creation with `OSError`, `operation == "sync_folder"` and
-`unsupported_capability == True`. There is no force flag that weakens durability.
-Create a new database on a supported Linux/macOS environment. Windows can open
-an existing compatible database. Merely calling `mkdir` is not a workaround.
+Fresh native creation supports local Windows NTFS, Linux and macOS through
+Files' directory durability contract. Windows ReFS and unqualified routes
+refuse durable recursive-directory creation with `OSError`,
+`operation == "sync_folder"` and `unsupported_capability == True`. There is no
+force flag that weakens durability. Merely calling `mkdir` is not a workaround.
+See [fresh-creation validation](../dev-docs/WINDOWS_CREATION_VALIDATION.md).
 
 `Catalog.open` and `Catalog.create` return native sessions implementing
 `gyldan_core.StorageIf`. Wrap their Core Py handles in `gyldan.ObjectHandle` to

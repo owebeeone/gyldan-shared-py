@@ -91,5 +91,9 @@ conditionals appear in the bridge. OS-specific file work remains in Files.
 
 The extension is CPython-specific and wheel tags reflect the actual interpreter
 and architecture. Subinterpreter/free-threaded qualification is not claimed.
-The provider's existing Windows directory-durability refusal is exposed as an
-OSError with operation, category and unsupported-capability evidence.
+The provider inherits Files' qualified local Windows NTFS directory barrier.
+Unsupported Windows filesystems/routes still expose an OSError with operation,
+category and unsupported-capability evidence. See
+[fresh-creation validation](WINDOWS_CREATION_VALIDATION.md). Files owns the OS
+qualification and barrier sequence; the Python bridge contains no filesystem
+policy.

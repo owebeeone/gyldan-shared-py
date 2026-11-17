@@ -135,9 +135,10 @@ def test_threaded_reconfiguration_close_and_invalid_inputs(native_catalog):
         shared.enable_logging(database, "debug")
 
 
-def test_creation_exposes_native_capability_without_fallback(native_catalog):
-    root, _, capacity, _ = native_catalog
-    destination = root / "created"
+def test_creation_exposes_native_capability_without_fallback(native_catalog, tmp_path, filesystem_at):
+    _, _, capacity, _ = native_catalog
+    destination = tmp_path / "created"
+    filesystem = filesystem_at(tmp_path)
     catalog = shared.Catalog(destination)
     assert catalog.databases() == []
     assert not destination.exists()
@@ -145,19 +146,16 @@ def test_creation_exposes_native_capability_without_fallback(native_catalog):
         catalog.create("valid", segment_size=1)
     assert failure.value.reason == "invalid_segment_size"
     assert not destination.exists()
-    try:
-        database = catalog.create("created", segment_size=capacity, log_level="debug")
-    except OSError as error:
-        # Windows Files advertises no durable recursive-directory barrier.
-        # The binding must preserve that refusal, without a memory substitute.
-        if os.name != "nt":
-            raise
+    if filesystem not in (None, "NTFS"):
+        with pytest.raises(OSError) as failure:
+            catalog.create("created", segment_size=capacity, log_level="debug")
+        error = failure.value
         assert error.operation == "sync_folder" and error.unsupported_capability
         assert error.filename
         assert catalog.databases() == []
     else:
-        identity = database.database_id()
-        database.close()
+        with catalog.create("created", segment_size=capacity, log_level="debug") as database:
+            identity = database.database_id()
         item, = catalog.databases()
         assert item.database_id == identity and item.name == "created"
         with catalog.open(identity, read_only=True):

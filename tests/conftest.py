@@ -8,6 +8,44 @@ import pytest
 import gyldan_shared as shared
 
 
+def _filesystem_at(existing_parent):
+    """Inspect the actual test volume without creating the catalog target."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetVolumePathNameW.argtypes = (
+        wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD,
+    )
+    kernel.GetVolumePathNameW.restype = wintypes.BOOL
+    kernel.GetVolumeInformationW.argtypes = (
+        wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), ctypes.POINTER(wintypes.DWORD),
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPWSTR, wintypes.DWORD,
+    )
+    kernel.GetVolumeInformationW.restype = wintypes.BOOL
+    volume = ctypes.create_unicode_buffer(32768)
+    if not kernel.GetVolumePathNameW(str(existing_parent), volume, len(volume)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    filesystem = ctypes.create_unicode_buffer(256)
+    if not kernel.GetVolumeInformationW(
+        volume.value, None, 0, None, None, None, filesystem, len(filesystem)
+    ):
+        raise ctypes.WinError(ctypes.get_last_error())
+    result = filesystem.value.upper()
+    expected = os.environ.get("GYLDAN_FILES_EXPECT_FILESYSTEM")
+    if expected:
+        assert result.casefold() == expected.casefold()
+    return result
+
+
+@pytest.fixture
+def filesystem_at():
+    return _filesystem_at
+
+
 @pytest.fixture
 def native_catalog(monkeypatch):
     monkeypatch.delenv("GYLDAN_ENABLE_LOGS", raising=False)

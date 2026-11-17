@@ -133,9 +133,11 @@ rollback. Commit failures propagate; do not blindly retry an uncertain commit.
 | `1` | Operation/input failure reported to stderr. |
 | `2` | Argparse command-line usage error. |
 
-Creation preserves native capability refusals, including the current Windows
-durable-directory limitation. There is no in-memory fallback or force-durability
-override. Instance deletion, bulk import, general condition expressions, child
+Creation supports local Windows NTFS through Files' strict directory barrier.
+ReFS and remote/unqualified Windows routes retain the named unsupported refusal;
+there is no in-memory fallback or force-durability override. See
+[fresh-creation validation](../dev-docs/WINDOWS_CREATION_VALIDATION.md).
+Instance deletion, bulk import, general condition expressions, child
 creation/merge commands and destructive version restoration are not exposed.
 
 See [worked examples](cli-examples.md), the [CLI guide](cli.md), and

@@ -96,15 +96,26 @@ def test_cli_help_and_argument_errors_do_not_load_native():
     assert "folders-install" in result.stdout and "versions" in result.stdout
 
 
-@pytest.mark.skipif(os.name == "nt", reason="Windows refuses durable recursive-directory creation")
-def test_cli_create_new_database(tmp_path):
+def test_cli_create_new_database(tmp_path, filesystem_at):
     root = tmp_path / "new-catalog"
+    filesystem = filesystem_at(tmp_path)
     result = subprocess.run([sys.executable, "-m", "gyldan_shared", "--catalog", str(root), "create", "books"],
-                            check=True, capture_output=True, text=True, timeout=60)
+                            capture_output=True, text=True, timeout=300)
+    if filesystem not in (None, "NTFS"):
+        assert result.returncode == 1 and not result.stdout
+        assert result.stderr.startswith("gyldan-shared: ")
+        assert shared.Catalog(root).databases() == []
+        with pytest.raises(OSError) as failure:
+            shared.Catalog(tmp_path / "api-refusal").create("books")
+        error = failure.value
+        assert error.operation == "sync_folder" and error.unsupported_capability
+        assert error.filename
+        return
+    result.check_returncode()
     identity = json.loads(result.stdout)["database_id"]
     with shared.Catalog(root).open(name="books", read_only=True) as database:
         assert database.database_id() == identity
         assert database.get_handle().records("concept")
     example = Path(__file__).resolve().parents[1] / "docs/examples/books.py"
     subprocess.run([sys.executable, str(example), str(tmp_path / "example")],
-                   check=True, capture_output=True, text=True, timeout=60)
+                   check=True, capture_output=True, text=True, timeout=300)

@@ -1,5 +1,22 @@
 # Validation
 
+## Current Windows creation status — 18 November 2026
+
+The separate Files fix now supports fresh production `Catalog.create` on local
+NTFS, preserving the directory durability contract. ReFS and remote/unqualified
+Windows routes retain the named refusal. Fresh typed objects, references,
+folders, queries, history and the books example passed with independent-process
+persistence checks. The focused GCI suite passed 448 cases with no skips; Files
+passed 2,598 checks with 48 expected filesystem-profile skips. See
+[Windows creation validation](WINDOWS_CREATION_VALIDATION.md) for exact source,
+commands, environments, failures/retries and limitations.
+
+The provider and scripting results below describe earlier captured sources;
+their Windows refusal/skip results are historical, not the current NTFS
+capability. Both Windows hosts in the new audit proved to be Windows 11 build
+26200; legacy `win10` profile labels do not establish Windows 10 execution.
+Physical power-cut survival is not certified by these functional checks.
+
 ## Core Py provider and generated objects — 18 November 2026
 
 Status: the complete installed-wheel GCI rerun is in progress. Qualification
@@ -82,9 +99,9 @@ is not claimed for this workload.
 - Multi-parent handle inheritance remains explicitly unsupported by native
   CORE-144; the suite checks the named refusal rather than pretending to run
   the reference provider's multi-parent behavior.
-- Windows fresh catalog creation still refuses durable recursive-directory
-  creation. Prepared native UnitFiles fixtures qualify opening existing
-  databases and model operations, not production catalog creation.
+- In this captured baseline, Windows fresh catalog creation refuses durable
+  recursive-directory creation. Prepared native UnitFiles fixtures qualify
+  opening existing databases and model operations, not production catalog creation.
 - Native journal errors preserve staging/unknown-outcome classification and
   cleanup diagnostics. This matrix does not inject an actual UnitFiles append
   failure and does not qualify that failure path or physical power-cut recovery.
@@ -111,7 +128,8 @@ native concepts, properties, bigint/reference transport, folders, rollback,
 read-only history and separate-process CLI reopening. The installed console
 entry point and `python -m gyldan_shared` are exercised. WSL also creates a
 fresh database and executes `docs/examples/books.py` against real native files.
-Windows creation remains the actual inherited durability refusal, not a bypass.
+At that earlier checkpoint, Windows creation reported the inherited durability
+refusal. The later local NTFS qualification is recorded above.
 
 Evidence: `build/user-cli/python-checks/pytest.xml` and
 `build/user-cli-wsl/python-checks/pytest.xml`. These are local results, not a new
@@ -169,13 +187,13 @@ check forwarded `gyldan.enable_logging`, level changes and disable to a real
 native Shared session, read back its log, and confirmed the reference provider
 was not imported.
 
-## Limits
+## Historical initial limits
 
-Windows creation still reports the existing native refusal for durable
-recursive-directory creation: `operation == "sync_folder"` and
-`unsupported_capability == True`. Tests verify that result rather than bypassing
-it. Opening existing native databases and logging are tested on Windows;
-creation succeeds on the tested Linux and macOS profiles.
+At the initial checkpoint, Windows creation reported the native refusal for
+durable recursive-directory creation: `operation == "sync_folder"` and
+`unsupported_capability == True`. Those tests verified refusal; existing-database
+operations were tested separately. The later local NTFS creation qualification
+and continuing ReFS/remote restrictions are recorded above.
 
 The initial qualification covered catalog administration, session ownership and
 logging only; model/provider results are recorded separately above. Diagnostic logs

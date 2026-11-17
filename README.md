@@ -23,11 +23,12 @@ with catalog.open(name="example", log_level="debug") as database:
     pass
 ```
 
-Creation inherits Files' platform capabilities. Windows currently refuses
-durable recursive-directory creation; the exception exposes
-`operation == "sync_folder"` and `unsupported_capability == True`. Opening an
-existing native database works. This plugin preserves that error rather than
-weakening durability or substituting an in-memory database.
+Creation inherits Files' platform capabilities. Local Windows NTFS supports
+fresh durable recursive-directory creation with ordinary directory write
+permissions. ReFS and unqualified Windows routes still refuse it, exposing
+`operation == "sync_folder"` and `unsupported_capability == True`.
+See [Windows creation validation](dev-docs/WINDOWS_CREATION_VALIDATION.md) for
+fresh typed-object and independent-process evidence and its limits.
 
 Sessions implement `gyldan_core.StorageIf`; `database.get_handle("main")` returns
 a Core Py handle suitable for `gyldan.ObjectHandle`. The handle also retains the
@@ -88,7 +89,7 @@ gyldan-shared --catalog ./data --database example versions
 
 The wheel installs `gyldan-shared`; `python -m gyldan_shared` is equivalent.
 Historical `list`/`show --at` reads never rewind the database. See the guide for
-the Windows creation capability limit, JSON value tags and transaction rules.
+the filesystem creation capabilities, JSON value tags and transaction rules.
 
 ## Logging
 
@@ -154,5 +155,7 @@ environment, and use public UnitFiles APIs to seed an existing native database
 on every platform. Provider-neutral model, query and single-parent history
 cases run against actual Shared, alongside generated-object, folder, typed-key,
 reading-cache, close/reopen and CLI regression tests. The fixtures do not invent
-database bytes or bypass the production creation refusal.
+database bytes or bypass the production creation contract. Separate fresh-path
+tests call `Catalog.create` and run the books example with absent ancestors;
+local NTFS requires success and ReFS requires the precise unsupported refusal.
 See [validation](dev-docs/VALIDATION.md).
