@@ -1,0 +1,433 @@
+#include "python_api.h"
+#include <filesystem>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <gyldan/shared/shared.h>
+
+namespace {
+namespace s = gyldan::shared;
+namespace f = gyldan::files;
+namespace l = gyldan::log;
+constexpr const char* connection_tag = "gyldan.shared.logging.connection.v1";
+constexpr const char* control_tag = "gyldan.shared.logging.control.v1";
+class ReleasedGil {
+    PyThreadState* state_ = PyEval_SaveThread();
+public:
+    ~ReleasedGil() { PyEval_RestoreThread(state_); }
+    ReleasedGil(const ReleasedGil&) = delete;
+    ReleasedGil& operator=(const ReleasedGil&) = delete;
+    ReleasedGil() = default;
+};
+std::filesystem::path path_of(const char* text) {
+    std::u8string utf8;
+    for (const auto byte : std::string_view(text)) { utf8.push_back(static_cast<char8_t>(byte)); }
+    return std::filesystem::path(utf8);
+}
+PyObject* path_object(const std::filesystem::path& path) {
+    const auto text = path.u8string();
+    return PyUnicode_DecodeUTF8(reinterpret_cast<const char*>(text.data()), static_cast<Py_ssize_t>(text.size()), "strict");
+}
+l::Level level_of(const char* name) {
+    for (const auto level : {l::Level::trace, l::Level::debug, l::Level::info, l::Level::warning,
+                            l::Level::error, l::Level::critical, l::Level::off}) {
+        if (l::name(level) == name) { return level; }
+    }
+    throw std::invalid_argument("unknown logging level");
+}
+void reason_error(const char* kind, const char* reason) noexcept {
+    PyObject* package = PyImport_ImportModule("gyldan_core");
+    if (!package) { return; }
+    PyObject* type = PyObject_GetAttrString(package, kind);
+    Py_DECREF(package);
+    if (!type) { return; }
+    PyErr_SetString(type, reason);
+    Py_DECREF(type);
+}
+const char* refusal_name(s::Refusal reason) noexcept {
+    switch (reason) {
+    case s::Refusal::no_database: return "no_database";
+    case s::Refusal::several_databases: return "multiple_databases";
+    case s::Refusal::busy: return "busy";
+    case s::Refusal::rebuilding: return "rebuilding";
+    case s::Refusal::journal_missing: return "journal_missing";
+    case s::Refusal::journal_damaged: return "journal_damaged";
+    case s::Refusal::journal_invalid: return "journal_invalid";
+    case s::Refusal::journal_mismatch: return "journal_mismatch";
+    case s::Refusal::not_trusted: return "not_trusted";
+    case s::Refusal::files_replaced: return "files_replaced";
+    case s::Refusal::duplicate_file: return "duplicate_file";
+    case s::Refusal::second_name: return "second_name";
+    case s::Refusal::role_conflict: return "role_conflict";
+    case s::Refusal::lineage_mismatch: return "lineage_mismatch";
+    case s::Refusal::lineage_cycle: return "lineage_cycle";
+    case s::Refusal::unsupported_format: return "unsupported_format";
+    case s::Refusal::boot_unknown: return "boot_unknown";
+    }
+    return "native_database_refused";
+}
+const char* operation_name(f::IoFault operation) noexcept {
+    switch (operation) {
+    case f::IoFault::open_file: return "open_file";
+    case f::IoFault::length: return "length";
+    case f::IoFault::read: return "read";
+    case f::IoFault::append: return "append";
+    case f::IoFault::write_at: return "write_at";
+    case f::IoFault::sync_file: return "sync_file";
+    case f::IoFault::truncate: return "truncate";
+    case f::IoFault::allocate: return "allocate";
+    case f::IoFault::physical: return "physical";
+    case f::IoFault::name_count: return "name_count";
+    case f::IoFault::make_file_read_only: return "make_file_read_only";
+    case f::IoFault::open_folder: return "open_folder";
+    case f::IoFault::list: return "list";
+    case f::IoFault::create_temporary: return "create_temporary";
+    case f::IoFault::publish_name: return "publish_name";
+    case f::IoFault::replace_name: return "replace_name";
+    case f::IoFault::sync_folder: return "sync_folder";
+    case f::IoFault::remove: return "remove";
+    case f::IoFault::restore_file_guard: return "restore_file_guard";
+    case f::IoFault::make_folder: return "make_folder";
+    case f::IoFault::map: return "map";
+    case f::IoFault::reserve: return "reserve";
+    case f::IoFault::protect_mapping: return "protect_mapping";
+    case f::IoFault::sync_mapping: return "sync_mapping";
+    case f::IoFault::acquire_lock: return "acquire_lock";
+    case f::IoFault::downgrade_lock: return "downgrade_lock";
+    case f::IoFault::boot: return "boot";
+    case f::IoFault::entropy: return "entropy";
+    case f::IoFault::process_tracking: return "process_tracking";
+    }
+    return "native_io";
+}
+void translate() noexcept {
+    try { throw; }
+    catch (const f::IoError& error) {
+        PyObject* path = error.subject().path() ? path_object(error.subject().path()->get()) : Py_NewRef(Py_None);
+        if (!path) { return; }
+        PyObject* value = PyObject_CallFunction(PyExc_OSError, "isO", error.code().value(), error.what(), path);
+        Py_DECREF(path);
+        if (value) {
+            PyObject* operation = PyUnicode_FromString(operation_name(error.fault()));
+            PyObject* unsupported = PyBool_FromLong(error.code() == std::errc::operation_not_supported);
+            PyObject* category = PyUnicode_FromString(error.code().category().name());
+            if (operation && unsupported && category
+                && PyObject_SetAttrString(value, "operation", operation) == 0
+                && PyObject_SetAttrString(value, "unsupported_capability", unsupported) == 0
+                && PyObject_SetAttrString(value, "native_category", category) == 0) {
+                PyErr_SetObject(PyExc_OSError, value);
+            }
+            Py_XDECREF(operation); Py_XDECREF(unsupported); Py_XDECREF(category); Py_DECREF(value);
+        }
+    }
+    catch (const gyldan::core::ValueError& error) {
+        reason_error("NotAcceptable", error.reason() == gyldan::core::ValueFault::invalid_segment_size
+            ? "invalid_segment_size" : "native_value_refused");
+    }
+    catch (const s::DatabaseRefused& error) { reason_error("DatabaseRefused", refusal_name(error.reason())); }
+    catch (const std::invalid_argument& error) { PyErr_SetString(PyExc_ValueError, error.what()); }
+    catch (const std::bad_alloc&) { PyErr_NoMemory(); }
+    catch (const std::exception& error) { PyErr_SetString(PyExc_RuntimeError, error.what()); }
+    catch (...) { PyErr_SetString(PyExc_RuntimeError, "unknown native logging failure"); }
+}
+struct Control {
+    std::shared_ptr<s::DatabaseLogging> logging;
+    std::mutex mutex;
+    bool stopped = false;
+    explicit Control(std::shared_ptr<s::DatabaseLogging> owner) : logging(std::move(owner)) {}
+    void check() const { if (stopped) { throw std::runtime_error("native database logging is closed"); } }
+    void shutdown() {
+        std::lock_guard held(mutex);
+        if (!stopped) {
+            GYLDAN_LOG_INFO(logging->logger("shared"), "logging.shutdown");
+            logging->disable();
+            stopped = true;
+        }
+    }
+    ~Control() { try { shutdown(); } catch (...) {} }
+};
+using ControlOwner = std::shared_ptr<Control>;
+struct Connection {
+    std::unique_ptr<s::Storage> storage;
+    ControlOwner control;
+    std::string database;
+    std::mutex mutex;
+    explicit Connection(s::OpenedDatabase opened)
+        : storage(std::move(opened.storage)), control(std::make_shared<Control>(storage->logging_owner())),
+          database(opened.database.uuid().text()) {}
+    void close() {
+        std::lock_guard held(mutex);
+        control->shutdown();
+        storage.reset();
+    }
+    ~Connection() { try { close(); } catch (...) {} }
+};
+Connection* connection(PyObject* capsule) {
+    return static_cast<Connection*>(PyCapsule_GetPointer(capsule, connection_tag));
+}
+Control* control(PyObject* capsule) {
+    auto* value = static_cast<ControlOwner*>(PyCapsule_GetPointer(capsule, control_tag));
+    return value ? value->get() : nullptr;
+}
+void destroy_connection(PyObject* capsule) {
+    auto* value = connection(capsule);
+    if (!value) { PyErr_Clear(); return; }
+    ReleasedGil released;
+    delete value;
+}
+void destroy_control(PyObject* capsule) {
+    auto* value = static_cast<ControlOwner*>(PyCapsule_GetPointer(capsule, control_tag));
+    if (!value) { PyErr_Clear(); return; }
+    ReleasedGil released;
+    delete value;
+}
+PyObject* open_database(PyObject*, PyObject* args) {
+    const char* path = nullptr;
+    const char* database_id = nullptr;
+    const char* name = nullptr;
+    const char* journal = nullptr;
+    const char* level = nullptr;
+    const char* directory = nullptr;
+    int read_only = 0;
+    if (!PyArg_ParseTuple(args, "szzzpzz", &path, &database_id, &name, &journal, &read_only, &level, &directory)) { return nullptr; }
+    try {
+        std::unique_ptr<Connection> result;
+        {
+            ReleasedGil released;
+            auto selector = s::DatabaseSelector::only_database();
+            if (database_id) { selector = s::DatabaseSelector::by_id(s::DatabaseId::from_uuid(s::Uuid::parse(database_id))); }
+            if (name) { selector = s::DatabaseSelector::by_stem(s::DatabaseStem::from_text(name)); }
+            if (journal) { selector = s::DatabaseSelector::by_root_journal(f::FileName::from_native(path_of(journal))); }
+            s::Sources<s::DiskTraits> sources;
+            if (level) {
+                sources.logging = s::LoggingSettings{level_of(level), {}};
+                if (directory) { sources.logging->directory = f::FolderPath::from_native(path_of(directory)); }
+            }
+            f::DiskFolders folders;
+            result = std::make_unique<Connection>(s::Database<>::open(folders,
+                f::FolderPath::from_native(path_of(path)), std::move(selector),
+                read_only ? s::Access::read_only : s::Access::read_write, {}, std::move(sources)));
+        }
+        auto* capsule = PyCapsule_New(result.get(), connection_tag, destroy_connection);
+        if (capsule) { static_cast<void>(result.release()); }
+        return capsule;
+    } catch (...) { translate(); return nullptr; }
+}
+PyObject* create_database(PyObject*, PyObject* args) {
+    const char* path = nullptr;
+    const char* stem = nullptr;
+    const char* level = nullptr;
+    const char* directory = nullptr;
+    unsigned long long capacity = 0;
+    if (!PyArg_ParseTuple(args, "sszzK", &path, &stem, &level, &directory, &capacity)) { return nullptr; }
+    try {
+        std::unique_ptr<Connection> result;
+        {
+            ReleasedGil released;
+            s::Sources<s::DiskTraits> sources;
+            if (level) {
+                sources.logging = s::LoggingSettings{level_of(level), {}};
+                if (directory) { sources.logging->directory = f::FolderPath::from_native(path_of(directory)); }
+            }
+            s::Options options{};
+            if (capacity != 0) { options.segment_size = s::ByteCount::bytes(capacity); }
+            f::DiskFolders folders;
+            result = std::make_unique<Connection>(s::Database<>::create(folders,
+                f::FolderPath::from_native(path_of(path)), s::DatabaseStem::from_text(stem), options, std::move(sources)));
+        }
+        auto* capsule = PyCapsule_New(result.get(), connection_tag, destroy_connection);
+        if (capsule) { static_cast<void>(result.release()); }
+        return capsule;
+    } catch (...) { translate(); return nullptr; }
+}
+const char* problem_name(gyldan::catalog::ProblemKind kind) noexcept {
+    switch (kind) {
+    case gyldan::catalog::ProblemKind::damaged_header: return "damaged_header";
+    case gyldan::catalog::ProblemKind::unknown_kind: return "unknown_kind";
+    case gyldan::catalog::ProblemKind::unknown_major: return "unknown_major";
+    case gyldan::catalog::ProblemKind::unknown_role: return "unknown_role";
+    case gyldan::catalog::ProblemKind::invalid_role: return "invalid_role";
+    case gyldan::catalog::ProblemKind::kind_metadata_damaged: return "kind_metadata_damaged";
+    case gyldan::catalog::ProblemKind::kind_metadata_unsupported: return "kind_metadata_unsupported";
+    case gyldan::catalog::ProblemKind::missing_kind_reader: return "missing_kind_reader";
+    case gyldan::catalog::ProblemKind::duplicate_file_id: return "duplicate_file_id";
+    case gyldan::catalog::ProblemKind::missing_parent_handle: return "missing_parent_handle";
+    case gyldan::catalog::ProblemKind::foreign_parent_handle: return "foreign_parent_handle";
+    case gyldan::catalog::ProblemKind::parent_list_conflict: return "parent_list_conflict";
+    case gyldan::catalog::ProblemKind::repeated_parent: return "repeated_parent";
+    case gyldan::catalog::ProblemKind::noncanonical_parent_order: return "noncanonical_parent_order";
+    case gyldan::catalog::ProblemKind::unsupported_parent_count: return "unsupported_parent_count";
+    case gyldan::catalog::ProblemKind::self_parent: return "self_parent";
+    case gyldan::catalog::ProblemKind::parent_cycle: return "parent_cycle";
+    case gyldan::catalog::ProblemKind::missing_root_journal: return "missing_root_journal";
+    case gyldan::catalog::ProblemKind::role_conflict: return "role_conflict";
+    case gyldan::catalog::ProblemKind::role_owner_mismatch: return "role_owner_mismatch";
+    case gyldan::catalog::ProblemKind::coordinate_conflict: return "coordinate_conflict";
+    case gyldan::catalog::ProblemKind::name_mismatch: return "name_mismatch";
+    case gyldan::catalog::ProblemKind::invalid_database_stem: return "invalid_database_stem";
+    case gyldan::catalog::ProblemKind::second_name_on_written_file: return "second_name_on_written_file";
+    }
+    return "unknown_catalog_problem";
+}
+class PyOwner {
+    PyObject* value_;
+public:
+    explicit PyOwner(PyObject* value) : value_(value) {}
+    ~PyOwner() { Py_XDECREF(value_); }
+    PyOwner(const PyOwner&) = delete;
+    PyOwner& operator=(const PyOwner&) = delete;
+    PyObject* get() const noexcept { return value_; }
+    PyObject* release() noexcept { return std::exchange(value_, nullptr); }
+};
+PyObject* databases(PyObject*, PyObject* path_arg) {
+    const char* path = PyUnicode_AsUTF8(path_arg);
+    if (!path) { return nullptr; }
+    try {
+        std::vector<gyldan::catalog::DatabaseInfo> inventory;
+        { ReleasedGil released; inventory = s::list(path_of(path)); }
+        PyOwner result(PyList_New(0));
+        if (!result.get()) { return nullptr; }
+        for (const auto& item : inventory) {
+            PyOwner problems(PyList_New(0));
+            if (!problems.get()) { return nullptr; }
+            for (const auto& problem : item.problems) {
+                PyOwner files(PyList_New(0));
+                PyOwner names(PyList_New(0));
+                if (!files.get() || !names.get()) { return nullptr; }
+                for (const auto& file : problem.files) {
+                    PyOwner value(PyUnicode_FromString(file.uuid().text().c_str()));
+                    if (!value.get() || PyList_Append(files.get(), value.get()) < 0) { return nullptr; }
+                }
+                for (const auto& name : problem.names) {
+                    PyOwner value(path_object(name.native()));
+                    if (!value.get() || PyList_Append(names.get(), value.get()) < 0) { return nullptr; }
+                }
+                PyOwner value(Py_BuildValue("{ss,sO,sO}", "reason", problem_name(problem.kind),
+                    "files", files.get(), "names", names.get()));
+                if (!value.get() || PyList_Append(problems.get(), value.get()) < 0) { return nullptr; }
+            }
+            PyOwner journal(item.root_journal ? path_object(item.root_journal->native()) : Py_NewRef(Py_None));
+            const auto stem = item.stem ? std::string(item.stem->text()) : std::string{};
+            if (!journal.get()) { return nullptr; }
+            PyOwner value(Py_BuildValue("{ss,sz,sO,sO}", "database_id", item.database.uuid().text().c_str(),
+                "name", item.stem ? stem.c_str() : nullptr, "root_journal", journal.get(), "problems", problems.get()));
+            if (!value.get() || PyList_Append(result.get(), value.get()) < 0) { return nullptr; }
+        }
+        return result.release();
+    } catch (...) { translate(); return nullptr; }
+}
+PyObject* get_control(PyObject*, PyObject* capsule) {
+    auto* owner = connection(capsule);
+    if (!owner) { return nullptr; }
+    try {
+        auto result = std::make_unique<ControlOwner>(owner->control);
+        auto* wrapped = PyCapsule_New(result.get(), control_tag, destroy_control);
+        if (wrapped) { static_cast<void>(result.release()); }
+        return wrapped;
+    } catch (...) { translate(); return nullptr; }
+}
+PyObject* database_id(PyObject*, PyObject* capsule) {
+    auto* owner = connection(capsule);
+    return owner ? PyUnicode_FromString(owner->database.c_str()) : nullptr;
+}
+PyObject* is_closed(PyObject*, PyObject* capsule) {
+    auto* owner = connection(capsule);
+    if (!owner) { return nullptr; }
+    try {
+        bool closed;
+        { ReleasedGil released; std::lock_guard held(owner->mutex); closed = !owner->storage; }
+        return PyBool_FromLong(closed);
+    } catch (...) { translate(); return nullptr; }
+}
+PyObject* close(PyObject*, PyObject* capsule) {
+    auto* owner = connection(capsule);
+    if (!owner) { return nullptr; }
+    try { { ReleasedGil released; owner->close(); } Py_RETURN_NONE; }
+    catch (...) { translate(); return nullptr; }
+}
+PyObject* enable(PyObject*, PyObject* args) {
+    PyObject* capsule = nullptr;
+    const char* level = nullptr;
+    const char* directory = nullptr;
+    if (!PyArg_ParseTuple(args, "Osz", &capsule, &level, &directory)) { return nullptr; }
+    auto* owner = control(capsule);
+    if (!owner) { return nullptr; }
+    try {
+        std::filesystem::path path;
+        {
+            ReleasedGil released;
+            std::lock_guard held(owner->mutex);
+            owner->check();
+            path = directory ? owner->logging->enable_in(f::FolderPath::from_native(path_of(directory)), level_of(level))
+                             : owner->logging->enable(level_of(level));
+            GYLDAN_LOG_INFO(owner->logging->logger("shared"), "logging.enabled", "path", f::diagnostic_path(path));
+        }
+        return path_object(path);
+    } catch (...) { translate(); return nullptr; }
+}
+PyObject* disable(PyObject*, PyObject* capsule) {
+    auto* owner = control(capsule);
+    if (!owner) { return nullptr; }
+    try {
+        {
+            ReleasedGil released;
+            std::lock_guard held(owner->mutex);
+            owner->logging->disable();
+        }
+        Py_RETURN_NONE;
+    } catch (...) { translate(); return nullptr; }
+}
+PyObject* shutdown(PyObject*, PyObject* capsule) {
+    auto* owner = control(capsule);
+    if (!owner) { return nullptr; }
+    try { { ReleasedGil released; owner->shutdown(); } Py_RETURN_NONE; }
+    catch (...) { translate(); return nullptr; }
+}
+PyObject* set_level(PyObject*, PyObject* args) {
+    PyObject* capsule = nullptr;
+    const char* level = nullptr;
+    const char* category = nullptr;
+    if (!PyArg_ParseTuple(args, "Osz", &capsule, &level, &category)) { return nullptr; }
+    auto* owner = control(capsule);
+    if (!owner) { return nullptr; }
+    try {
+        {
+            ReleasedGil released;
+            std::lock_guard held(owner->mutex);
+            owner->check(); owner->logging->set_level(level_of(level), category ? category : "");
+        }
+        Py_RETURN_NONE;
+    } catch (...) { translate(); return nullptr; }
+}
+PyObject* statistics(PyObject*, PyObject* capsule) {
+    auto* owner = control(capsule);
+    if (!owner) { return nullptr; }
+    try {
+        l::Statistics value{l::EventCount{}, l::EventCount{}, l::EventCount{}, l::EventCount{}};
+        { ReleasedGil released; std::lock_guard held(owner->mutex); value = owner->logging->statistics(); }
+        return Py_BuildValue("{sK,sK,sK,sK}", "accepted", static_cast<unsigned long long>(value.accepted.value()),
+            "delivered", static_cast<unsigned long long>(value.delivered.value()),
+            "dropped", static_cast<unsigned long long>(value.dropped.value()),
+            "failed", static_cast<unsigned long long>(value.failed.value()));
+    } catch (...) { translate(); return nullptr; }
+}
+PyMethodDef methods[] = {
+    {"create_database", create_database, METH_VARARGS, "Create through native Shared capabilities."},
+    {"databases", databases, METH_O, "Inventory the native file-backed catalog."},
+    {"open_database", open_database, METH_VARARGS, "Open Shared storage with optional pre-recovery logging."},
+    {"control", get_control, METH_O, "Retain logging state independently of model storage."},
+    {"database_id", database_id, METH_O, "Logical database UUID."},
+    {"is_closed", is_closed, METH_O, "Whether native storage is closed."},
+    {"close", close, METH_O, "Stop logging and close native storage."},
+    {"enable", enable, METH_VARARGS, "Enable default or directory-selected native logging."},
+    {"disable", disable, METH_O, "Drain and join the logging worker."},
+    {"shutdown", shutdown, METH_O, "Terminal idempotent logging shutdown."},
+    {"set_level", set_level, METH_VARARGS, "Set a native threshold."},
+    {"statistics", statistics, METH_O, "Native delivery counters."},
+    {nullptr, nullptr, 0, nullptr}
+};
+PyModuleDef module = {PyModuleDef_HEAD_INIT, "gyldan_shared._native",
+    "Native Shared logging bridge; workers never execute Python.", -1, methods,
+    nullptr, nullptr, nullptr, nullptr};
+} // namespace
+PyMODINIT_FUNC PyInit__native() { return PyModule_Create(&module); }
