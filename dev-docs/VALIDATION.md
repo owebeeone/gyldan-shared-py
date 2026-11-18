@@ -19,20 +19,37 @@ Physical power-cut survival is not certified by these functional checks.
 
 ## Core Py provider and generated objects — 18 November 2026
 
-Status: the complete installed-wheel GCI rerun is in progress. Qualification
-must not be inferred from a successful extension build or a connectivity probe.
+Status: the captured provider baseline is qualified across all fifteen GCI
+profile aliases in Debug and Release: **2,024 passed, 16 expected Windows
+creation skips, zero failures and zero errors** across thirty configurations.
+Installed test artifacts and environment metadata were independently verified.
+The [handoff completion addendum](CORE_PY_PROVIDER_HANDOFF.md#final-baseline-qualification--18-november-2026)
+records completion of the previously pending runs.
+
+These results qualify the captured provider baseline below. Later workspace
+changes, including the separate Windows durable-directory implementation,
+require their own checks; they do not inherit this baseline's qualification.
 
 The corrected native source is frozen in an 870-file, 22-repository collection:
 `8d74f9599b25b788934eee0102cb312771428b5efefbe6cf5181ad686dfb1992`.
 The coordinating machine's reports are:
 
-- `~/.gci/runs/20261118-035129-yh6oy3ey/`: twelve Windows, WSL and macOS aliases.
-- `~/.gci/runs/20261118-035152-3z1a5r65/`: Pi filesystem profiles.
-- `~/.gci/runs/20261118-035420-pjmrer2z/`: Pi ext4 retry with GCC `-pipe`.
+- `~/.gci/runs/20261118-035129-yh6oy3ey/`: ten passed Windows/WSL aliases;
+  its two low-limit Mac failures are superseded by the Mac rerun below.
+- `~/.gci/runs/20261118-035152-3z1a5r65/`: superseded Pi resource/timeout
+  diagnostics, excluded from the pass totals.
+- `~/.gci/runs/20261118-035420-pjmrer2z/`: superseded Pi ext4 timeout
+  diagnostic with GCC `-pipe`, excluded from the pass totals.
 - `~/.gci/runs/20261118-041820-2spdkulq/`: Mac ARM and Rosetta x86 retry with
   an inherited worker open-file budget of 8,192.
+- `~/.gci/runs/20261118-044051-5ar672r_/`: final Pi filesystem rerun with a
+  7,200-second per-test budget and an inherited open-file budget of 8,192.
 
-All captures have the same manifest. Both Debug and Release build real Core Py,
+The final Pi capture differs only in the CMake timeout setting's configurability
+and README/validation documentation; all runtime and test source is byte-identical
+to the frozen collection above. Its collection hash is
+`fda49587258b671808ec8edb671138e4161b49ad5d0985e7b6540d5dacd99e83`.
+Both Debug and Release build real Core Py,
 object-layer and native-provider wheels and install them into isolated Python
 environments. The suite includes reusable model/query/single-parent history
 conformance, generated classes and folders, captured query/schema metadata,
@@ -41,14 +58,33 @@ the generated `books.py` example and existing CLI/catalog/logging regressions.
 Typed bigint values and integer keys exceed CPython's decimal-digit conversion
 limit without modifying that process-wide guard.
 
-Completed GCI rows verified against the installed pytest reports so far:
+Completed GCI rows verified against the installed pytest reports:
 
 | Profile | Compiler | Debug | Release | Expected skips per configuration |
 | --- | --- | --- | --- | --- |
 | WSL x64 GCC | GCC 14.3 | 68 passed | 68 passed | 0 |
 | WSL x64 Clang | Clang 18.1 | 68 passed | 68 passed | 0 |
-| Windows 11 x64 NTFS (`win-x86`) | MSVC 19.44 | 67 passed | 67 passed | 1: native durable-directory creation |
-| Windows 10 x64 NTFS (`win-x86-magenta`) | MSVC 19.33 | 67 passed | 67 passed | 1: native durable-directory creation |
+| Windows 11 x64 NTFS (`win-x86`, `win11-x64-ntfs`) | MSVC 19.44 | 67 passed per alias | 67 passed per alias | 1: native durable-directory creation |
+| Windows 10 x64 NTFS (`win-x86-magenta`, `win10-x64-ntfs`) | MSVC 19.33 | 67 passed per alias | 67 passed per alias | 1: native durable-directory creation |
+| Windows 11 x64 ReFS (`win-x86-refs`, `win11-x64-refs`) | MSVC 19.44 | 67 passed per alias | 67 passed per alias | 1: native durable-directory creation |
+| Windows 10 x64 ReFS (`win-x86-magenta-refs`, `win10-x64-refs`) | MSVC 19.33 | 67 passed per alias | 67 passed per alias | 1: native durable-directory creation |
+| macOS ARM, worker descriptor budget 8,192 | Apple Clang 21 | 68 passed | 68 passed | 0 |
+| macOS x86 through Rosetta, worker descriptor budget 8,192 | Apple Clang 21 | 68 passed | 68 passed | 0 |
+| Raspberry Pi ARM64 / ext4 | GCC 14.2 | 68 passed | 68 passed | 0 |
+| Raspberry Pi ARM64 / XFS | GCC 14.2 | 68 passed | 68 passed | 0 |
+| Raspberry Pi ARM64 / Btrfs | GCC 14.2 | 68 passed | 68 passed | 0 |
+
+The fifteen aliases represent eleven distinct OS/compiler/filesystem
+combinations; the paired Windows aliases each executed their own two runs.
+The non-Pi matrix contributes 1,616 passes and 16 expected skips across 24
+configurations; the Pi contributes 408 passes with no skips across six.
+Each installed pytest report contains 68 cases. Independent artifact checks
+verified worker manifests, adapter/test source digests, actual interpreter
+architecture and the configured temporary test directory's ext4, XFS, Btrfs,
+NTFS or ReFS filesystem where applicable. The local audit records are
+`build/native-core-evidence-nonpi-final.json`,
+`build/native-core-evidence-pi-final.json` and the combined
+`build/native-core-evidence-final.json`.
 
 The historical `win-x86` profile name selects an x64 compiler and interpreter;
 it is not a 32-bit Windows qualification. Completed profiles include all ten
@@ -56,6 +92,14 @@ integer-boundary cases and both explicit-close lifetime cases in each preset.
 Installed interpreters for these rows are CPython 3.14.4 on WSL, 3.13.5 on
 Windows 11 and **3.14.0rc3** on Windows 10; the Windows 10 result is explicitly
 for that prerelease interpreter, not a final 3.14.0 build.
+The macOS ARM row uses CPython 3.14.3; the installed interpreter's inherited
+descriptor budget was also independently verified as 8,192.
+The Rosetta row uses CPython 3.13.12, reporting `x86_64` and a 64-bit process;
+its inherited descriptor budget was independently verified as 8,192 too.
+All three Pi profiles use CPython 3.13.5, reporting `aarch64` and a 64-bit
+process. Their installed interpreters inherited 8,192 descriptors, and their
+generated CTest files each specify the 7,200-second timeout. The ext4, XFS and
+Btrfs directories were checked independently of their profile labels.
 
 Fresh installed Windows Debug checks have already passed:
 
@@ -65,6 +109,12 @@ Fresh installed Windows Debug checks have already passed:
 | Selected layer/history, two 700-step random query traces and integer boundaries | 17 passed, 47 deselected | `build/core-provider-native/python-checks/pytest.xml` |
 | Final history binding and explicit-close resource lifetime | 4 passed, 64 deselected | `build/lifetime-check/pytest.xml` |
 | Installed Core Py contracts | 30 passed | `../gyldan-core-py/build/shared-provider-regression/` |
+| C++ Core public headers, API contracts and package consumers | 56 passed | `../gyldan-core/build/shared-py-api-check/core-own-debug.xml` |
+
+The installed `books.py` example also passed separately with
+`ASTICHI_LOWER_ENGINE`, `PYTHONPATH` and `PYTHONHOME` absent. It reported generated
+class `Book`, current title `Dune Messiah`, historical title `Dune` and the
+persisted folder membership after reopen, with exit status zero and no stderr.
 
 The Engine's native capture regression also built and passed. It checks pending
 snapshot immutability, rollback, selected changes and the ancestor cutoff while
@@ -80,6 +130,12 @@ The Pi's initial compilation also exhausted its system filesystem. The retry
 keeps database test files on ext4 while placing build caches elsewhere and
 avoiding temporary assembly files; it does not delete user data or change the
 source under test. Earlier failing runs are diagnostic evidence, not passes.
+The Pi stress suite subsequently exceeded the old 2,400-second CTest budget.
+`GYLDAN_SHARED_PY_TEST_TIMEOUT` now permits an explicit 7,200-second Pi budget,
+with a 10,800-second worker deadline. A shared compiler launcher lock limits
+peak compiler memory while allowing the three filesystem test runs to overlap.
+The Pi's inherited descriptor limit was 1,024; its GCI bootstrap now supplies
+8,192 for the same live-history resource demands described below.
 
 The Mac stress workload also exceeds the shell's default 256-descriptor limit
 while a database is live. A separate 350-step seven-layer diagnostic measured

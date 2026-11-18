@@ -147,6 +147,10 @@ On slower machines, configure `GYLDAN_SHARED_PY_TEST_TIMEOUT` to allow enough
 time for the installed-wheel build and the complete seeded native stress suite
 (for example, `-DGYLDAN_SHARED_PY_TEST_TIMEOUT=7200`). This changes only CTest's
 time budget; it does not reduce the test traces.
+POSIX stress-test workers also need an open-file budget of at least 8,192 for
+the retained native history mappings. Set the budget on the worker process;
+the library does not change application limits. See the validation record for
+the measured live-history resource demand and the tested worker settings.
 
 Source builds use sibling C++ repositories or an installed `gyldan-shared`
 CMake package. Set `GYLDAN_DEPENDENCY_ROOT` / `CMAKE_PREFIX_PATH` as needed.
