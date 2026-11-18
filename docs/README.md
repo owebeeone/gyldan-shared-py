@@ -34,6 +34,11 @@ and the sibling C++ repositories (or installed Shared CMake packages). Pass
 `-Ccmake.define.GYLDAN_DEPENDENCY_ROOT=/absolute/path/to/gyldan-wz` to pip when
 the dependencies live elsewhere. This package uses the real native backend.
 
+To author property validators, install `gyldan-shared-py[validation]` or build
+and install `../gyldan-validator` from the workspace alongside the wheels
+above. Import the expression builders from `gyldan_core.validation` and pass
+the resulting rule as the `validator` keyword to `define_property`.
+
 By default, fresh creation requires the directory persistence operation that
 Files supports on local Windows NTFS, Linux and macOS. On local ReFS, callers
 can explicitly allow best effort:

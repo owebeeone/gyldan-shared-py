@@ -39,17 +39,24 @@ def main():
     build_env = dict(env)
     if scratch := env.get("GYLDAN_SHARED_PY_BUILD_TMPDIR"):
         build_env.update(TMPDIR=scratch, TEMP=scratch, TMP=scratch)
-    definitions = {"GYLDAN_DEPENDENCY_ROOT": str(root.parent), "CMAKE_CXX_COMPILER": compiler,
-                   "GYLDAN_SHARED_PY_BUILD_TESTS": "OFF"}
+    definitions = {"CMAKE_CXX_COMPILER": compiler}
     if architectures:
         definitions["CMAKE_OSX_ARCHITECTURES"] = architectures
     options = [f"-Ccmake.define.{key}={value}" for key, value in definitions.items()]
     options.append("-Ccmake.build-type=" + configuration)
+    shared_options = [
+        *options,
+        f"-Ccmake.define.GYLDAN_DEPENDENCY_ROOT={root.parent}",
+        "-Ccmake.define.GYLDAN_SHARED_PY_BUILD_TESTS=OFF",
+    ]
     wheels = build / "wheels"
     wheels.mkdir(exist_ok=True)
     run(python, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", wheels,
         root.parent / "gyldan-core-py", root.parent / "gyldan-python", environment=build_env)
-    run(python, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", wheels, *options, root, environment=build_env)
+    run(python, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", wheels,
+        *options, root.parent / "gyldan-validator", environment=build_env)
+    run(python, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", wheels,
+        *shared_options, root, environment=build_env)
     run(python, "-m", "pip", "install", "--force-reinstall", *sorted(wheels.glob("*.whl")), "pytest>=8", environment=env)
     run(python, "-m", "pip", "check", environment=env)
     env["GYLDAN_SHARED_PY_FIXTURE"] = str(fixture)

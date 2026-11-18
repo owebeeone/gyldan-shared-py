@@ -177,6 +177,7 @@ PyObject *core_definition(const c::PropertyDefinition &definition) {
     core_field(result.get(), "shape", core_optional_text(definition.shape));
     core_field(result.get(), "element_type", core_optional_text(definition.element_type));
     core_field(result.get(), "value_type", core_optional_text(definition.value_type));
+    core_field(result.get(), "validator", core_optional_text(definition.validator));
     return result.release();
 }
 
@@ -689,10 +690,15 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
             const auto required = item(3) == Py_True;
             const auto default_value =
                 item(4) == Py_None ? std::nullopt : std::optional(core_value(item(4)));
+            const auto validator =
+                item(5) == Py_None ? std::nullopt : std::optional(text(5));
             const auto property_id = model_run(*owner, [&] {
                 for (const auto &existing : handle().own_property_definitions(concept_id)) {
                     if (existing.name == name) {
                         handle().remove(existing.definition, "default");
+                        if (existing.validator) {
+                            handle().remove(existing.definition, "validator");
+                        }
                         handle().set(existing.definition, "property_type", c::Key::none(),
                                      c::Value::string(std::string(c::type_name(type))));
                         handle().set(existing.definition, "required", c::Key::none(),
@@ -700,6 +706,10 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
                         if (default_value) {
                             handle().set(existing.definition, "default", c::Key::none(),
                                          *default_value);
+                        }
+                        if (validator) {
+                            handle().set(existing.definition, "validator", c::Key::none(),
+                                         c::Value::string(*validator));
                         }
                         return existing.definition;
                     }
@@ -710,6 +720,9 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
                     {"required", c::Key::none(), c::Value::boolean(required)}};
                 if (default_value) {
                     initial.push_back({"default", c::Key::none(), *default_value});
+                }
+                if (validator) {
+                    initial.push_back({"validator", c::Key::none(), c::Value::string(*validator)});
                 }
                 const auto property =
                     handle().create_instance(c::builtins::property_id, name, initial);

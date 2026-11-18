@@ -7,7 +7,9 @@ from pathlib import Path
 import pytest
 from gyldan import KeyMap, ObjectHandle, QueryKey, current, instance_id, query
 from gyldan import folders
-from gyldan_core import Handle, HandleEnum, NotAllowed, NotThere, PropertyKey, StorageIf
+from gyldan_core import (
+    Handle, HandleEnum, NotAcceptable, NotAllowed, NotThere, PropertyKey, StorageIf,
+)
 from gyldan_core import PropertyType as T
 from gyldan_core import PropertyValue as V
 from gyldan_core.conformance.cases import ModelCases
@@ -43,6 +45,47 @@ class TestNativeLayers:
 
 class TestNativeQuery(QueryCases):
     pass
+
+
+def test_property_validator_enforces_writes_and_persists_on_reopen(native_catalog):
+    from gyldan_core.validation import field, value
+    from gyldan_validator import Rule
+
+    root, identity, _, _ = native_catalog
+    with shared.Catalog(root).open(database_id=identity) as database:
+        handle = database.get_handle("main")
+        handle.start_transaction()
+        with pytest.raises(NotAcceptable, match="validator_failed"):
+            handle.get_concept("concept").get_concept_builder("Bad\x00Name").build()
+        concept = handle.get_instance(
+            handle.get_concept("concept").get_concept_builder("Measurement").build()
+        )
+        with pytest.raises(NotAcceptable, match="validator_failed"):
+            concept.define_property("bad\x00name", T.NUMBER, False)
+        with pytest.raises(NotAcceptable, match="validator_failed"):
+            concept.define_property("score", T.NUMBER, False, V(-1, T.NUMBER),
+                                    validator=value >= 0)
+        with pytest.raises(NotAcceptable, match="unsupported_validator"):
+            concept.define_property("other", T.NUMBER, False, validator=value > field("score"))
+        definition_id = concept.define_property(
+            "score", T.NUMBER, False, V(2, T.NUMBER), validator=value >= 0
+        )
+        instance_id = concept.create_instance()
+        instance = handle.get_instance(instance_id)
+        instance.set_property("score", V(5, T.NUMBER))
+        with pytest.raises(NotAcceptable, match="validator_failed"):
+            instance.set_property("score", V(-1, T.NUMBER))
+        handle.commit()
+
+    with shared.Catalog(root).open(database_id=identity) as database:
+        handle = database.get_handle("main")
+        stored = handle.get_instance(definition_id).get_property("validator").value
+        assert Rule.from_json(stored).to_json() == (value >= 0).to_json()
+        assert handle.get_instance(instance_id).get_property("score") == V(5, T.NUMBER)
+        handle.start_transaction()
+        with pytest.raises(NotAcceptable, match="validator_failed"):
+            handle.get_instance(instance_id).set_property("score", V(-1, T.NUMBER))
+        handle.rollback()
 
 
 @pytest.fixture

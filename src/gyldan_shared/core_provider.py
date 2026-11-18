@@ -505,15 +505,19 @@ class NativeInstance(ConceptInstance):
             raise NotAcceptable("undefined_property")
         return definitions[property_name]
 
-    def define_property(self, name, property_type, required, default=None):
+    def define_property(self, name, property_type, required, default=None, *, validator=None):
+        from gyldan_core._property_validator import property_validator_json
+
         self._writable()
         _text(name, nonempty=True)
         if not isinstance(property_type, PropertyType) or type(required) is not bool:
             raise NotAcceptable("invalid_definition")
         if default is not None and (not isinstance(default, PropertyValue) or default.property_type is not property_type):
             raise NotAcceptable("invalid_definition")
+        validator_json = property_validator_json(validator, property_type, default)
         return self._handle._core("define_property", self._identity, name, property_type.value,
-                                 required, None if default is None else _value(default))
+                                 required, None if default is None else _value(default),
+                                 validator_json)
 
     def use_property(self, property_id):
         self._writable()

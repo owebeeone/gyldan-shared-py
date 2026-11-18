@@ -417,6 +417,18 @@ void translate() noexcept {
             reason = "value_too_large";
             break;
         }
+        case gyldan::core::ValueFault::invalid_validator: {
+            reason = "invalid_validator";
+            break;
+        }
+        case gyldan::core::ValueFault::unsupported_validator: {
+            reason = "unsupported_validator";
+            break;
+        }
+        case gyldan::core::ValueFault::validator_failed: {
+            reason = "validator_failed";
+            break;
+        }
         default: {
             break;
         }

@@ -14,6 +14,7 @@ gyldan-shared = "gyldan_shared.cli:main"
 
 [project.optional-dependencies]
 objects = ["gyldan-python>=0.1.0,<0.2"]
+validation = ["gyldan-core-py[validation]>=0.1.0,<0.2"]
 test = ["pytest>=8", "gyldan-python>=0.1.0,<0.2"]
 
 [tool.scikit-build]
