@@ -2,6 +2,7 @@
 
 import importlib
 import os
+from dataclasses import dataclass
 from threading import RLock
 from weakref import WeakValueDictionary
 
@@ -59,6 +60,14 @@ _identities = WeakValueDictionary()
 _identity_lock = RLock()
 
 
+@dataclass(frozen=True, slots=True)
+class CreationWarning:
+    code: str
+    filesystem: str
+    path: str
+    message: str
+
+
 class NativeDatabaseSession(StorageIf):
     """Own an actual Shared session; close stops logging before native teardown."""
 
@@ -67,6 +76,8 @@ class NativeDatabaseSession(StorageIf):
         self._capsule = capsule
         self._pid = os.getpid()
         self._handles = {}
+        self._creation_warnings = tuple(CreationWarning(*warning)
+                                        for warning in extension.creation_warnings(capsule))
         self._logging = _NativeLoggingControl(extension, extension.control(capsule))
         key = self._core("database_identity")
         with _identity_lock:
@@ -89,6 +100,11 @@ class NativeDatabaseSession(StorageIf):
     def database_id(self):
         self._check()
         return self._extension.database_id(self._capsule)
+
+    @property
+    def creation_warnings(self) -> tuple[CreationWarning, ...]:
+        """Diagnostics from this successful creation; empty on open."""
+        return self._creation_warnings
 
     def database_identity(self):
         self._check()
@@ -178,8 +194,9 @@ def open_database(path, *, database_id=None, name=None, root_journal=None,
         raise
 
 
-def create_database(path, name, *, log_level=None, log_directory=None, segment_size=None):
-    """Create through Shared; preserve native durability/capability refusals."""
+def create_database(path, name, *, log_level=None, log_directory=None, segment_size=None,
+                    directory_durability="required"):
+    """Create with required directory sync or explicitly allow best effort on local ReFS."""
     from gyldan_core import validate_database_name
     validate_database_name(name)
     path = os.fspath(path)
@@ -193,8 +210,11 @@ def create_database(path, name, *, log_level=None, log_directory=None, segment_s
         raise ValueError("logging directory must be a nonempty text path without NUL")
     if segment_size is not None and (type(segment_size) is not int or not 0 < segment_size < (1 << 64)):
         raise ValueError("segment_size must be a positive byte count")
+    if directory_durability not in ("required", "allow_best_effort"):
+        raise ValueError("directory_durability must be 'required' or 'allow_best_effort'")
     extension = importlib.import_module("gyldan_shared._native")
-    capsule = extension.create_database(path, name, level, directory, segment_size or 0)
+    capsule = extension.create_database(path, name, level, directory, segment_size or 0,
+                                        directory_durability == "allow_best_effort")
     try:
         database = NativeDatabaseSession(extension, capsule)
         if level is not None:
@@ -224,11 +244,11 @@ class Catalog:
                                    for p in item["problems"]))
                 for item in extension.databases(self.path)]
 
-    def create(self, name, **options):
-        return create_database(self.path, name, **options)
+    def create(self, name, *, directory_durability="required", **options):
+        return create_database(self.path, name, directory_durability=directory_durability, **options)
 
     def open(self, database_id=None, **options):
         return open_database(self.path, database_id=database_id, **options)
 
 
-__all__ = ["Catalog", "NativeDatabaseSession", "create_database", "open_database"]
+__all__ = ["Catalog", "CreationWarning", "NativeDatabaseSession", "create_database", "open_database"]

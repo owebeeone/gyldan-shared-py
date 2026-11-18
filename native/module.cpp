@@ -366,7 +366,15 @@ void translate() noexcept {
             PyObject *unsupported =
                 PyBool_FromLong(error.code() == std::errc::operation_not_supported);
             PyObject *category = PyUnicode_FromString(error.code().category().name());
-            if (operation && unsupported && category &&
+            bool creation_context_set = true;
+            if (const auto *late = dynamic_cast<const s::CreationSyncError *>(&error)) {
+                auto *database = PyUnicode_FromString(late->database().uuid().text().c_str());
+                creation_context_set =
+                    database &&
+                    PyObject_SetAttrString(value, "published_database_id", database) == 0;
+                Py_XDECREF(database);
+            }
+            if (operation && unsupported && category && creation_context_set &&
                 PyObject_SetAttrString(value, "operation", operation) == 0 &&
                 PyObject_SetAttrString(value, "unsupported_capability", unsupported) == 0 &&
                 PyObject_SetAttrString(value, "native_category", category) == 0) {
@@ -487,6 +495,7 @@ struct Connection {
     std::unique_ptr<s::Storage> storage;
     ControlOwner control;
     std::string database;
+    const std::vector<s::CreationWarning> creation_warnings;
     bool read_only = false;
     const std::uint64_t identity;
     std::mutex mutex;
@@ -495,7 +504,8 @@ struct Connection {
     explicit Connection(s::OpenedDatabase opened, bool read_only_access = false)
         : storage(std::move(opened.storage)),
           control(std::make_shared<Control>(storage->logging_owner())),
-          database(opened.database.uuid().text()), read_only(read_only_access),
+          database(opened.database.uuid().text()),
+          creation_warnings(std::move(opened.creation_warnings)), read_only(read_only_access),
           identity(next_identity()) {}
 
     static std::uint64_t next_identity() {
@@ -631,7 +641,9 @@ PyObject *create_database(PyObject *, PyObject *args) {
     const char *level = nullptr;
     const char *directory = nullptr;
     unsigned long long capacity = 0;
-    if (!PyArg_ParseTuple(args, "sszzK", &path, &stem, &level, &directory, &capacity)) {
+    int best_effort = 0;
+    if (!PyArg_ParseTuple(args, "sszzKp", &path, &stem, &level, &directory, &capacity,
+                          &best_effort)) {
         return nullptr;
     }
     try {
@@ -646,6 +658,9 @@ PyObject *create_database(PyObject *, PyObject *args) {
                 }
             }
             s::Options options{};
+            if (best_effort) {
+                options.directory_durability = s::DirectoryCreationPolicy::allow_best_effort;
+            }
             if (capacity != 0) {
                 options.segment_size = s::ByteCount::bytes(capacity);
             }
@@ -839,6 +854,34 @@ PyObject *database_id(PyObject *, PyObject *capsule) {
     return owner ? PyUnicode_FromString(owner->database.c_str()) : nullptr;
 }
 
+PyObject *creation_warnings(PyObject *, PyObject *capsule) {
+    const auto *owner = connection(capsule);
+    if (!owner) {
+        return nullptr;
+    }
+    const auto &warnings = owner->creation_warnings;
+    auto *result = PyTuple_New(static_cast<Py_ssize_t>(warnings.size()));
+    if (!result) {
+        return nullptr;
+    }
+    for (std::size_t i = 0; i < warnings.size(); ++i) {
+        const auto &warning = warnings[i];
+        PyOwner path(path_object(warning.path.native()));
+        auto *entry = path.get()
+                          ? Py_BuildValue("(ssOs)", "refs_directory_durability_unconfirmed", "ReFS",
+                                          path.get(),
+                                          "Created using best-effort directory sync on ReFS. "
+                                          "The directory may be lost after a crash or power loss.")
+                          : nullptr;
+        if (!entry) {
+            Py_DECREF(result);
+            return nullptr;
+        }
+        PyTuple_SET_ITEM(result, static_cast<Py_ssize_t>(i), entry);
+    }
+    return result;
+}
+
 PyObject *is_closed(PyObject *, PyObject *capsule) {
     auto *owner = connection(capsule);
     if (!owner) {
@@ -1002,6 +1045,7 @@ PyMethodDef methods[] = {
      "Open Shared storage with optional pre-recovery logging."},
     {"control", get_control, METH_O, "Retain logging state independently of model storage."},
     {"database_id", database_id, METH_O, "Logical database UUID."},
+    {"creation_warnings", creation_warnings, METH_O, "Warnings from this creation attempt."},
     {"is_closed", is_closed, METH_O, "Whether native storage is closed."},
     {"close", close, METH_O, "Stop logging and close native storage."},
     {"enable", enable, METH_VARARGS, "Enable default or directory-selected native logging."},

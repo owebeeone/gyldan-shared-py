@@ -169,6 +169,65 @@ def test_fresh_catalog_creation_persists_typed_objects_after_creator_exit(fresh_
     assert json.loads(reader.stdout)["verified"]
 
 
+def test_best_effort_creation_reports_the_actual_route(fresh_creation_target):
+    target, filesystem = fresh_creation_target
+    if filesystem not in (None, "NTFS", "REFS"):
+        with pytest.raises(OSError) as failure:
+            Catalog(target).create("books", directory_durability="allow_best_effort")
+        assert failure.value.unsupported_capability
+        return
+    if filesystem == "REFS":
+        _assert_unsupported_creation(target)
+
+    catalog = Catalog(target)
+    with catalog.create("books", directory_durability="allow_best_effort") as database:
+        identity = database.database_id()
+        if filesystem == "REFS":
+            warning, = database.creation_warnings
+            assert warning.code == "refs_directory_durability_unconfirmed"
+            assert warning.filesystem == "ReFS"
+            assert Path(warning.path) == target / ".gyldan"
+            assert "power loss" in warning.message
+        else:
+            assert database.creation_warnings == ()
+        backend = database.get_handle("main")
+        with backend.transaction():
+            backend.define_concept("Book", {"title": "string"})
+        with backend.transaction():
+            identity_of_book = backend.create_record("Book", {"title": "Dune"})
+
+    with catalog.open(database_id=identity, read_only=True) as reopened:
+        assert reopened.creation_warnings == ()
+        assert reopened.get_handle("main").record(identity_of_book)["properties"]["title"] == "Dune"
+
+
+def test_cli_can_silence_creation_warning_without_changing_policy(fresh_creation_target):
+    target, filesystem = fresh_creation_target
+    if filesystem != "REFS":
+        pytest.skip("Requires local ReFS to exercise the actual fallback warning")
+    command = [sys.executable, "-I", "-m", "gyldan_shared", "--catalog", str(target)]
+
+    def create(name, *flags):
+        return subprocess.run([*command, "create", name, *flags], capture_output=True,
+                              text=True, timeout=300)
+
+    refused = create("strict", "--quiet-warnings")
+    assert refused.returncode == 1
+    assert refused.stderr
+    assert Catalog(target).databases() == []
+
+    flag = "--allow-best-effort-directory-creation"
+    warned = create("warned", flag)
+    assert warned.returncode == 0, warned.stderr
+    assert json.loads(warned.stdout)["name"] == "warned"
+    assert "warning:" in warned.stderr and "ReFS" in warned.stderr
+
+    quiet = create("quiet", flag, "--quiet-warnings")
+    assert quiet.returncode == 0, quiet.stderr
+    assert json.loads(quiet.stdout)["name"] == "quiet"
+    assert quiet.stderr == ""
+
+
 _EXAMPLE_UNSUPPORTED = r'''
 import json, runpy, sys
 from gyldan_shared import Catalog

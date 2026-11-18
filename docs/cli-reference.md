@@ -23,7 +23,7 @@ Help does not open storage or load the native extension.
 
 | Command | Arguments and options | Result |
 | --- | --- | --- |
-| `create` | `NAME` | Create a database, initialize its root and return `database_id`, `name`, `version`. |
+| `create` | `NAME [--allow-best-effort-directory-creation] [--quiet-warnings]` | Create a database, initialize its root and return `database_id`, `name`, `version`. |
 | `databases` | None | Inventory array: `name`, `root_journal`, `database_id`, `problems`. |
 | `info` | None | Selected database's `database_id` and current handle `version`. |
 | `versions` | None | Receiver-local committed change numbers, newest first. |
@@ -133,10 +133,14 @@ rollback. Commit failures propagate; do not blindly retry an uncertain commit.
 | `1` | Operation/input failure reported to stderr. |
 | `2` | Argparse command-line usage error. |
 
-Creation supports local Windows NTFS through Files' strict directory barrier.
-ReFS and remote/unqualified Windows routes retain the named unsupported refusal;
-there is no in-memory fallback or force-durability override. See
-[fresh-creation validation](../dev-docs/WINDOWS_CREATION_VALIDATION.md).
+Creation requires the supported directory barrier by default. Pass
+`--allow-best-effort-directory-creation` to allow the local ReFS route. It
+flushes directories before and after publishing the database files and warns on
+stderr that the directory may be lost after a crash. Add `--quiet-warnings`
+to suppress that message. Errors still go to stderr and the success result
+is still JSON on stdout. Other unqualified Windows routes remain unsupported.
+If an error says the files were published before the final flush failed, check
+the catalog before retrying.
 Instance deletion, bulk import, general condition expressions, child
 creation/merge commands and destructive version restoration are not exposed.
 

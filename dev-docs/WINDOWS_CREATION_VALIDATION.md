@@ -212,3 +212,63 @@ consumer configuration at the original cache path. The same inputs passed at a
 shorter private path while other jobs were still running. The evidence does not
 establish an exact path-length ceiling or a production Files defect. The retry
 removes this validation blocker without a toolchain or infrastructure change.
+
+## Opt-in ReFS creation validation
+
+The best-effort change uses `Catalog.create(..., directory_durability="allow_best_effort")`
+and preserves strict creation as the default. On local ReFS the option permits
+two directory flush passes, before and after publishing the database files. A
+successful fallback returns the warning on the session. The CLI sends it to
+stderr unless `--quiet-warnings` is set. This setting affects output only.
+
+The installed-wheel GCI selection is `fresh_creation or test_model_cli or
+test_plugin`. It covers strict refusal on ReFS, creation and reopen with the
+opt-in, the structured warning, and CLI suppression. The suppression check is
+specific to ReFS and intentionally skips elsewhere. On supported durable
+routes, the same opt-in exercises creation without a warning. Files runs its
+full CTest suite. The Shared assembly regression also injects failure into the
+second directory flush after publication and checks the published database ID
+and underlying I/O error.
+
+The final Files bundle is
+`83420f2c9fece5f0e07a9175f3128620234c3bb7d9e4455ae11931c8c610fd66`
+(151 files). The installed Python collection is
+`3c4a7800c1b6413865cfec31aa329f11177e3417467ff556ccba6effd9eeccd6`
+(876 files across 22 repos). The first Files attempt uncovered a Release-only
+MSVC unreachable-code warning in the Files test adapter that always refuses
+directory synchronization. The corrected implementation compiles the second
+pass only for adapters that accept the creation policy. Both matrices were
+rerun on the corrected source. The NTFS consumer case that hit the MSBuild
+scratch path limit used the established shorter private cache path.
+
+The Pi consumer builds also exceeded the default 240-second CTest budget
+while sharing the compiler lock. For the corrected Pi Files runs, the
+controller increased the two generated consumer test timeouts to 1,200
+seconds. The source, build commands, test commands and selection stayed the
+same. The ext4 Debug package consumer completed in 283 seconds.
+
+The collection captures the dependencies present when the run started. The
+results apply to those frozen inputs and the ReFS code and tests checked
+against them. Later Engine and Python changes have their own validation.
+
+The installed Python suite passed **878 tests with 22 expected skips** over
+15 profile aliases and 30 Debug/Release configurations. All eight ReFS
+configurations passed 30 tests each, including the CLI suppression check.
+Linux, macOS and NTFS passed 29 each and skipped that ReFS-only check. The Pi
+ran ext4, XFS and Btrfs. The Mac x86 profile ran under Rosetta. The audit
+verified worker source manifests and the individual JUnit cases.
+
+The Files suite passed **2,628 checks with 48 expected filesystem-profile
+skips** over the same 15 aliases and 30 Debug/Release configurations. Each of
+the six Pi configurations passed all 86 checks, including both consumer
+checks and the two-pass directory regression. Neither corrected matrix had
+a test failure or error. The three targeted Shared C++ checks passed locally.
+
+Controller reports and audits are in `build/windows-creation-gci-reports/20261118-225151-2v452lqw`,
+`~/.gci/runs/20261118-225151-jrr4g1qn`, `build/refs/audit-final.json` and
+`../gyldan-files/build/refs/audit-final.json`. The earlier failed Files attempt
+is retained in `~/.gci/runs/20261118-224738-_jmuvgd0`.
+
+These are functional tests of the best-effort protocol. Directory persistence
+after power loss on ReFS remains unconfirmed, including when both flushes
+report success.

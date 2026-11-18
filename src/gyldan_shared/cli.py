@@ -1,4 +1,4 @@
-"""Command-line access to native Shared databases; all output is JSON."""
+"""Command-line access to native Shared databases. Results are JSON on stdout."""
 import argparse
 from dataclasses import asdict
 import json
@@ -24,6 +24,10 @@ def parser():
     commands = result.add_subparsers(dest="command", required=True)
     create = commands.add_parser("create", help="create a database and its builtin schema")
     create.add_argument("name")
+    create.add_argument("--allow-best-effort-directory-creation", action="store_true",
+                        help="allow creation on local ReFS without confirmed directory durability")
+    create.add_argument("--quiet-warnings", action="store_true",
+                        help="hide creation warnings on stderr")
     commands.add_parser("databases", help="inventory this catalog")
     commands.add_parser("info", help="show database identity and current handle version")
     commands.add_parser("versions", help="list committed changes in the selected handle, newest first")
@@ -86,7 +90,11 @@ def execute(args):
     if args.command == "databases":
         return [asdict(info) for info in catalog.databases()]
     if args.command == "create":
-        with catalog.create(args.name, log_level=args.log_level) as database:
+        policy = ("allow_best_effort" if args.allow_best_effort_directory_creation else "required")
+        with catalog.create(args.name, log_level=args.log_level, directory_durability=policy) as database:
+            if not args.quiet_warnings:
+                for warning in database.creation_warnings:
+                    print(f"gyldan-shared: warning: {warning.message} ({warning.path})", file=sys.stderr)
             return {"database_id": database.database_id(), "name": args.name,
                     "version": database.get_handle(args.handle).version}
     write = args.command in {"define", "add", "set", "remove-property", "folders-install",
