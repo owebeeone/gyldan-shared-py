@@ -226,15 +226,43 @@ CoreMetadata core_capture(const c::QueryResult &row) {
             row.metadata().schema_view(), row.metadata().concepts(), row.schema_availability()};
 }
 
-CoreMetadata core_describe(const c::Handle &handle, const c::Uuid &instance) {
-    const auto concept_id = handle.concept_of(instance);
-    auto cursor = handle.instances_of(concept_id);
-    while (const auto row = cursor.next()) {
-        if (row->instance_uuid() == instance) {
-            return core_capture(*row);
-        }
+std::vector<c::ConceptDescriptor> core_schema(const c::Handle &handle, const c::Uuid &concept_id);
+
+class CoreDescribeGuard final : public c::ViewGuard {
+    c::Handle handle_;
+
+  public:
+    explicit CoreDescribeGuard(c::Handle handle) : handle_(std::move(handle)) {}
+
+    void check() const override {
+        static_cast<void>(handle_.view_identity());
     }
-    throw c::KeyError(c::KeyFault::unknown_instance);
+};
+
+CoreMetadata core_describe(const c::Handle &handle, const c::Uuid &instance) {
+    // The caller supplies one captured snapshot. Describe its known UUID directly;
+    // an all-instances cursor would enumerate the whole concept on every lookup.
+    const auto concept_id = handle.concept_of(instance);
+    const auto schema = handle.fixed();
+    auto available = c::SchemaAvailability::available;
+    try {
+        static_cast<void>(schema.concept_of(concept_id));
+    } catch (const c::KeyError &error) {
+        if (error.reason() != c::KeyFault::unknown_instance &&
+            error.reason() != c::KeyFault::unknown_concept) {
+            throw;
+        }
+        available = c::SchemaAvailability::absent;
+    }
+    auto descriptors = available == c::SchemaAvailability::available
+                           ? core_schema(schema, concept_id)
+                           : std::vector<c::ConceptDescriptor>{};
+    // Keep Core's descriptor-graph and schema-availability checks shared with
+    // query results, while retaining the captured owner through validation.
+    auto metadata = std::make_shared<const c::QueryMetadata>(
+        handle.view_identity(), schema.view_identity(), std::move(descriptors),
+        std::make_shared<CoreDescribeGuard>(handle));
+    return core_capture(c::QueryResult(instance, concept_id, available, std::move(metadata)));
 }
 
 PyObject *core_metadata(const CoreMetadata &metadata) {

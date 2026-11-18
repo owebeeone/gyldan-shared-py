@@ -163,3 +163,29 @@ database bytes or bypass the production creation contract. Separate fresh-path
 tests call `Catalog.create` and run the books example with absent ancestors;
 local NTFS requires success and ReFS requires the precise unsupported refusal.
 See [validation](dev-docs/VALIDATION.md).
+
+### Opt-in performance measurement
+
+The regular pytest suite collects `tests/test_performance.py` but skips it unless
+`--run-performance` is supplied. In an environment with the Shared Py and Python
+object-layer wheels installed:
+
+```sh
+python -m pytest -q -s tests/test_performance.py --run-performance
+```
+
+Each of two cases creates 1,000 typed objects, each with a freshly computed,
+distinct integer and string: `one-transaction` inserts all objects in one
+transaction; `separate-transactions` commits each object separately. It reports
+creation time, commit time, total time, records per second and fields per second
+(two fields per record), both on stdout (`-s`) and as JUnit
+testsuite properties when `--junitxml=results.xml` is supplied. The commit phase
+includes the object facade's transaction flush and native commit. Integer values
+run from 1,000 to 1,999; strings have the form `record-00000000`. Each case creates
+a fresh database through Python's `Catalog.create`, using production defaults
+(not the small-segment regression fixture). It requires a filesystem supporting
+fresh native creation; Windows cases skip on volumes other than local NTFS.
+Database/schema setup and full close/reopen readback checks are
+outside the timed section. There is no timing threshold. Use a Release
+native build for representative timings and record its build configuration with
+the results.
