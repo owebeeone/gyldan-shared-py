@@ -195,6 +195,87 @@ template <class Range, class Convert> PyObject *core_list(const Range &range, Co
     return result.release();
 }
 
+struct CoreDefinitionEdit {
+    std::string_view property;
+    std::optional<c::Value> value;
+};
+
+// The existing Handle API stages one edit at a time. Validate each planned
+// edit against the same preceding edits without changing the pending view.
+struct CoreDefinitionPreview {
+    const c::Handle &handle;
+    c::Uuid definition;
+    std::span<const CoreDefinitionEdit> edits;
+
+    c::Uuid concept_of(c::Uuid id) const {
+        return handle.concept_of(id);
+    }
+
+    std::optional<c::Value> try_get(c::Uuid id, std::string_view property,
+                                    const c::Key &key) const {
+        if (id == definition && key.is_none()) {
+            for (auto edit = edits.rbegin(); edit != edits.rend(); ++edit) {
+                if (edit->property == property) {
+                    return edit->value;
+                }
+            }
+        }
+        return handle.try_get(id, property, key);
+    }
+
+    std::vector<c::Key> keys(c::Uuid id, std::string_view property) const {
+        return handle.keys(id, property);
+    }
+};
+
+void core_redefine_property(c::Handle &handle, const c::PropertyDefinition &existing,
+                            c::PropertyType type, bool required,
+                            const std::optional<c::Value> &default_value,
+                            const std::optional<std::string> &validator) {
+    std::vector<CoreDefinitionEdit> edits;
+    if (existing.default_value) {
+        edits.push_back({"default", std::nullopt});
+    }
+    if (existing.validator) {
+        edits.push_back({"validator", std::nullopt});
+    }
+    edits.push_back({"property_type", c::Value::string(std::string(c::type_name(type)))});
+    edits.push_back({"required", c::Value::boolean(required)});
+    if (default_value) {
+        edits.push_back({"default", *default_value});
+    }
+    if (validator) {
+        edits.push_back({"validator", c::Value::string(*validator)});
+    }
+    const auto key = c::Key::none();
+    // A rollback-only attempt still reports open but reads its committed base.
+    // In that and other unwritable states, Engine's mutation admission supplies
+    // the authoritative refusal before any edit can stage.
+    if (handle.pinning() == c::Pinning::live && handle.in_transaction() == c::InTransaction::open &&
+        handle.view_identity().transaction_uuid) {
+        const std::span<const CoreDefinitionEdit> plan(edits);
+        for (std::size_t index = 0; index < plan.size(); ++index) {
+            const auto &edit = plan[index];
+            if (edit.value) {
+                gyldan::engine::schema::validate_slot(
+                    CoreDefinitionPreview{handle, existing.definition, plan.first(index)},
+                    existing.definition, edit.property, key, *edit.value);
+            } else {
+                gyldan::engine::schema::validate_removal(
+                    CoreDefinitionPreview{handle, existing.definition, plan.first(index + 1)},
+                    {existing.definition, std::string(edit.property), key});
+            }
+        }
+    }
+    for (const auto &edit : edits) {
+        if (edit.value) {
+            handle.set(existing.definition, edit.property, key, *edit.value);
+        } else {
+            handle.remove(existing.definition, edit.property);
+        }
+    }
+}
+
 PyObject *core_descriptors(const std::vector<c::ConceptDescriptor> &descriptors) {
     return core_list(descriptors, [](const c::ConceptDescriptor &descriptor) {
         PyOwner result(PyDict_New());
@@ -306,9 +387,12 @@ PyObject *core_token(const c::ViewIdentity &view) {
 std::vector<c::ConceptDescriptor> core_schema(const c::Handle &handle, const c::Uuid &concept_id) {
     std::vector<c::ConceptDescriptor> result;
     std::set<c::Uuid> seen;
-    const auto visit = [&](const auto &self, const c::Uuid &id) -> void {
+    std::vector<c::Uuid> pending{concept_id};
+    while (!pending.empty()) {
+        const auto id = pending.back();
+        pending.pop_back();
         if (!seen.insert(id).second) {
-            return;
+            continue;
         }
         c::ConceptDescriptor descriptor{
             id, handle.concept_name(id), {}, handle.all_property_definitions(id)};
@@ -323,19 +407,16 @@ std::vector<c::ConceptDescriptor> core_schema(const c::Handle &handle, const c::
                 descriptor.python_name = name->as_string();
             }
         }
-        const auto parents = descriptor.extends;
-        const auto properties = descriptor.properties;
-        result.push_back(std::move(descriptor));
-        for (const auto &parent : parents) {
-            self(self, parent);
-        }
-        for (const auto &property : properties) {
-            if (property.target_concept) {
-                self(self, *property.target_concept);
+        // Reverse pushes preserve the parent-first depth-first descriptor order.
+        for (auto property = descriptor.properties.rbegin();
+             property != descriptor.properties.rend(); ++property) {
+            if (property->target_concept) {
+                pending.push_back(*property->target_concept);
             }
         }
-    };
-    visit(visit, concept_id);
+        pending.insert(pending.end(), descriptor.extends.rbegin(), descriptor.extends.rend());
+        result.push_back(std::move(descriptor));
+    }
     return result;
 }
 
@@ -723,22 +804,8 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
             const auto property_id = model_run(*owner, [&] {
                 for (const auto &existing : handle().own_property_definitions(concept_id)) {
                     if (existing.name == name) {
-                        handle().remove(existing.definition, "default");
-                        if (existing.validator) {
-                            handle().remove(existing.definition, "validator");
-                        }
-                        handle().set(existing.definition, "property_type", c::Key::none(),
-                                     c::Value::string(std::string(c::type_name(type))));
-                        handle().set(existing.definition, "required", c::Key::none(),
-                                     c::Value::boolean(required));
-                        if (default_value) {
-                            handle().set(existing.definition, "default", c::Key::none(),
-                                         *default_value);
-                        }
-                        if (validator) {
-                            handle().set(existing.definition, "validator", c::Key::none(),
-                                         c::Value::string(*validator));
-                        }
+                        core_redefine_property(handle(), existing, type, required, default_value,
+                                               validator);
                         return existing.definition;
                     }
                 }

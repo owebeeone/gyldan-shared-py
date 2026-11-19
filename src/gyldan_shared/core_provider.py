@@ -65,7 +65,8 @@ def _property(value):
     if isinstance(value, PropertyDescriptor):
         return value
     metadata = []
-    for name in ("target_concept", "python_name", "shape", "element_type", "value_type"):
+    for name in ("target_concept", "python_name", "shape", "element_type", "value_type",
+                 "validator"):
         item = value.get(name)
         if item is not None:
             if isinstance(item, (tuple, list)):

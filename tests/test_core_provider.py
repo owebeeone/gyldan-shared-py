@@ -82,10 +82,71 @@ def test_property_validator_enforces_writes_and_persists_on_reopen(native_catalo
         stored = handle.get_instance(definition_id).get_property("validator").value
         assert Rule.from_json(stored).to_json() == (value >= 0).to_json()
         assert handle.get_instance(instance_id).get_property("score") == V(5, T.NUMBER)
+        reading = handle.reading(instance_id, "score")
+        assert dict(reading.definition.metadata)["validator"] == V(stored, T.STRING)
+        point = handle.describe_instance(instance_id)
+        descriptor = point.descriptors[point.concept_id]
+        score = next(prop for prop in descriptor.properties if prop.name == "score")
+        assert dict(score.metadata)["validator"] == V(stored, T.STRING)
+        cursor = handle.instances_of(point.concept_id)
+        row = next(iter(cursor))
+        assert cursor.metadata(row).descriptors[point.concept_id] == descriptor
         handle.start_transaction()
         with pytest.raises(NotAcceptable, match="validator_failed"):
             handle.get_instance(instance_id).set_property("score", V(-1, T.NUMBER))
         handle.rollback()
+
+
+def test_refused_redefinition_keeps_builtin_validator_and_default(storage_factory):
+    handle = storage_factory().get_handle("main")
+    concept = handle.get_concept("concept")
+    definition = concept.get_property_definition("name")
+    original_rule = definition.get_property("validator")
+    default = V("some_name", T.STRING)
+    with handle.transaction():
+        definition.set_property("default", default)
+    before = handle.get_version()
+    with handle.transaction():
+        with pytest.raises(NotAcceptable, match="unsupported_validator"):
+            concept.define_property("name", T.STRING, False)
+        assert definition.get_property("default") == default
+        assert definition.get_property("validator") == original_rule
+    assert handle.get_version() == before
+
+
+def test_redefinition_preserves_read_only_admission_error(native_catalog):
+    root, identity, _, _ = native_catalog
+    with shared.Catalog(root).open(database_id=identity) as database:
+        database.get_handle("main")
+    with shared.Catalog(root).open(database_id=identity, read_only=True) as database:
+        concept = database.get_handle("main").get_concept("concept")
+        with pytest.raises(NotAllowed, match="read_only"):
+            concept.define_property("name", T.STRING, False)
+
+
+def test_redefinition_refuses_bad_reference_before_staging_edits(storage_factory):
+    from uuid import uuid4
+
+    handle = storage_factory().get_handle("main")
+    with handle.transaction():
+        concept_id = handle.get_concept("concept").get_concept_builder("Record").build()
+        concept = handle.get_instance(concept_id)
+        identity = concept.define_property("item", T.STRING, False, V("old", T.STRING))
+    before = handle.get_version()
+    with handle.transaction():
+        with pytest.raises(NotAcceptable, match="wrong_reference_target"):
+            concept.define_property("item", T.CONCEPT_INSTANCE, True,
+                                    V(str(uuid4()), T.CONCEPT_INSTANCE))
+        definition = handle.get_instance(identity)
+        assert definition.get_property("default") == V("old", T.STRING)
+        assert definition.get_property("property_type") == V("string", T.STRING)
+        assert definition.get_property("required") == V(False, T.BOOLEAN)
+    assert handle.get_version() == before
+    with handle.transaction():
+        assert concept.define_property("item", T.NUMBER, True, V(3, T.NUMBER)) == identity
+        assert concept.define_property("item", T.NUMBER, False) == identity
+        assert concept.define_property("item", T.STRING, True, V("new", T.STRING)) == identity
+    assert handle.get_instance(identity).get_property("default") == V("new", T.STRING)
 
 
 @pytest.fixture

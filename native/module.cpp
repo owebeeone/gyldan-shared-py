@@ -5,8 +5,11 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <set>
+#include <span>
 #include <string>
 #include <vector>
+#include <gyldan/engine/schema.h>
 #include <gyldan/shared/shared.h>
 
 namespace {

@@ -94,6 +94,26 @@ def test_point_metadata_reports_absent_class_for_pending_only_concept(storage_fa
     assert committed.class_available and concept_id in committed.descriptors
 
 
+def test_point_metadata_follows_reference_chain_with_a_back_edge(storage_factory):
+    handle = storage_factory().get_handle("main")
+    with handle.transaction():
+        schema = handle.get_concept("concept")
+        chain = [schema.get_concept_builder(f"Step_{index}").build() for index in range(24)]
+        for source, target in zip(chain, (*chain[1:], chain[0]), strict=True):
+            concept = handle.get_instance(source)
+            prop_id = concept.define_property("following", T.CONCEPT_INSTANCE, False)
+            handle.get_instance(prop_id).set_property(
+                "target_concept", V(target, T.CONCEPT_INSTANCE)
+            )
+        record = handle.get_instance(chain[0]).create_instance()
+
+    metadata = metadata_matches_query(handle, chain[0], record)
+    assert tuple(metadata.descriptors) == tuple(chain)
+    for source, target in zip(chain, (*chain[1:], chain[0]), strict=True):
+        prop, = metadata.descriptors[source].properties
+        assert dict(prop.metadata)["target_concept"] == V(target, T.CONCEPT_INSTANCE)
+
+
 def test_point_metadata_checks_unknown_identity_and_closed_owner(storage_factory):
     database = storage_factory()
     backend = database.get_handle("main")
