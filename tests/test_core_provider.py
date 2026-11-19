@@ -185,6 +185,60 @@ def test_refused_property_attachment_leaves_no_definition(storage_factory, defin
     assert candidate_owner.get_property_definition("subtitle").get_instance_id() == added
 
 
+def test_use_property_rejects_incomplete_or_wrong_kind_definitions(storage_factory):
+    handle = storage_factory().get_handle("main")
+    property_concept = handle.get_concept("property")
+    with handle.transaction():
+        owner_id = handle.get_concept("concept").get_concept_builder("AttachmentOwner").build()
+        owner = handle.get_instance(owner_id)
+        for missing in ("required", "property_type", "name"):
+            name = "" if missing == "name" else f"missing_{missing}"
+            builder = property_concept.get_concept_builder(name)
+            if missing != "property_type":
+                builder.set_property("property_type", V("number", T.STRING))
+            if missing != "required":
+                builder.set_property("required", V(False, T.BOOLEAN))
+            incomplete = builder.build()
+            with pytest.raises(NotAcceptable):
+                owner.use_property(incomplete)
+        with pytest.raises(NotAcceptable):
+            owner.use_property(owner_id)
+        assert owner.get_own_property_definitions() == {}
+
+        builder = property_concept.get_concept_builder("score")
+        builder.set_property("property_type", V("number", T.STRING))
+        builder.set_property("required", V(False, T.BOOLEAN))
+        valid = builder.build()
+        owner.use_property(valid)
+        instance = owner.create_instance()
+        handle.get_instance(instance).set_property("score", V(7, T.NUMBER))
+
+    assert set(owner.get_own_property_definitions()) == {"score"}
+    assert owner.get_property_definition("score").get_instance_id() == valid
+    assert handle.get_instance(instance).get_property("score") == V(7, T.NUMBER)
+
+
+def test_use_property_preserves_writer_admission_errors(native_catalog):
+    from uuid import uuid4
+
+    root, identity, _, _ = native_catalog
+    unknown = str(uuid4())
+    with shared.Catalog(root).open(database_id=identity) as database:
+        handle = database.get_handle("main")
+        with pytest.raises(NotAllowed, match="no_transaction"):
+            handle.get_concept("concept").use_property(unknown)
+        with pytest.raises(NotAllowed, match="fixed_handle"):
+            handle.snapshot().get_concept("concept").use_property(unknown)
+        with handle.transaction():
+            with pytest.raises(NotAcceptable):
+                handle.get_concept("concept").use_property(unknown)
+
+    with shared.Catalog(root).open(database_id=identity, read_only=True) as database:
+        concept = database.get_handle("main").get_concept("concept")
+        with pytest.raises(NotAllowed, match="read_only"):
+            concept.use_property(unknown)
+
+
 def test_redefinition_preserves_read_only_admission_error(native_catalog):
     root, identity, _, _ = native_catalog
     with shared.Catalog(root).open(database_id=identity) as database:

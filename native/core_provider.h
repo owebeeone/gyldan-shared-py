@@ -228,6 +228,13 @@ struct CoreDefinitionPreview {
     }
 };
 
+bool core_has_pending_writer(const c::Handle &handle) {
+    // A rollback-only attempt can report open while reading its committed base.
+    return handle.pinning() == c::Pinning::live &&
+           handle.in_transaction() == c::InTransaction::open &&
+           handle.view_identity().transaction_uuid.has_value();
+}
+
 void core_redefine_property(c::Handle &handle, const c::PropertyDefinition &existing,
                             c::PropertyType type, bool required,
                             const std::optional<c::Value> &default_value,
@@ -252,11 +259,8 @@ void core_redefine_property(c::Handle &handle, const c::PropertyDefinition &exis
         edits.push_back({"validator", c::Value::string(*validator)});
     }
     const auto key = c::Key::none();
-    // A rollback-only attempt still reports open but reads its committed base.
-    // In that and other unwritable states, Engine's mutation admission supplies
-    // the authoritative refusal before any edit can stage.
-    if (handle.pinning() == c::Pinning::live && handle.in_transaction() == c::InTransaction::open &&
-        handle.view_identity().transaction_uuid) {
+    // Engine supplies the refusal for unwritable states before any edit can stage.
+    if (core_has_pending_writer(handle)) {
         const std::span<const CoreDefinitionEdit> plan(edits);
         for (std::size_t index = 0; index < plan.size(); ++index) {
             const auto &edit = plan[index];
@@ -831,9 +835,35 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
             const auto concept_id = id(0);
             const auto property_id = id(1);
             model_run(*owner, [&] {
-                const auto name = handle().get(property_id, "name");
-                handle().set(concept_id, "properties", c::Key::text(name.as_string()),
-                             c::Value::reference(property_id));
+                auto &target = handle();
+                if (!core_has_pending_writer(target)) {
+                    // Engine checks write admission before rejecting an empty property name.
+                    // This call cannot stage an edit.
+                    target.remove(concept_id, "");
+                }
+                if (target.concept_of(concept_id) != c::builtins::concept_id) {
+                    throw c::ValueError(c::ValueFault::wrong_value_kind);
+                }
+                try {
+                    if (target.concept_of(property_id) != c::builtins::property_id) {
+                        throw c::ValueError(c::ValueFault::wrong_reference_target);
+                    }
+                } catch (const c::KeyError &error) {
+                    if (error.reason() != c::KeyFault::unknown_instance) {
+                        throw;
+                    }
+                    throw c::ValueError(c::ValueFault::wrong_reference_target);
+                }
+                const auto name = target.try_get(property_id, "name");
+                const auto type = target.try_get(property_id, "property_type");
+                const auto required = target.try_get(property_id, "required");
+                if (!name || !name->is_string() || name->as_string().empty() || !type ||
+                    !type->is_string() || !required || !required->is_boolean()) {
+                    throw c::ValueError(c::ValueFault::wrong_value_kind);
+                }
+                static_cast<void>(c::parse_type(type->as_string()));
+                target.set(concept_id, "properties", c::Key::text(name->as_string()),
+                           c::Value::reference(property_id));
             });
             Py_RETURN_NONE;
         }
