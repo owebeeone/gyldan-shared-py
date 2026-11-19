@@ -121,8 +121,9 @@ class NativeDatabaseSession(StorageIf):
         from .core_provider import CoreHandle
         self._check()
         _text(name, nonempty=True)
+        capsule = self._extension.core_get_handle(self._capsule, name)
         if name not in self._handles:
-            self._handles[name] = CoreHandle(self, self._extension.core_get_handle(self._capsule, name))
+            self._handles[name] = CoreHandle(self, capsule)
         return self._handles[name]
 
     def logging_control(self):

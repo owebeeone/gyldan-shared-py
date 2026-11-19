@@ -332,7 +332,7 @@ CoreMetadata core_describe(const c::Handle &handle, const c::Uuid &instance) {
     // The caller supplies one captured snapshot. Describe its known UUID directly;
     // an all-instances cursor would enumerate the whole concept on every lookup.
     const auto concept_id = handle.concept_of(instance);
-    const auto schema = handle.fixed();
+    const auto schema = c::detail::ReadCapture::from(handle, c::SnapshotState::committed);
     auto available = c::SchemaAvailability::available;
     try {
         static_cast<void>(schema.concept_of(concept_id));
@@ -905,15 +905,23 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
             });
             return metadata ? core_metadata(*metadata) : Py_NewRef(Py_None);
         }
+        if (op == "read_record") {
+            const auto instance = id(0);
+            const auto record =
+                model_run(*owner, [&] { return read_model_record(handle(), instance); });
+            return render_model_record(record, [](const auto &value) { return core_value(value); });
+        }
         if (op == "describe_instance") {
             const auto instance = id(0);
-            return core_metadata(
-                model_run(*owner, [&] { return core_describe(handle().snapshot(), instance); }));
+            return core_metadata(model_run(*owner, [&] {
+                return core_describe(c::detail::ReadCapture::from(handle()), instance);
+            }));
         }
         if (op == "schema") {
             const auto concept_id = id(0);
             const auto captured = model_run(*owner, [&] {
-                const auto schema = handle().fixed();
+                const auto schema =
+                    c::detail::ReadCapture::from(handle(), c::SnapshotState::committed);
                 return std::pair{schema.version(), core_schema(schema, concept_id)};
             });
             PyOwner result(PyDict_New());
@@ -933,7 +941,7 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
             const auto state =
                 item(5) == Py_True ? c::SnapshotState::committed : c::SnapshotState::visible;
             const auto captured = model_run(*owner, [&] {
-                auto snapshot = handle().snapshot(state);
+                auto snapshot = c::detail::ReadCapture::from(handle(), state);
                 return std::pair{snapshot, snapshot.view_identity()};
             });
             PyOwner token(core_token(captured.second));

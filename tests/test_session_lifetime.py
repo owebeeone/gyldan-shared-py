@@ -2,6 +2,8 @@
 
 import os
 from pathlib import Path
+import subprocess
+import sys
 import weakref
 
 import pytest
@@ -40,6 +42,70 @@ def test_explicit_close_breaks_the_root_handle_cache_cycle(native_catalog):
         database.close()
         del handle, database
         assert reference() is None
+
+
+def _check_stale_session(root, identity):
+    import resource
+    import signal
+
+    catalog = shared.Catalog(root)
+    with catalog.open(database_id=identity) as database:
+        handle = database.get_handle()
+        assert database.get_handle() is handle
+        with handle.transaction():
+            concept_id = handle.get_concept("concept").get_concept_builder("Retained").build()
+            concept = handle.get_instance(concept_id)
+            concept.define_property("value", T.STRING, False)
+            instance_id = concept.create_instance()
+            instance = handle.get_instance(instance_id)
+            instance.set_property("value", V("committed", T.STRING))
+        version = handle.get_version()
+        fixed = handle.snapshot()
+
+        handle.start_transaction()
+        instance.set_property("value", V("pending", T.STRING))
+        journal_name = next(item.root_journal for item in catalog.databases()
+                            if item.database_id == identity)
+        journal_size = (Path(root) / ".gyldan" / journal_name).stat().st_size
+        limits = resource.getrlimit(resource.RLIMIT_FSIZE)
+        signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+        resource.setrlimit(resource.RLIMIT_FSIZE, (journal_size, limits[1]))
+        try:
+            with pytest.raises(OSError):
+                handle.commit()
+        finally:
+            resource.setrlimit(resource.RLIMIT_FSIZE, limits)
+
+        for action in (
+            database.get_handle,
+            lambda: handle.at(version.layers[0].change_number),
+            lambda: handle.at(version),
+            handle.snapshot,
+            lambda: handle.snapshot(committed=True),
+        ):
+            with pytest.raises(NotAllowed) as refusal:
+                action()
+            assert refusal.value.reason == "stale_after_io_failure"
+
+        assert handle.describe_instance(instance_id).concept_id == concept_id
+        assert handle.schema(concept_id)[concept_id].schema_view == version
+        assert handle.reading(instance_id, "value").value == V("pending", T.STRING)
+        assert handle.reading(instance_id, "value", committed=True).value == V("committed", T.STRING)
+        assert handle.record(instance_id)["properties"]["value"] == "pending"
+        assert fixed.get_instance(instance_id).get_property("value") == V("committed", T.STRING)
+
+
+def test_stale_session_refuses_new_handles_and_keeps_existing_reads(native_catalog):
+    pytest.importorskip("resource")
+    root, identity, _, _ = native_catalog
+    # File size limits apply to the entire process. Constrain only the child.
+    result = subprocess.run(
+        [sys.executable, "-c",
+         "import runpy, sys; runpy.run_path(sys.argv[1])['_check_stale_session'](*sys.argv[2:])",
+         __file__, str(root), identity],
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_explicit_close_releases_files_with_retained_native_facades(native_catalog):

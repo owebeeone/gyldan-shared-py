@@ -352,6 +352,9 @@ void translate() noexcept {
         if (error.reason() == gyldan::core::StateFault::missing_metadata) {
             reason = "missing_metadata";
         }
+        if (error.reason() == gyldan::core::StateFault::stale_after_io_failure) {
+            reason = "stale_after_io_failure";
+        }
         reason_error(error.reason() == gyldan::core::StateFault::writer_busy ? "WriterBusy"
                                                                              : "NotAllowed",
                      reason.c_str());

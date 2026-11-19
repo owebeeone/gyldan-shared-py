@@ -152,6 +152,51 @@ PyObject *wrap_handle(Connection &owner, c::Handle handle, PyObject *database = 
     return result;
 }
 
+struct ModelRecord {
+    std::string concept_name;
+    std::vector<c::InitialProperty> fields;
+};
+
+ModelRecord read_model_record(const c::Handle &handle, const c::Uuid &instance) {
+    const auto view = c::detail::ReadCapture::from(handle);
+    const auto concept_id = view.concept_of(instance);
+    ModelRecord record{view.concept_name(concept_id), {}};
+    for (const auto &definition : view.all_property_definitions(concept_id)) {
+        if (auto scalar = view.try_get(instance, definition.name)) {
+            record.fields.push_back({definition.name, c::Key::none(), std::move(*scalar)});
+        }
+        for (const auto &key : view.keys(instance, definition.name)) {
+            if (key.is_none()) {
+                continue;
+            }
+            if (auto value = view.try_get(instance, definition.name, key)) {
+                record.fields.push_back({definition.name, key, std::move(*value)});
+            }
+        }
+    }
+    return record;
+}
+
+template <class RenderValue>
+PyObject *render_model_record(const ModelRecord &record, RenderValue render_value) {
+    PyOwner fields(PyList_New(0));
+    if (!fields.get()) {
+        return nullptr;
+    }
+    for (const auto &field : record.fields) {
+        PyOwner key(model_key(field.key));
+        PyOwner value(render_value(field.value));
+        if (!key.get() || !value.get()) {
+            return nullptr;
+        }
+        PyOwner row(Py_BuildValue("(sOO)", field.property.c_str(), key.get(), value.get()));
+        if (!row.get() || PyList_Append(fields.get(), row.get()) < 0) {
+            return nullptr;
+        }
+    }
+    return Py_BuildValue("(sO)", record.concept_name.c_str(), fields.get());
+}
+
 PyObject *model_get_handle(PyObject *, PyObject *args) {
     PyObject *database = nullptr;
     const char *name = nullptr;
@@ -323,40 +368,9 @@ PyObject *model_call(PyObject *, PyObject *args) {
         }
         if (op == "read") {
             const auto instance = id(0);
-            const auto record = model_run(*owner, [&] {
-                const auto concept_id = handle().concept_of(instance);
-                std::vector<c::InitialProperty> fields;
-                for (const auto &definition : handle().all_property_definitions(concept_id)) {
-                    if (auto scalar = handle().try_get(instance, definition.name)) {
-                        fields.push_back({definition.name, c::Key::none(), std::move(*scalar)});
-                    }
-                    for (const auto &key : handle().keys(instance, definition.name)) {
-                        if (key.is_none()) {
-                            continue;
-                        }
-                        if (auto value = handle().try_get(instance, definition.name, key)) {
-                            fields.push_back({definition.name, key, std::move(*value)});
-                        }
-                    }
-                }
-                return std::pair{handle().concept_name(concept_id), std::move(fields)};
-            });
-            PyOwner fields(PyList_New(0));
-            if (!fields.get()) {
-                return nullptr;
-            }
-            for (const auto &field : record.second) {
-                PyOwner key(model_key(field.key));
-                PyOwner value(model_value(field.value));
-                if (!key.get() || !value.get()) {
-                    return nullptr;
-                }
-                PyOwner row(Py_BuildValue("(sOO)", field.property.c_str(), key.get(), value.get()));
-                if (!row.get() || PyList_Append(fields.get(), row.get()) < 0) {
-                    return nullptr;
-                }
-            }
-            return Py_BuildValue("(sO)", record.first.c_str(), fields.get());
+            const auto record =
+                model_run(*owner, [&] { return read_model_record(handle(), instance); });
+            return render_model_record(record, [](const auto &value) { return model_value(value); });
         }
         throw std::invalid_argument("unknown model operation");
     } catch (const PythonFailure &) {

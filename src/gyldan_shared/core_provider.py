@@ -200,22 +200,8 @@ class CoreHandle(NativeHandle, Handle):
         if operation == "instances":
             return [item.get_instance_id() for item in self.instances_of(*arguments)]
         if operation == "read":
-            identity, = arguments
-            view = self.snapshot()
-            concept = view._core("concept_of", identity)
-            fields = []
-            for definition in view._core("definitions", concept, False):
-                name = definition["name"]
-                scalar = view._core("try_get", identity, name, None)
-                if scalar is not None:
-                    fields.append((name, None, _legacy_output(scalar)))
-                for key in view._core("keys", identity, name):
-                    if key is None:
-                        continue
-                    value = view._core("try_get", identity, name, key)
-                    if value is not None:
-                        fields.append((name, key, _legacy_output(value)))
-            return view._core("concept_name", concept), fields
+            concept, fields = self._core("read_record", *arguments)
+            return concept, [(name, key, _legacy_output(value)) for name, key, value in fields]
         raise NotAcceptable("unknown_model_operation")
 
     def database_identity(self):
