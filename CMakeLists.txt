@@ -26,7 +26,7 @@ install(TARGETS _native LIBRARY DESTINATION gyldan_shared RUNTIME DESTINATION gy
 install(DIRECTORY src/gyldan_shared/ DESTINATION gyldan_shared FILES_MATCHING PATTERN "*.py")
 option(GYLDAN_SHARED_PY_BUILD_TESTS "Build installed Python plugin tests" OFF)
 set(GYLDAN_SHARED_PY_TEST_TIMEOUT "2400" CACHE STRING
-    "Seconds allowed for installed-wheel builds and the native Python stress suite")
+    "Seconds allowed for the installed native Python suite under CTest")
 if(GYLDAN_SHARED_PY_BUILD_TESTS)
     enable_testing()
     add_executable(shared_py_fixture tests/native_fixture.cpp)

@@ -147,10 +147,11 @@ With installed Python tests enabled, the build prepares the wheels and test
 environment for that configuration. CTest reuses them, so changing the test
 fixture filesystem does not rebuild the wheels.
 
-On slower machines, configure `GYLDAN_SHARED_PY_TEST_TIMEOUT` to allow enough
-time for the installed-wheel build and the complete seeded native stress suite
-(for example, `-DGYLDAN_SHARED_PY_TEST_TIMEOUT=7200`). This changes only CTest's
-time budget; it does not reduce the test traces.
+On slower machines, configure `GYLDAN_SHARED_PY_TEST_TIMEOUT` to give CTest
+enough time to run the installed native Python suite, including the complete
+seeded stress tests (for example, `-DGYLDAN_SHARED_PY_TEST_TIMEOUT=7200`).
+Wheel preparation runs during the build and uses the enclosing build command
+or GCI task's separate deadline.
 POSIX stress-test workers also need an open-file budget of at least 8,192 for
 the retained native history mappings. Set the budget on the worker process;
 the library does not change application limits. See the validation record for

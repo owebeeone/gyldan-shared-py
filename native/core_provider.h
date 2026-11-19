@@ -232,11 +232,15 @@ void core_redefine_property(c::Handle &handle, const c::PropertyDefinition &exis
                             c::PropertyType type, bool required,
                             const std::optional<c::Value> &default_value,
                             const std::optional<std::string> &validator) {
+    // The name rule is mandatory. Raw writes may have stored equivalent JSON
+    // with different formatting, which can be updated in place.
+    const bool preserve_builtin_validator = existing.definition == c::builtins::name_id &&
+                                            validator && *validator == c::builtins::name_validator;
     std::vector<CoreDefinitionEdit> edits;
     if (existing.default_value) {
         edits.push_back({"default", std::nullopt});
     }
-    if (existing.validator) {
+    if (existing.validator && !preserve_builtin_validator) {
         edits.push_back({"validator", std::nullopt});
     }
     edits.push_back({"property_type", c::Value::string(std::string(c::type_name(type)))});
@@ -244,7 +248,7 @@ void core_redefine_property(c::Handle &handle, const c::PropertyDefinition &exis
     if (default_value) {
         edits.push_back({"default", *default_value});
     }
-    if (validator) {
+    if (validator && (!preserve_builtin_validator || existing.validator != validator)) {
         edits.push_back({"validator", c::Value::string(*validator)});
     }
     const auto key = c::Key::none();
@@ -819,11 +823,7 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
                 if (validator) {
                     initial.push_back({"validator", c::Key::none(), c::Value::string(*validator)});
                 }
-                const auto property =
-                    handle().create_instance(c::builtins::property_id, name, initial);
-                handle().set(concept_id, "properties", c::Key::text(name),
-                             c::Value::reference(property));
-                return property;
+                return handle().create_property_definition(concept_id, name, initial);
             });
             return model_text(property_id.text());
         }

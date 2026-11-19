@@ -98,20 +98,91 @@ def test_property_validator_enforces_writes_and_persists_on_reopen(native_catalo
 
 
 def test_refused_redefinition_keeps_builtin_validator_and_default(storage_factory):
+    from gyldan_core.validation import value
+
     handle = storage_factory().get_handle("main")
     concept = handle.get_concept("concept")
     definition = concept.get_property_definition("name")
     original_rule = definition.get_property("validator")
     default = V("some_name", T.STRING)
-    with handle.transaction():
-        definition.set_property("default", default)
+    handle.start_transaction()
+    definition.set_property("default", default)
+    handle.commit()
     before = handle.get_version()
-    with handle.transaction():
-        with pytest.raises(NotAcceptable, match="unsupported_validator"):
-            concept.define_property("name", T.STRING, False)
+    handle.start_transaction()
+    with pytest.raises(NotAcceptable, match="unsupported_validator"):
+        concept.define_property("name", T.STRING, False)
+    with pytest.raises(NotAcceptable, match="unsupported_validator"):
+        concept.define_property("name", T.STRING, False, validator=value != "invalid")
+    assert definition.get_property("default") == default
+    assert definition.get_property("validator") == original_rule
+    handle.commit()
+    assert handle.get_version() == before
+
+
+@pytest.mark.parametrize("store_noncanonical_rule", [False, True])
+def test_redefinition_preserves_explicit_builtin_validator(storage_factory, store_noncanonical_rule):
+    from gyldan_validator import Rule
+
+    handle = storage_factory().get_handle("main")
+    concept = handle.get_concept("concept")
+    property_concept = handle.get_concept("property")
+    definition = concept.get_property_definition("name")
+    original_rule = definition.get_property("validator")
+    default = V("new_name", T.STRING)
+    if store_noncanonical_rule:
+        noncanonical = V("\n" + original_rule.value, T.STRING)
+        handle.start_transaction()
+        definition.set_property("validator", noncanonical)
+        handle.commit()
+        assert definition.get_property("validator") == noncanonical
+
+    handle.start_transaction()
+    identity = concept.define_property("name", T.STRING, True, default,
+                                       validator=Rule.from_json(original_rule.value))
+    assert identity == definition.get_instance_id()
+    with pytest.raises(NotAcceptable, match="validator_failed"):
+        concept.get_concept_builder("invalid-name").build()
+    handle.commit()
+
+    for owner in (concept, property_concept):
+        definition = owner.get_property_definition("name")
+        assert definition.get_instance_id() == identity
         assert definition.get_property("default") == default
         assert definition.get_property("validator") == original_rule
-    assert handle.get_version() == before
+
+
+@pytest.mark.parametrize("define_on_ancestor", [False, True])
+def test_refused_property_attachment_leaves_no_definition(storage_factory, define_on_ancestor):
+    handle = storage_factory().get_handle("main")
+    concept = handle.get_concept("concept")
+    property_id = handle.get_concept("property").get_instance_id()
+
+    def visible_properties():
+        return {item.get_instance_id() for item in handle.instances_of(property_id)}
+
+    handle.start_transaction()
+    base_id = concept.get_concept_builder("Base").build()
+    base = handle.get_instance(base_id)
+    builder = concept.get_concept_builder("Derived")
+    builder.set_keyed_property("extends", base_id, V(base_id, T.CONCEPT_INSTANCE))
+    derived = handle.get_instance(builder.build())
+    existing_owner, candidate_owner = (derived, base) if define_on_ancestor else (base, derived)
+    existing = existing_owner.define_property("title", T.STRING, False)
+    handle.commit()
+
+    before = visible_properties()
+    handle.start_transaction()
+    with pytest.raises(NotAcceptable, match="conflicting_definition|definition_conflict"):
+        candidate_owner.define_property("title", T.STRING, False)
+    assert visible_properties() == before
+    assert "title" not in candidate_owner.get_own_property_definitions()
+    added = candidate_owner.define_property("subtitle", T.STRING, False)
+    handle.commit()
+
+    assert visible_properties() == before | {added}
+    assert derived.get_property_definition("title").get_instance_id() == existing
+    assert candidate_owner.get_property_definition("subtitle").get_instance_id() == added
 
 
 def test_redefinition_preserves_read_only_admission_error(native_catalog):

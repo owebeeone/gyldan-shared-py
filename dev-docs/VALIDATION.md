@@ -131,9 +131,10 @@ keeps database test files on ext4 while placing build caches elsewhere and
 avoiding temporary assembly files; it does not delete user data or change the
 source under test. Earlier failing runs are diagnostic evidence, not passes.
 The Pi stress suite subsequently exceeded the old 2,400-second CTest budget.
-`GYLDAN_SHARED_PY_TEST_TIMEOUT` now permits an explicit 7,200-second Pi budget,
-with a 10,800-second worker deadline. A shared compiler launcher lock limits
-peak compiler memory while allowing the three filesystem test runs to overlap.
+`GYLDAN_SHARED_PY_TEST_TIMEOUT` now permits an explicit 7,200-second CTest budget
+for the Pi, with a separate 10,800-second GCI worker deadline. A shared compiler
+launcher lock limits peak compiler memory while allowing the three filesystem
+test runs to overlap.
 The Pi's inherited descriptor limit was 1,024; its GCI bootstrap now supplies
 8,192 for the same live-history resource demands described below.
 
