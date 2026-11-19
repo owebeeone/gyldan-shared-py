@@ -1,4 +1,4 @@
-"""Build real wheels, install into a clean environment, and run native tests."""
+"""Prepare installed wheels at build time and run the native tests from them."""
 import os
 from pathlib import Path
 import subprocess
@@ -10,23 +10,12 @@ def run(*args, cwd=None, environment=None):
     subprocess.run([str(x) for x in args], cwd=cwd, env=environment, check=True)
 
 
-def main():
-    root = Path(__file__).resolve().parents[1]
-    build = Path(sys.argv[1]).resolve()
-    fixture = Path(sys.argv[2]).resolve()
-    compiler, generator, architectures = sys.argv[3:6]
-    configuration, generator_platform, toolset = sys.argv[6:9]
-    build.mkdir(parents=True, exist_ok=True)
-    environment = build / "environment"
+def prepare(root, build, environment, python, env, compiler, generator,
+            architectures, configuration, generator_platform, toolset):
+    ready = build / "ready"
+    ready.unlink(missing_ok=True)
     if not (environment / "pyvenv.cfg").exists():
         venv.EnvBuilder(with_pip=True, symlinks=os.name != "nt").create(environment)
-    python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
-    env = dict(os.environ)
-    env.pop("PYTHONPATH", None)
-    env.pop("PYTHONHOME", None)
-    env.pop("GYLDAN_ENABLE_LOGS", None)
-    env["PYTHONDONTWRITEBYTECODE"] = "1"
-    env["ASTICHI_LOWER_ENGINE"] = "python"
     env["CMAKE_BUILD_PARALLEL_LEVEL"] = "1"
     # Keep the worker-selected compiler/architecture in the wheel build too.
     env["CMAKE_GENERATOR"] = generator
@@ -51,6 +40,8 @@ def main():
     ]
     wheels = build / "wheels"
     wheels.mkdir(exist_ok=True)
+    for wheel in wheels.glob("*.whl"):
+        wheel.unlink()
     run(python, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", wheels,
         root.parent / "gyldan-core-py", root.parent / "gyldan-python", environment=build_env)
     run(python, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", wheels,
@@ -59,15 +50,44 @@ def main():
         *shared_options, root, environment=build_env)
     run(python, "-m", "pip", "install", "--force-reinstall", *sorted(wheels.glob("*.whl")), "pytest>=8", environment=env)
     run(python, "-m", "pip", "check", environment=env)
+    ready.touch()
+
+
+def test(root, build, python, env, fixture):
+    if not (build / "ready").is_file():
+        raise SystemExit("Build the Shared Python test wheels before running CTest")
     env["GYLDAN_SHARED_PY_FIXTURE"] = str(fixture)
-    env["GYLDAN_SHARED_PY_JUNIT"] = str(build / "pytest.xml")
+    report = env.get("GCI_TEST_REPORT")
+    junit = Path(report).with_suffix(".pytest.xml") if report else build / "pytest.xml"
+    junit.unlink(missing_ok=True)
+    env["GYLDAN_SHARED_PY_JUNIT"] = str(junit)
     run(python, "-I", "-c", "import gyldan_shared,sys,threading; "
         "assert 'gyldan_testing' not in sys.modules; "
         "assert 'gyldan_shared._native' not in sys.modules; "
         "assert len(threading.enumerate())==1", environment=env)
     run(python, root.parent / "gyldan-python" / "tools" / "compile_generator.py", "--check", environment=env)
     run(python, "-m", "pytest", "-q", "--import-mode=importlib", "-p", "no:cacheprovider",
-        "--junitxml=" + str(build / "pytest.xml"), root / "tests", cwd=build, environment=env)
+        "--junitxml=" + str(junit), root / "tests", cwd=build, environment=env)
+
+
+def main():
+    root = Path(__file__).resolve().parents[1]
+    action, directory, *arguments = sys.argv[1:]
+    build = Path(directory).resolve()
+    environment = build / "environment"
+    python = environment / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    env = dict(os.environ)
+    env.pop("PYTHONPATH", None)
+    env.pop("PYTHONHOME", None)
+    env.pop("GYLDAN_ENABLE_LOGS", None)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["ASTICHI_LOWER_ENGINE"] = "python"
+    if action == "prepare":
+        prepare(root, build, environment, python, env, *arguments)
+    elif action == "test":
+        test(root, build, python, env, *arguments)
+    else:
+        raise SystemExit("Expected prepare or test")
 
 
 if __name__ == "__main__":

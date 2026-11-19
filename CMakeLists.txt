@@ -31,10 +31,15 @@ if(GYLDAN_SHARED_PY_BUILD_TESTS)
     enable_testing()
     add_executable(shared_py_fixture tests/native_fixture.cpp)
     target_link_libraries(shared_py_fixture PRIVATE gyldan::shared)
+    set(python_checks "${CMAKE_CURRENT_BINARY_DIR}/python-checks/$<CONFIG>")
+    add_custom_target(shared_py_test_wheels ALL
+        COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tools/check.py
+            prepare "${python_checks}" "${CMAKE_CXX_COMPILER}"
+            "${CMAKE_GENERATOR}" "${CMAKE_OSX_ARCHITECTURES}" "$<CONFIG>"
+            "${CMAKE_GENERATOR_PLATFORM}" "${CMAKE_GENERATOR_TOOLSET}"
+        VERBATIM)
     add_test(NAME installed-shared-python COMMAND ${Python3_EXECUTABLE}
-        ${CMAKE_CURRENT_SOURCE_DIR}/tools/check.py ${CMAKE_CURRENT_BINARY_DIR}/python-checks
-        $<TARGET_FILE:shared_py_fixture> ${CMAKE_CXX_COMPILER}
-        "${CMAKE_GENERATOR}" "${CMAKE_OSX_ARCHITECTURES}" "$<CONFIG>"
-        "${CMAKE_GENERATOR_PLATFORM}" "${CMAKE_GENERATOR_TOOLSET}")
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools/check.py test "${python_checks}"
+        $<TARGET_FILE:shared_py_fixture>)
     set_tests_properties(installed-shared-python PROPERTIES TIMEOUT "${GYLDAN_SHARED_PY_TEST_TIMEOUT}")
 endif()

@@ -143,6 +143,10 @@ cmake --build --preset debug --parallel 1
 ctest --preset debug
 ```
 
+With installed Python tests enabled, the build prepares the wheels and test
+environment for that configuration. CTest reuses them, so changing the test
+fixture filesystem does not rebuild the wheels.
+
 On slower machines, configure `GYLDAN_SHARED_PY_TEST_TIMEOUT` to allow enough
 time for the installed-wheel build and the complete seeded native stress suite
 (for example, `-DGYLDAN_SHARED_PY_TEST_TIMEOUT=7200`). This changes only CTest's
