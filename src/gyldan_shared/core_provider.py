@@ -286,6 +286,28 @@ class CoreHandle(NativeHandle, Handle):
     def find(self, concept_id, condition):
         return NativeQueryCursor(self, self._core("find", _uuid(concept_id), _condition(condition)))
 
+    def _evaluate_graph(self, selection, params):
+        """Evaluate a gyldan_core.graph selection natively in one captured view.
+
+        The provider hook used by gyldan_core.graph. Returns the view's version,
+        identity -> (concept, detail level, {name: value}), and the read set as
+        (reads, whole, inward, scans).
+        """
+        from ._graph import encode_parameters, encode_selection
+
+        version, rows, found = self._core(
+            "graph_evaluate", encode_selection(selection, _condition), encode_parameters(params)
+        )
+        records = {
+            identity: (concept, detail, {name: _unvalue(value) for name, value in values})
+            for identity, concept, detail, values in rows
+        }
+        reads, whole, inward, scans = found
+        return _version(version), records, (
+            frozenset(tuple(slot) for slot in reads), frozenset(whole),
+            frozenset(tuple(pair) for pair in inward), frozenset(scans),
+        )
+
     def describe_instance(self, instance_id):
         return _metadata(self._core("describe_instance", _uuid(instance_id)))
 

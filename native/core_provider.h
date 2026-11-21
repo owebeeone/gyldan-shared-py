@@ -616,6 +616,8 @@ PyObject *core_get_handle(PyObject *, PyObject *arguments) {
     }
 }
 
+#include "graph_bridge.h"
+
 PyObject *core_call(PyObject *, PyObject *arguments) {
     PyObject *database = nullptr;
     PyObject *capsule = nullptr;
@@ -889,6 +891,13 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
             return core_wrap_cursor(
                 *owner, model_run(*owner, [&] { return handle().find(concept_id, condition); }),
                 database);
+        }
+        if (op == "graph_evaluate") {
+            const auto selection = graph_selection(item(0));
+            const auto parameters = graph_parameters(item(1));
+            const auto result =
+                model_run(*owner, [&] { return g::evaluate(handle(), selection, parameters); });
+            return graph_result(result);
         }
         if (op == "cursor_next") {
             auto *cursor =

@@ -9,6 +9,7 @@
 #include <span>
 #include <string>
 #include <vector>
+#include <gyldan/core/graph.h>
 #include <gyldan/engine/schema.h>
 #include <gyldan/shared/shared.h>
 
