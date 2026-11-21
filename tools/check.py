@@ -15,7 +15,10 @@ def prepare(root, build, environment, python, env, compiler, generator,
     ready = build / "ready"
     ready.unlink(missing_ok=True)
     if not (environment / "pyvenv.cfg").exists():
-        venv.EnvBuilder(with_pip=True, symlinks=os.name != "nt").create(environment)
+        # Copy the interpreter on every platform. A symlinked venv created from
+        # WSL on a Windows drive leaves WSL-only links that Windows tools cannot
+        # read or copy.
+        venv.EnvBuilder(with_pip=True, symlinks=False).create(environment)
     env["CMAKE_BUILD_PARALLEL_LEVEL"] = "1"
     # Keep the worker-selected compiler/architecture in the wheel build too.
     env["CMAKE_GENERATOR"] = generator
