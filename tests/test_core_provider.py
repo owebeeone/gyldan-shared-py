@@ -35,6 +35,9 @@ class TestNativeLayers:
     test_derived_lookup_option_fallback_and_keyed_store_write = (
         LayerCases.test_derived_lookup_option_fallback_and_keyed_store_write
     )
+    test_created_instances_lists_each_changes_creations = (
+        LayerCases.test_created_instances_lists_each_changes_creations
+    )
 
     def test_multiple_parents_preserve_native_unsupported_refusal(self, storage_factory):
         root = storage_factory().get_handle("root")

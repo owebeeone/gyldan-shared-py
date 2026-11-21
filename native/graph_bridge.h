@@ -157,14 +157,12 @@ PyObject *graph_id(const c::Uuid &id) {
     return model_text(id.text());
 }
 
-// (version, [(id, concept, detail, [(name, value)])], (reads, whole, inward, scans))
-PyObject *graph_result(const g::Result &result) {
-    PyOwner version(core_version(result.version));
-    PyOwner records(PyList_New(0));
-    if (!version.get() || !records.get()) {
+PyObject *graph_records(const std::map<c::Uuid, g::Record> &records) {
+    PyOwner rows(PyList_New(0));
+    if (!rows.get()) {
         throw PythonFailure{};
     }
-    for (const auto &[identity, record] : result.records) {
+    for (const auto &[identity, record] : records) {
         PyOwner values(core_list(record.values, [](const auto &field) {
             PyOwner name(model_text(field.first));
             PyOwner value(core_value(field.second));
@@ -176,11 +174,15 @@ PyObject *graph_result(const g::Result &result) {
         PyOwner row(Py_BuildValue("(ssiO)", identity.text().c_str(),
                                   record.concept_id.text().c_str(), static_cast<int>(record.detail),
                                   values.get()));
-        if (!row.get() || PyList_Append(records.get(), row.get()) < 0) {
+        if (!row.get() || PyList_Append(rows.get(), row.get()) < 0) {
             throw PythonFailure{};
         }
     }
-    const auto &found = result.dependencies;
+    return rows.release();
+}
+
+// (reads, whole, inward, scans)
+PyObject *graph_dependencies(const g::Dependencies &found) {
     PyOwner reads(core_list(found.reads, graph_slot));
     PyOwner whole(core_list(found.whole, graph_id));
     PyOwner inward(core_list(found.inward, graph_slot));
@@ -188,6 +190,70 @@ PyObject *graph_result(const g::Result &result) {
     if (!reads.get() || !whole.get() || !inward.get() || !scans.get()) {
         throw PythonFailure{};
     }
-    return Py_BuildValue("(OO(OOOO))", version.get(), records.get(), reads.get(), whole.get(),
-                         inward.get(), scans.get());
+    return Py_BuildValue("(OOOO)", reads.get(), whole.get(), inward.get(), scans.get());
+}
+
+// The native state behind a tracked selection: what advance reuses.
+constexpr const char *graph_state_tag = "gyldan.shared.core.graph.v1";
+
+struct GraphState {
+    c::Uuid database;
+    g::Tracked tracked;
+};
+
+void graph_destroy_state(PyObject *capsule) {
+    auto *value = static_cast<GraphState *>(PyCapsule_GetPointer(capsule, graph_state_tag));
+    if (!value) {
+        PyErr_Clear();
+        return;
+    }
+    delete value;
+}
+
+PyObject *graph_wrap_state(const c::Uuid &database, g::Tracked tracked) {
+    auto owned = std::make_unique<GraphState>(GraphState{database, std::move(tracked)});
+    auto *result = PyCapsule_New(owned.get(), graph_state_tag, graph_destroy_state);
+    if (!result) {
+        throw PythonFailure{};
+    }
+    static_cast<void>(owned.release());
+    return result;
+}
+
+const GraphState &graph_state(PyObject *capsule, const c::Uuid &database) {
+    auto *value = static_cast<GraphState *>(PyCapsule_GetPointer(capsule, graph_state_tag));
+    if (!value) {
+        throw PythonFailure{};
+    }
+    if (value->database != database) {
+        throw std::invalid_argument("graph state belongs to another database");
+    }
+    return *value;
+}
+
+// (version, records, dependencies, state)
+PyObject *graph_tracked(const c::Uuid &database, g::Tracked tracked) {
+    PyOwner version(core_version(tracked.result.version));
+    PyOwner records(graph_records(tracked.result.records));
+    PyOwner found(graph_dependencies(tracked.result.dependencies));
+    PyOwner state(graph_wrap_state(database, std::move(tracked)));
+    return Py_BuildValue("(OOOO)", version.get(), records.get(), found.get(), state.get());
+}
+
+// (affected, version, added, removed, updated, dependencies or None, state,
+//  (nodes evaluated, nodes reused, projections evaluated, projections reused))
+PyObject *graph_advance(const c::Uuid &database, g::Advance moved) {
+    PyOwner version(core_version(moved.delta.to));
+    PyOwner added(graph_records(moved.delta.added));
+    PyOwner removed(core_list(moved.delta.removed, graph_id));
+    PyOwner updated(graph_records(moved.delta.updated));
+    PyOwner found(moved.affected ? graph_dependencies(moved.tracked.result.dependencies)
+                                 : Py_NewRef(Py_None));
+    PyOwner state(graph_wrap_state(database, std::move(moved.tracked)));
+    return Py_BuildValue("(OOOOOOO(nnnn))", moved.affected ? Py_True : Py_False, version.get(),
+                         added.get(), removed.get(), updated.get(), found.get(), state.get(),
+                         static_cast<Py_ssize_t>(moved.nodes_evaluated),
+                         static_cast<Py_ssize_t>(moved.nodes_reused),
+                         static_cast<Py_ssize_t>(moved.projections_evaluated),
+                         static_cast<Py_ssize_t>(moved.projections_reused));
 }

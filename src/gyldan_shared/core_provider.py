@@ -131,6 +131,21 @@ def _condition(condition):
     return "leaf", condition.property, condition.look.kind.value, _key(condition.look.key), test
 
 
+def _graph_records(rows):
+    return {
+        identity: (concept, detail, {name: _unvalue(value) for name, value in values})
+        for identity, concept, detail, values in rows
+    }
+
+
+def _graph_dependencies(found):
+    reads, whole, inward, scans = found
+    return (
+        frozenset(tuple(slot) for slot in reads), frozenset(whole),
+        frozenset(tuple(pair) for pair in inward), frozenset(scans),
+    )
+
+
 def _legacy_value(value):
     if isinstance(value, PropertyValue):
         return value
@@ -290,22 +305,34 @@ class CoreHandle(NativeHandle, Handle):
         """Evaluate a gyldan_core.graph selection natively in one captured view.
 
         The provider hook used by gyldan_core.graph. Returns the view's version,
-        identity -> (concept, detail level, {name: value}), and the read set as
-        (reads, whole, inward, scans).
+        identity -> (concept, detail level, {name: value}), the read set as
+        (reads, whole, inward, scans), and an opaque native state for
+        `_advance_graph`.
         """
         from ._graph import encode_parameters, encode_selection
 
-        version, rows, found = self._core(
-            "graph_evaluate", encode_selection(selection, _condition), encode_parameters(params)
+        version, rows, found, state = self._core(
+            "graph_track", encode_selection(selection, _condition), encode_parameters(params)
         )
-        records = {
-            identity: (concept, detail, {name: _unvalue(value) for name, value in values})
-            for identity, concept, detail, values in rows
-        }
-        reads, whole, inward, scans = found
-        return _version(version), records, (
-            frozenset(tuple(slot) for slot in reads), frozenset(whole),
-            frozenset(tuple(pair) for pair in inward), frozenset(scans),
+        return _version(version), _graph_records(rows), _graph_dependencies(found), state
+
+    def _advance_graph(self, selection, params, state):
+        """Advance a natively tracked selection to this handle's view.
+
+        Returns (affected, version, added, removed, updated, read set or None
+        when unaffected, new state, work counts). Only the operator nodes and
+        projections whose read sets the intervening changes meet are evaluated.
+        """
+        from ._graph import encode_parameters, encode_selection
+
+        affected, version, added, removed, updated, found, state, work = self._core(
+            "graph_advance", encode_selection(selection, _condition), encode_parameters(params),
+            state,
+        )
+        return (
+            affected, _version(version), _graph_records(added), frozenset(removed),
+            _graph_records(updated), None if found is None else _graph_dependencies(found),
+            state, work,
         )
 
     def describe_instance(self, instance_id):
@@ -459,6 +486,12 @@ class CoreHandle(NativeHandle, Handle):
             raise NotAcceptable("invalid_change")
         rows = self._core("changed_properties", (change.handle_uuid, change.change_number))
         return tuple(PropertyKey(*row) for row in rows)
+
+    def created_instances(self, change):
+        if not isinstance(change, LayerChange):
+            raise NotAcceptable("invalid_change")
+        rows = self._core("created_instances", (change.handle_uuid, change.change_number))
+        return tuple(sorted(rows))
 
     def last_property_change(self, property, *, layer_uuid=None):
         row = self._layer_call("last_property_change", _property_key(property), layer_uuid=layer_uuid)

@@ -892,12 +892,21 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
                 *owner, model_run(*owner, [&] { return handle().find(concept_id, condition); }),
                 database);
         }
-        if (op == "graph_evaluate") {
+        if (op == "graph_track" || op == "graph_advance") {
             const auto selection = graph_selection(item(0));
             const auto parameters = graph_parameters(item(1));
-            const auto result =
-                model_run(*owner, [&] { return g::evaluate(handle(), selection, parameters); });
-            return graph_result(result);
+            const auto database_id = model_run(*owner, [&] { return handle().database_uuid(); });
+            if (op == "graph_track") {
+                return graph_tracked(database_id, model_run(*owner, [&] {
+                                         return g::evaluate_tracked(handle(), selection,
+                                                                    parameters);
+                                     }));
+            }
+            const auto &state = graph_state(item(2), database_id);
+            return graph_advance(database_id, model_run(*owner, [&] {
+                                     return g::advance(handle(), selection, parameters,
+                                                       state.tracked);
+                                 }));
         }
         if (op == "cursor_next") {
             auto *cursor =
@@ -1168,6 +1177,12 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
             return core_list(
                 model_run(*owner, [&] { return handle().changed_properties(coordinate); }),
                 [](const auto &property) { return core_property_ref(property); });
+        }
+        if (op == "created_instances") {
+            const auto coordinate = core_layer(item(0));
+            return core_list(
+                model_run(*owner, [&] { return handle().created_instances(coordinate); }),
+                [](const auto &instance) { return model_text(instance.text()); });
         }
         if (op == "history" || op == "property_history") {
             const auto instance = op == "history" ? id(0) : core_property_ref(item(0)).instance;
