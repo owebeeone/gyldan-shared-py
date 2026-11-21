@@ -251,5 +251,15 @@ class Catalog:
     def open(self, database_id=None, **options):
         return open_database(self.path, database_id=database_id, **options)
 
+    def open_changes(self, database_id, *, handle="main", include_initial=False, interval=1.0):
+        """A change handle that wakes when `handle`'s committed view advances.
+
+        See gyldan_shared.changes. The interval is the periodic check, in seconds.
+        """
+        from .changes import open_changes
+
+        return open_changes(self.path, database_id, handle=handle,
+                            include_initial=include_initial, interval=interval)
+
 
 __all__ = ["Catalog", "CreationWarning", "NativeDatabaseSession", "create_database", "open_database"]

@@ -14,6 +14,7 @@ from gyldan_core import PropertyType as T
 from gyldan_core import PropertyValue as V
 from gyldan_core.conformance.cases import ModelCases
 from gyldan_core.conformance.layer_cases import LayerCases
+from gyldan_core.conformance.lens_cases import LensCases
 from gyldan_core.conformance.query_cases import QueryCases
 import gyldan_shared as shared
 
@@ -44,6 +45,10 @@ class TestNativeLayers:
 
 
 class TestNativeQuery(QueryCases):
+    pass
+
+
+class TestNativeLens(LensCases):
     pass
 
 
