@@ -133,8 +133,10 @@ def _condition(condition):
 
 def _graph_records(rows):
     return {
-        identity: (concept, detail, {name: _unvalue(value) for name, value in values})
-        for identity, concept, detail, values in rows
+        identity: (
+            concept, detail, {name: _unvalue(value) for name, value in values}, changes, rules,
+        )
+        for identity, concept, detail, values, changes, rules in rows
     }
 
 

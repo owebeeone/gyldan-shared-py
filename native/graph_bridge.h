@@ -171,9 +171,16 @@ PyObject *graph_records(const std::map<c::Uuid, g::Record> &records) {
             }
             return Py_BuildValue("(OO)", name.get(), value.get());
         }));
-        PyOwner row(Py_BuildValue("(ssiO)", identity.text().c_str(),
+        PyOwner changes(core_list(record.changes,
+                                  [](const c::LayerChange &layer) { return core_layer(layer); }));
+        PyOwner rules(
+            core_list(record.rules, [](const std::string &rule) { return model_text(rule); }));
+        if (!values.get() || !changes.get() || !rules.get()) {
+            throw PythonFailure{};
+        }
+        PyOwner row(Py_BuildValue("(ssiOOO)", identity.text().c_str(),
                                   record.concept_id.text().c_str(), static_cast<int>(record.detail),
-                                  values.get()));
+                                  values.get(), changes.get(), rules.get()));
         if (!row.get() || PyList_Append(rows.get(), row.get()) < 0) {
             throw PythonFailure{};
         }
