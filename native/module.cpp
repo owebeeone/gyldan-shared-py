@@ -1,6 +1,8 @@
 #include "python_api.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <filesystem>
 #include <memory>
 #include <mutex>
@@ -11,7 +13,13 @@
 #include <vector>
 #include <gyldan/core/graph.h>
 #include <gyldan/engine/schema.h>
+#include <gyldan/fsmon/directory_watch.h>
 #include <gyldan/shared/shared.h>
+#if defined(_WIN32)
+#include <process.h>
+#else
+#include <unistd.h>
+#endif
 
 namespace {
 namespace s = gyldan::shared;
@@ -1052,6 +1060,7 @@ PyObject *statistics(PyObject *, PyObject *capsule) {
 
 #include "model_bridge.h"
 #include "core_provider.h"
+#include "directory_watch.h"
 PyMethodDef methods[] = {
     {"core_get_handle", core_get_handle, METH_VARARGS, "Open a complete native Core Py handle."},
     {"core_call", core_call, METH_VARARGS, "Invoke the native Core Py provider."},
@@ -1072,6 +1081,13 @@ PyMethodDef methods[] = {
     {"shutdown", shutdown, METH_O, "Terminal idempotent logging shutdown."},
     {"set_level", set_level, METH_VARARGS, "Set a native threshold."},
     {"statistics", statistics, METH_O, "Native delivery counters."},
+    {"watch_open", watch_bridge::open, METH_VARARGS, "Arm a gyldan-fsmon directory watch."},
+    {"watch_wait", watch_bridge::wait, METH_VARARGS,
+     "Wait for directory activity without the GIL."},
+    {"watch_stop", watch_bridge::stop, METH_O, "Wake a blocked directory wait."},
+    {"watch_close", watch_bridge::close, METH_O, "Stop and release a directory watch."},
+    {"watch_check", watch_bridge::check, METH_O,
+     "Whether the watched path still names the armed directory."},
     {nullptr, nullptr, 0, nullptr}};
 PyModuleDef module = {PyModuleDef_HEAD_INIT,
                       "gyldan_shared._native",

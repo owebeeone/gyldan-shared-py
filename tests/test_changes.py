@@ -1,8 +1,13 @@
-"""Change handles over native Shared: Catalog.open_changes (timer stage)."""
+"""Change handles over native Shared: Catalog.open_changes, timer and fsmon."""
 
 import asyncio
+import subprocess
+import sys
+import threading
+import time
 
 import gyldan_shared as shared
+from gyldan_shared import changes as changes_module
 from gyldan_core import NotThere
 from gyldan_core import PropertyType as T
 from gyldan_core import PropertyValue as V
@@ -50,3 +55,293 @@ def test_a_closed_monitor_is_replaced_by_a_fresh_one(native_catalog):
     with catalog.open_changes(identity, handle="root", interval=INTERVAL) as changes:
         assert changes._monitor is not monitor
         assert changes.poll() is None
+
+
+# Filesystem wakeups (gyldan-fsmon). The periodic check is set far beyond each
+# read's timeout, so a read that returns was woken by directory activity.
+
+SLOW = 30.0
+
+_WRITER = """
+import sys
+import gyldan_shared as shared
+from gyldan_core import PropertyType as T
+from gyldan_core import PropertyValue as V
+root, identity, value = sys.argv[1:]
+session = shared.Catalog(root).open(database_id=identity)
+try:
+    writer = session.get_handle("root")
+    writer.start_transaction()
+    writer.set_store_property("change-probe", V(value, T.STRING))
+    writer.commit()
+finally:
+    session.close()
+"""
+
+
+def _commit_elsewhere(root, identity, value):
+    subprocess.run([sys.executable, "-c", _WRITER, str(root), identity, value],
+                   check=True, timeout=300)
+
+
+def _ready(catalog, identity):
+    """Create the root handle; a read-only session cannot open it first."""
+    session = catalog.open(database_id=identity)
+    try:
+        session.get_handle("root")
+    finally:
+        session.close()
+    return catalog
+
+
+def _live_version(catalog, identity):
+    session = catalog.open(database_id=identity, read_only=True)
+    try:
+        return session.get_handle("root").get_version()
+    finally:
+        session.close()
+
+
+def test_a_commit_in_another_process_wakes_a_handle_before_the_periodic_check(native_catalog):
+    root, identity, _, _ = native_catalog
+    catalog = _ready(shared.Catalog(root), identity)
+    with catalog.open_changes(identity, handle="root", interval=SLOW) as changes:
+        assert changes.poll() is None
+        _commit_elsewhere(root, identity, "a")
+        change = changes.read_sync(timeout=10)
+        assert change is not None
+        assert change.version == _live_version(catalog, identity)
+
+        async def read():
+            return await changes.read(timeout=10)
+
+        _commit_elsewhere(root, identity, "b")
+        assert asyncio.run(read()).version == _live_version(catalog, identity)
+
+
+def test_without_notify_a_handle_waits_for_the_periodic_check(native_catalog):
+    root, identity, _, _ = native_catalog
+    catalog = _ready(shared.Catalog(root), identity)
+    with catalog.open_changes(identity, handle="root", interval=SLOW, notify=False) as changes:
+        assert not changes_module._WAKERS
+        _commit_elsewhere(root, identity, "a")
+        assert changes.read_sync(timeout=2) is None
+
+
+def test_a_commit_to_another_database_in_the_directory_delivers_nothing(native_catalog):
+    root, identity, _, seed = native_catalog
+    other, _ = seed("beta")
+    catalog = _ready(_ready(shared.Catalog(root), identity), other)
+    with catalog.open_changes(identity, handle="root", interval=SLOW) as changes, \
+            catalog.open_changes(other, handle="root", interval=SLOW) as neighbour:
+        assert changes._monitor is not neighbour._monitor
+        assert len(changes_module._WAKERS) == 1
+        _commit_elsewhere(root, other, "x")
+        assert neighbour.read_sync(timeout=10) is not None
+        assert changes.read_sync(timeout=2) is None
+
+
+def test_the_last_close_joins_the_waker_and_a_reopen_arms_a_new_one(native_catalog):
+    root, identity, _, _ = native_catalog
+    catalog = _ready(shared.Catalog(root), identity)
+    with catalog.open_changes(identity, handle="root", interval=SLOW):
+        (waker,) = changes_module._WAKERS.values()
+        assert waker.armed
+    assert not changes_module._WAKERS
+    assert not waker._thread.is_alive()
+    assert not waker.armed
+    with catalog.open_changes(identity, handle="root", interval=SLOW) as changes:
+        assert changes_module._WAKERS[waker.folder] is not waker
+        _commit_elsewhere(root, identity, "c")
+        assert changes.read_sync(timeout=10) is not None
+
+
+# The waker against a scripted watch: rescan, loss, replacement and an
+# unavailable backend.
+
+
+class _Monitor:
+    def __init__(self):
+        self.wakes = threading.Semaphore(0)
+
+    def wake(self):
+        self.wakes.release()
+
+    def woken(self, timeout=10):
+        return self.wakes.acquire(timeout=timeout)
+
+
+class _ScriptedWatch:
+    """Returns scripted wait results, then blocks until stopped."""
+
+    def __init__(self, results, identity="same"):
+        self._results = list(results)
+        self._identity = identity
+        self._stop = threading.Event()
+        self.closed = False
+
+    def wait(self, timeout):
+        if self._results:
+            return self._results.pop(0)
+        return "stopped" if self._stop.wait(timeout) else "timeout"
+
+    def check(self):
+        return self._identity
+
+    def stop(self):
+        self._stop.set()
+
+    def close(self):
+        self._stop.set()
+        self.closed = True
+
+
+class _Backend:
+    def __init__(self, *watches):
+        self._watches = list(watches)
+        self.opened = []
+
+    def __call__(self, folder):
+        watch = self._watches.pop(0)
+        if isinstance(watch, BaseException):
+            raise watch
+        self.opened.append(watch)
+        return watch
+
+
+def _until(condition, timeout=10):
+    deadline = time.monotonic() + timeout
+    while not condition() and time.monotonic() < deadline:
+        time.sleep(0.01)
+    return condition()
+
+
+def test_activity_and_rescan_wake_every_monitor():
+    first, second = _Monitor(), _Monitor()
+    gate = threading.Event()
+
+    class Gated(_ScriptedWatch):
+        def wait(self, timeout):
+            gate.wait(10)
+            return super().wait(timeout)
+
+    watch = Gated(["activity", "rescan"])
+    waker = changes_module._DirectoryWaker("unused", _Backend(watch), identity_period=0.05)
+    try:
+        waker.add(first)
+        waker.add(second)
+        gate.set()
+        assert first.woken() and first.woken()
+        assert second.woken() and second.woken()
+    finally:
+        waker.stop()
+    assert watch.closed
+
+
+def test_activity_wakes_again_on_the_follow_up_backoff():
+    # The event comes before the publication it announces, so one activity
+    # wakes the monitors now and once per follow-up, then stays quiet.
+    monitor = _Monitor()
+    gate = threading.Event()
+
+    class Gated(_ScriptedWatch):
+        def wait(self, timeout):
+            gate.wait(10)
+            return super().wait(timeout)
+
+    waker = changes_module._DirectoryWaker(
+        "unused", _Backend(Gated(["activity"])), identity_period=30)
+    waker.add(monitor)
+    try:
+        started = time.monotonic()
+        gate.set()
+        for _ in range(1 + len(changes_module.FOLLOW_UP)):
+            assert monitor.woken()
+        assert time.monotonic() - started >= changes_module.FOLLOW_UP[-1]
+        assert not monitor.woken(timeout=0.3)
+    finally:
+        waker.stop()
+
+
+def test_a_lost_or_replaced_watch_wakes_monitors_and_is_rearmed():
+    monitor = _Monitor()
+    gate = threading.Event()
+
+    class Lost(_ScriptedWatch):
+        def wait(self, timeout):
+            gate.wait(10)
+            return super().wait(timeout)
+
+    lost = Lost(["watch_lost"])
+    replaced = _ScriptedWatch([], identity="replaced")
+    steady = _ScriptedWatch([])
+    backend = _Backend(lost, replaced, steady)
+    waker = changes_module._DirectoryWaker("unused", backend, identity_period=0.05)
+    waker.add(monitor)
+    try:
+        gate.set()
+        assert _until(lambda: waker.rearms == 2)
+        assert lost.closed and replaced.closed and not steady.closed
+        assert monitor.woken()
+    finally:
+        waker.stop()
+    assert steady.closed
+
+
+def test_an_unavailable_backend_falls_back_to_the_timer_and_logs_once(caplog):
+    changes_module._REPORTED.discard("OSError")
+    later = _ScriptedWatch([])
+    backend = _Backend(OSError("unsupported"), OSError("still unsupported"), later)
+    monitor = _Monitor()
+    with caplog.at_level("WARNING", logger="gyldan_shared.changes"):
+        waker = changes_module._DirectoryWaker("folder", backend, identity_period=0.05)
+        assert not waker.armed
+        waker.add(monitor)
+        try:
+            assert monitor.woken()
+            assert waker.armed
+        finally:
+            waker.stop()
+    assert later.closed
+    assert len([r for r in caplog.records if "periodic check only" in r.getMessage()]) == 1
+
+
+# The native watch itself.
+
+
+def test_the_native_watch_reports_activity_stops_and_checks_identity(tmp_path):
+    folder = tmp_path / "watched"
+    folder.mkdir()
+    watch = changes_module._NativeWatch(str(folder))
+    try:
+        assert watch.wait(0) == "timeout"
+        (folder / "entry").write_bytes(b"x")
+        assert watch.wait(10) == "activity"
+        # One write may be reported more than once; drain what is pending.
+        while watch.wait(0.2) != "timeout":
+            pass
+        assert watch.check() == "same"
+
+        result = []
+        waiter = threading.Thread(target=lambda: result.append(watch.wait(30)))
+        waiter.start()
+        time.sleep(0.2)
+        watch.stop()
+        waiter.join(10)
+        assert result == ["stopped"]
+    finally:
+        watch.close()
+    watch.close()
+    assert watch.wait(0) == "stopped"
+
+    watch = changes_module._NativeWatch(str(folder))
+    try:
+        folder.rename(tmp_path / "moved")
+        folder.mkdir()
+        assert watch.check() == "replaced"
+        folder.rmdir()
+        assert watch.check() == "missing"
+    finally:
+        watch.close()
+    with pytest.raises(FileNotFoundError):
+        changes_module._NativeWatch(str(tmp_path / "absent"))
