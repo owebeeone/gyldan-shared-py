@@ -91,3 +91,24 @@ def test_create_1000_int_string_records(
         record_testsuite_property(
             f"create_1000_int_string_batch_{records_per_transaction}_{name}", value,
         )
+
+
+@pytest.mark.performance
+@pytest.mark.parametrize("copies", [1, 4, 16, 64])
+def test_lens_cost_as_the_fixture_scales(native_catalog, copies):
+    """Measure role lenses, advance and full deltas on the scaled lens fixture.
+
+    The harness checks every lens against the oracle and every advance against
+    a full delta; the timings are reported, not gated.
+    """
+    from gyldan_core.conformance.lens_scale import measure_lens_scale
+
+    root, identity, _, _ = native_catalog
+    session = Catalog(root).open(database_id=identity)
+    try:
+        metrics = measure_lens_scale(session.get_handle("root"), copies)
+    finally:
+        session.close()
+    metrics["python"] = platform.python_version()
+    metrics["platform"] = platform.platform()
+    print("\nlens_scale: " + json.dumps(metrics, sort_keys=True), flush=True)
