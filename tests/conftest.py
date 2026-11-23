@@ -68,27 +68,92 @@ def filesystem_at():
     return _filesystem_at
 
 
+def _new_root():
+    return Path(tempfile.mkdtemp(prefix="gyldan-shared-py-λ-"))
+
+
+def _seed(root, name="alpha"):
+    result = subprocess.run(
+        [os.environ["GYLDAN_SHARED_PY_FIXTURE"], "seed", str(root).encode("utf-8").hex(), name],
+        check=True, capture_output=True, text=True, timeout=30,
+    )
+    identity, capacity = result.stdout.splitlines()
+    return identity, int(capacity)
+
+
+def _discard(root):
+    subprocess.run(
+        [os.environ["GYLDAN_SHARED_PY_FIXTURE"], "clean", str(root).encode("utf-8").hex()],
+        check=True, capture_output=True, timeout=30,
+    )
+    assert root.parent == Path(tempfile.gettempdir())
+    assert root.name.startswith("gyldan-shared-py-")
+    shutil.rmtree(root)
+
+
 @pytest.fixture
 def native_catalog(monkeypatch):
     monkeypatch.delenv("GYLDAN_ENABLE_LOGS", raising=False)
-    executable = os.environ["GYLDAN_SHARED_PY_FIXTURE"]
-    root = Path(tempfile.mkdtemp(prefix="gyldan-shared-py-λ-"))
+    root = _new_root()
 
     def seed(name="alpha"):
-        result = subprocess.run([executable, "seed", str(root).encode("utf-8").hex(), name],
-                                check=True, capture_output=True, text=True, timeout=30)
-        identity, capacity = result.stdout.splitlines()
-        return identity, int(capacity)
+        return _seed(root, name)
 
     identity, capacity = seed()
     try:
         yield root, identity, capacity, seed
     finally:
-        subprocess.run([executable, "clean", str(root).encode("utf-8").hex()],
-                       check=True, capture_output=True, timeout=30)
-        assert root.parent == Path(tempfile.gettempdir())
-        assert root.name.startswith("gyldan-shared-py-")
-        shutil.rmtree(root)
+        _discard(root)
+
+
+@pytest.fixture(scope="session")
+def lens_template():
+    """The lens fixture, built once per pytest session into a closed catalog.
+
+    Building it costs seconds in Debug; copying the closed catalog costs
+    milliseconds. A copy opens as it is because the fixture never seals a
+    segment, and unsealed segments and the root file are trusted when last
+    written in the running boot (gyldan-mapped MAP-40, MAP-41, MAP-44). So the
+    template is copied only after its builder's session is closed, and it
+    never outlives the pytest session.
+    """
+    from gyldan_core.conformance.lens_fixture import build_lens_fixture
+
+    root = _new_root()
+    try:
+        identity, _ = _seed(root)
+        with pytest.MonkeyPatch.context() as patch:
+            patch.delenv("GYLDAN_ENABLE_LOGS", raising=False)
+            session = shared.Catalog(root).open(database_id=identity)
+            try:
+                fixture = build_lens_fixture(session.get_handle("root"))
+            finally:
+                session.close()
+        yield root, identity, fixture
+    finally:
+        _discard(root)
+
+
+@pytest.fixture
+def native_lens(lens_template, monkeypatch):
+    """A private copy of the lens template, open on its root handle.
+
+    The copy has the template's bytes, so the template's identities hold in
+    it, and a case that writes changes only its own copy. Copies share the
+    database identity, so a case opens one copy at a time.
+    """
+    template, identity, fixture = lens_template
+    monkeypatch.delenv("GYLDAN_ENABLE_LOGS", raising=False)
+    root = _new_root()
+    try:
+        shutil.copytree(template / ".gyldan", root / ".gyldan")
+        session = shared.Catalog(root).open(database_id=identity)
+        try:
+            yield session.get_handle("root"), fixture
+        finally:
+            session.close()
+    finally:
+        _discard(root)
 
 
 @pytest.fixture

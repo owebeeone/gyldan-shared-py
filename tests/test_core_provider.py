@@ -52,7 +52,10 @@ class TestNativeQuery(QueryCases):
 
 
 class TestNativeLens(LensCases):
-    pass
+    @pytest.fixture
+    def lens(self, native_lens):
+        # Each case opens a copy of one session-wide build (conftest.py).
+        return native_lens
 
 
 def test_property_validator_enforces_writes_and_persists_on_reopen(native_catalog):
