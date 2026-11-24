@@ -1,6 +1,7 @@
 """Change handles over native Shared: Catalog.open_changes, timer and fsmon."""
 
 import asyncio
+from contextlib import aclosing
 import subprocess
 import sys
 import threading
@@ -11,6 +12,7 @@ from gyldan_shared import changes as changes_module
 from gyldan_core import NotThere
 from gyldan_core import PropertyType as T
 from gyldan_core import PropertyValue as V
+from gyldan_core import graph
 import pytest
 
 INTERVAL = 0.05
@@ -67,20 +69,23 @@ import sys
 import gyldan_shared as shared
 from gyldan_core import PropertyType as T
 from gyldan_core import PropertyValue as V
-root, identity, value = sys.argv[1:]
+root, identity, value, *record_ids = sys.argv[1:]
 session = shared.Catalog(root).open(database_id=identity)
 try:
     writer = session.get_handle("root")
     writer.start_transaction()
-    writer.set_store_property("change-probe", V(value, T.STRING))
+    if record_ids:
+        writer.get_instance(record_ids[0]).set_property("title", V(value, T.STRING))
+    else:
+        writer.set_store_property("change-probe", V(value, T.STRING))
     writer.commit()
 finally:
     session.close()
 """
 
 
-def _commit_elsewhere(root, identity, value):
-    subprocess.run([sys.executable, "-c", _WRITER, str(root), identity, value],
+def _commit_elsewhere(root, identity, value, *record_ids):
+    subprocess.run([sys.executable, "-c", _WRITER, str(root), identity, value, *record_ids],
                    check=True, timeout=300)
 
 
@@ -154,6 +159,67 @@ def test_the_last_close_joins_the_waker_and_a_reopen_arms_a_new_one(native_catal
         assert changes_module._WAKERS[waker.folder] is not waker
         _commit_elsewhere(root, identity, "c")
         assert changes.read_sync(timeout=10) is not None
+
+
+@pytest.mark.parametrize("notify", [True, False], ids=["filesystem", "timer"])
+def test_selection_watch_delivers_query_changes_and_resumes(native_catalog, monkeypatch, notify):
+    root, identity, _, _ = native_catalog
+    catalog = shared.Catalog(root)
+    with catalog.open(database_id=identity) as database:
+        writer = database.get_handle("root")
+        writer.start_transaction()
+        concept = writer.get_instance(writer.get_concept("concept").get_concept_builder("Probe").build())
+        concept.define_property("title", T.STRING, False)
+        record_id = concept.create_instance()
+        writer.get_instance(record_id).set_property("title", V("initial", T.STRING))
+        writer.commit()
+
+    def reject_reference(*args, **kwargs):
+        pytest.fail("Shared selection watch used the reference evaluator")
+
+    monkeypatch.setattr(graph, "_evaluate", reject_reference)
+    selection = graph.Selection((graph.Rule("probe", graph.Scan("Probe")),))
+    interval = SLOW if notify else INTERVAL
+
+    async def scenario():
+        with catalog.open(database_id=identity, read_only=True) as database:
+            reader = database.get_handle("root")
+            async with catalog.open_changes(
+                identity, handle="root", interval=interval, notify=notify
+            ) as changes, aclosing(graph.watch_selection(changes, reader, selection)) as deliveries:
+                initial = await asyncio.wait_for(anext(deliveries), 10)
+                assert set(initial.added) == {record_id}
+                await asyncio.to_thread(_commit_elsewhere, root, identity, "unrelated")
+                pending = asyncio.create_task(anext(deliveries))
+                try:
+                    # Keep the read pending when an unrelated commit is published.
+                    done, _ = await asyncio.wait({pending}, timeout=0.5)
+                    assert not done
+                    await asyncio.to_thread(_commit_elsewhere, root, identity, "changed", record_id)
+                    changed = await asyncio.wait_for(pending, 10)
+                finally:
+                    if not pending.done():
+                        pending.cancel()
+                        await asyncio.gather(pending, return_exceptions=True)
+                assert not changed.added and not changed.removed
+                assert changed.updated[record_id].values["title"].value == "changed"
+                assert changed.to_version == _live_version(catalog, identity)
+
+        await asyncio.to_thread(_commit_elsewhere, root, identity, "after restart", record_id)
+        with catalog.open(database_id=identity, read_only=True) as database:
+            reader = database.get_handle("root")
+            async with catalog.open_changes(
+                identity, handle="root", interval=interval, notify=notify
+            ) as changes, aclosing(
+                graph.watch_selection(changes, reader, selection, since=changed.to_version)
+            ) as deliveries:
+                resumed = await asyncio.wait_for(anext(deliveries), 10)
+                assert resumed.from_version == changed.to_version
+                assert resumed.to_version == _live_version(catalog, identity)
+                assert not resumed.added and not resumed.removed
+                assert resumed.updated[record_id].values["title"].value == "after restart"
+
+    asyncio.run(scenario())
 
 
 # The waker against a scripted watch: rescan, loss, replacement and an
