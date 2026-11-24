@@ -241,6 +241,25 @@ class CoreHandle(NativeHandle, Handle):
     def get_version(self):
         return _version(self._core("get_version"))
 
+    def set_migration_runner(self, runner):
+        from ._migration import NativeMigrationRunner
+
+        bridge = None if runner is None else NativeMigrationRunner(self._database._extension, runner)
+        self._core("set_migration_runner", bridge)
+
+    def prepare_schema_change(self, proposal):
+        from ._migration import prepared_migration, proposal_input
+
+        return prepared_migration(self._core("prepare_schema_change", proposal_input(proposal)))
+
+    def check_migrations(self, prepared, report):
+        from ._migration import NativePreparedMigration, migration_assessment, report_sink
+
+        if not isinstance(prepared, NativePreparedMigration):
+            raise NotAllowed("migration_token_stale")
+        sink = None if report is None else report_sink(report)
+        return migration_assessment(self._core("check_migrations", prepared._capsule, sink))
+
     def close(self):
         self._core("close_handle")
 

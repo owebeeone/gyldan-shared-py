@@ -48,3 +48,8 @@
 14. Keep qualification claims tied to recorded source and observed results.
     Subinterpreter/free-threaded support and physical power-cut survival require
     separate qualification; neither follows from provider conformance tests.
+15. Expose Engine's detached migration preparation and assessment through Core
+    Py. Retain provider-issued capture state and stream typed report rows. Run
+    Python callbacks with the GIL held and connection locks released. Preserve
+    caller report exceptions and cancellation. Block reentrant provider
+    mutations and expire the converter's detached record views when it returns.

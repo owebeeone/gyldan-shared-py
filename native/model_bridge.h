@@ -246,6 +246,10 @@ PyObject *model_call(PyObject *, PyObject *args) {
         const auto text = [&](Py_ssize_t index) { return model_text(item(index)); };
         const auto id = [&](Py_ssize_t index) { return c::Uuid::parse(text(index)); };
         const std::string_view op(operation);
+        if (op == "begin" || op == "commit" || op == "rollback" || op == "create" ||
+            op == "set" || op == "remove") {
+            c::require_outside_migration_callback();
+        }
         if (op == "version") {
             const auto view = model_run(*owner, [&] { return handle().version(); });
             PyOwner result(PyList_New(0));

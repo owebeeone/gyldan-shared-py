@@ -3,15 +3,19 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <cstring>
 #include <filesystem>
+#include <iterator>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 #include <gyldan/core/graph.h>
+#include <gyldan/core/migration.h>
 #include <gyldan/engine/schema.h>
 #include <gyldan/fsmon/directory_watch.h>
 #include <gyldan/shared/shared.h>
@@ -39,6 +43,28 @@ class ReleasedGil {
     ReleasedGil(const ReleasedGil &) = delete;
     ReleasedGil &operator=(const ReleasedGil &) = delete;
     ReleasedGil() = default;
+};
+
+class AcquiredGil {
+    const PyGILState_STATE state_ = PyGILState_Ensure();
+
+  public:
+    AcquiredGil() = default;
+    AcquiredGil(const AcquiredGil &) = delete;
+    AcquiredGil &operator=(const AcquiredGil &) = delete;
+    ~AcquiredGil() {
+        PyGILState_Release(state_);
+    }
+};
+
+// Python errors need to cross a native call with the GIL dropped, retaining
+// their traceback and any original converter cause.
+struct MigrationPythonException {
+    std::shared_ptr<PyObject> error;
+
+    void restore() const {
+        PyErr_SetRaisedException(Py_NewRef(error.get()));
+    }
 };
 
 std::filesystem::path path_of(const char *text) {
@@ -305,6 +331,8 @@ void translate_journal(const s::JournalError &error) noexcept {
 void translate() noexcept {
     try {
         throw;
+    } catch (const MigrationPythonException &error) {
+        error.restore();
     } catch (const s::JournalError &error) {
         translate_journal(error);
     } catch (const gyldan::core::CommitOutcomeUnknown &error) {
@@ -363,6 +391,28 @@ void translate() noexcept {
         }
         if (error.reason() == gyldan::core::StateFault::stale_after_io_failure) {
             reason = "stale_after_io_failure";
+        }
+        switch (error.reason()) {
+        case gyldan::core::StateFault::migration_requires_write:
+            reason = "migration_requires_write";
+            break;
+        case gyldan::core::StateFault::migration_capture_changed:
+            reason = "migration_capture_changed";
+            break;
+        case gyldan::core::StateFault::migration_transaction_control:
+            reason = "migration_transaction_control";
+            break;
+        case gyldan::core::StateFault::immutable_migration_metadata:
+            reason = "immutable_migration_metadata";
+            break;
+        case gyldan::core::StateFault::migration_token_stale:
+            reason = "migration_token_stale";
+            break;
+        case gyldan::core::StateFault::migration_scan_incomplete:
+            reason = "migration_scan_incomplete";
+            break;
+        default:
+            break;
         }
         reason_error(error.reason() == gyldan::core::StateFault::writer_busy ? "WriterBusy"
                                                                              : "NotAllowed",
@@ -444,6 +494,18 @@ void translate() noexcept {
             reason = "validator_failed";
             break;
         }
+        case gyldan::core::ValueFault::migration_vocabulary_conflict: {
+            reason = "migration_vocabulary_conflict";
+            break;
+        }
+        case gyldan::core::ValueFault::migration_cycle: {
+            reason = "migration_cycle";
+            break;
+        }
+        case gyldan::core::ValueFault::migration_conflict: {
+            reason = "migration_conflict";
+            break;
+        }
         default: {
             break;
         }
@@ -519,7 +581,7 @@ template <class Value> class NativePayload final : public NativeResource {
 };
 
 struct Connection {
-    std::unique_ptr<s::Storage> storage;
+    std::shared_ptr<s::Storage> storage;
     ControlOwner control;
     std::string database;
     const std::vector<s::CreationWarning> creation_warnings;
@@ -541,15 +603,21 @@ struct Connection {
     }
 
     void close() {
-        std::lock_guard held(mutex);
-        control->shutdown();
-        for (const auto &resource : resources) {
+        std::shared_ptr<s::Storage> retiring_storage;
+        std::vector<std::weak_ptr<NativeResource>> retiring_resources;
+        {
+            std::lock_guard held(mutex);
+            control->shutdown();
+            retiring_storage = std::move(storage);
+            retiring_resources.swap(resources);
+        }
+        // Releasing a migration runner may call Python finalizers. Existing
+        // payload operations see closed storage before this teardown begins.
+        for (const auto &resource : retiring_resources) {
             if (const auto retained = resource.lock()) {
                 retained->release();
             }
         }
-        resources.clear();
-        storage.reset();
     }
 
     ~Connection() {
@@ -566,16 +634,10 @@ std::shared_ptr<NativePayload<Value>> native_payload(Connection &owner, Value va
     auto resource = std::make_shared<NativePayload<Value>>(std::move(value));
     std::lock_guard held(owner.mutex);
     if (!owner.storage) {
-        resource->release();
         throw gyldan::core::StateError(gyldan::core::StateFault::closed_handle);
     }
     std::erase_if(owner.resources, [](const auto &existing) { return existing.expired(); });
-    try {
-        owner.resources.emplace_back(resource);
-    } catch (...) {
-        resource->release();
-        throw;
-    }
+    owner.resources.emplace_back(resource);
     return resource;
 }
 
@@ -674,6 +736,7 @@ PyObject *create_database(PyObject *, PyObject *args) {
         return nullptr;
     }
     try {
+        gyldan::core::require_outside_migration_callback();
         std::unique_ptr<Connection> result;
         {
             ReleasedGil released;
@@ -934,6 +997,7 @@ PyObject *close(PyObject *, PyObject *capsule) {
         return nullptr;
     }
     try {
+        gyldan::core::require_outside_migration_callback();
         {
             ReleasedGil released;
             owner->close();
@@ -1064,6 +1128,8 @@ PyObject *statistics(PyObject *, PyObject *capsule) {
 PyMethodDef methods[] = {
     {"core_get_handle", core_get_handle, METH_VARARGS, "Open a complete native Core Py handle."},
     {"core_call", core_call, METH_VARARGS, "Invoke the native Core Py provider."},
+    {"migration_record_call", migration_record_call, METH_VARARGS,
+     "Read or edit an invocation-scoped migration record."},
     {"get_handle", model_get_handle, METH_VARARGS, "Open a native Core model handle."},
     {"model_call", model_call, METH_VARARGS, "Invoke an operation on a native Core handle."},
     {"create_database", create_database, METH_VARARGS,

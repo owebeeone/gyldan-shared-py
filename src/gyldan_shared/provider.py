@@ -135,6 +135,9 @@ class NativeDatabaseSession(StorageIf):
         return self._extension.is_closed(self._capsule)
 
     def close(self):
+        from gyldan_core.migrations import reject_migration_reentry
+
+        reject_migration_reentry()
         if self._pid != os.getpid():
             raise NotAllowed("forked")
         _logging._closed(self._logging)
@@ -199,6 +202,9 @@ def create_database(path, name, *, log_level=None, log_directory=None, segment_s
                     directory_durability="required"):
     """Create with required directory sync or explicitly allow best effort on local ReFS."""
     from gyldan_core import validate_database_name
+    from gyldan_core.migrations import reject_migration_reentry
+
+    reject_migration_reentry()
     validate_database_name(name)
     path = os.fspath(path)
     if not isinstance(path, str) or not path or "\0" in path:

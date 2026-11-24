@@ -617,6 +617,16 @@ PyObject *core_get_handle(PyObject *, PyObject *arguments) {
 }
 
 #include "graph_bridge.h"
+#include "migration_bridge.h"
+
+bool core_mutates_handle(std::string_view operation) {
+    constexpr std::string_view mutations[] = {
+        "begin", "commit", "rollback", "close_handle", "create_instance", "set", "remove",
+        "define_property", "use_property", "set_store", "create_handle", "merge_to_parent",
+        "set_migration_runner",
+    };
+    return std::find(std::begin(mutations), std::end(mutations), operation) != std::end(mutations);
+}
 
 PyObject *core_call(PyObject *, PyObject *arguments) {
     PyObject *database = nullptr;
@@ -633,6 +643,9 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
     }
     try {
         const std::string_view op(operation);
+        if (core_mutates_handle(op)) {
+            c::require_outside_migration_callback();
+        }
         const auto item = [&](Py_ssize_t index) { return core_item(args, index); };
         const auto text = [&](Py_ssize_t index) { return model_text(item(index)); };
         const auto id = [&](Py_ssize_t index) { return c::Uuid::parse(text(index)); };
@@ -669,6 +682,41 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
             throw std::invalid_argument("handle belongs to another native session");
         }
         const auto handle = [&]() -> c::Handle & { return bound->payload->get(); };
+        if (op == "set_migration_runner") {
+            std::shared_ptr<c::MigrationRunner> runner;
+            if (item(0) != Py_None) {
+                runner = std::make_shared<PythonMigrationRunner>(item(0));
+            }
+            model_run_migration(
+                *owner, [&] { return handle(); }, [&](c::Handle endpoint) {
+                    endpoint.set_migration_runner(std::move(runner));
+                });
+            Py_RETURN_NONE;
+        }
+        if (op == "prepare_schema_change") {
+            const auto proposal = migration_proposal(item(0));
+            const auto [prepared, receiver] = model_run_migration(
+                *owner, [&] { return handle(); }, [&](const c::Handle &endpoint) {
+                    return std::pair(endpoint.prepare_schema_change(proposal), endpoint.uuid());
+                });
+            return migration_prepared(*owner, prepared, receiver);
+        }
+        if (op == "check_migrations") {
+            const auto &prepared =
+                bound_migration<c::PreparedMigration>(*owner, item(0), prepared_migration_tag);
+            auto *report = item(1);
+            c::MigrationReportSink sink;
+            if (report != Py_None) {
+                if (!PyCallable_Check(report)) {
+                    throw c::ValueError(c::ValueFault::invalid_migration);
+                }
+                sink = [report](const auto &row) { return deliver_migration_report(report, row); };
+            }
+            const auto assessment = model_run_migration(
+                *owner, [&] { return std::pair(handle(), prepared.payload->get()); },
+                [&](const auto &input) { return input.first.check_migrations(input.second, sink); });
+            return migration_assessment(*owner, assessment);
+        }
         if (op == "get_id") {
             return model_text(model_run(*owner, [&] { return handle().uuid().text(); }));
         }
