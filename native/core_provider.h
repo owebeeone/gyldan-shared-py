@@ -415,7 +415,20 @@ PyObject *core_metadata(const CoreMetadata &metadata) {
     return result.release();
 }
 
-PyObject *core_token(const c::ViewIdentity &view, bool may_attach) {
+enum class CoreReadingMode { transient, live, live_read_only, live_callback };
+
+CoreReadingMode core_reading_mode(const c::Handle &receiver, c::SnapshotState state,
+                                  bool read_only) {
+    if (state == c::SnapshotState::committed || receiver.pinning() == c::Pinning::fixed) {
+        return CoreReadingMode::transient;
+    }
+    if (c::in_migration_callback()) {
+        return CoreReadingMode::live_callback;
+    }
+    return read_only ? CoreReadingMode::live_read_only : CoreReadingMode::live;
+}
+
+PyObject *core_token(const c::ViewIdentity &view, CoreReadingMode mode) {
     PyOwner version(core_version(view.version));
     PyOwner pending(view.transaction_uuid ? model_text(view.transaction_uuid->text())
                                           : Py_NewRef(Py_None));
@@ -423,9 +436,9 @@ PyObject *core_token(const c::ViewIdentity &view, bool may_attach) {
         throw PythonFailure{};
     }
     return Py_BuildValue(
-        "(OOKO)", version.get(), pending.get(),
+        "(OOKi)", version.get(), pending.get(),
         static_cast<unsigned long long>(c::NumericCodec::to_external(view.revision)),
-        may_attach ? Py_True : Py_False);
+        static_cast<int>(mode));
 }
 
 std::vector<c::ConceptDescriptor> core_schema(const c::Handle &handle, const c::Uuid &concept_id) {
@@ -1111,18 +1124,16 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
             struct Capture {
                 c::Handle snapshot;
                 c::ViewIdentity identity;
-                bool may_attach;
+                CoreReadingMode mode;
             };
             const auto captured = model_run(*owner, [&] {
                 const auto &receiver = handle();
-                const bool may_attach = state == c::SnapshotState::visible && !owner->read_only &&
-                                        !c::in_migration_callback() &&
-                                        receiver.pinning() == c::Pinning::live;
+                const auto mode = core_reading_mode(receiver, state, owner->read_only);
                 auto snapshot = c::detail::ReadCapture::from(receiver, state);
                 const auto identity = snapshot.view_identity();
-                return Capture{std::move(snapshot), identity, may_attach};
+                return Capture{std::move(snapshot), identity, mode};
             });
-            PyOwner token(core_token(captured.identity, captured.may_attach));
+            PyOwner token(core_token(captured.identity, captured.mode));
             if (!token.get()) {
                 throw PythonFailure{};
             }
@@ -1182,7 +1193,7 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
                         }
                     }
                     // An idle capture can recur after rolling back a conversion it opened.
-                    if (captured.may_attach && metadata.migration_aware &&
+                    if (captured.mode == CoreReadingMode::live && metadata.migration_aware &&
                         !captured.identity.transaction_uuid) {
                         result.cacheable = !handle().transaction_info();
                     }

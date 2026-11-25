@@ -49,6 +49,13 @@ class SplitRunWithMode:
     execution_mode: str
 
 
+@concept(name="MigrationRun")
+class RunWithNote:
+    title: str
+    duration_seconds: int
+    note: str
+
+
 def _run_records(storage, *durations):
     backend = storage.get_handle("root")
     handle = ObjectHandle(backend)
@@ -64,13 +71,17 @@ def _run_records(storage, *durations):
     return backend, handle, runner, records
 
 
-def _split_proposal(handle, source=SPLIT_SOURCE):
-    before = handle.get_version()
-    prepared = prepare_schema_change(handle, {
+def _prepare_split(handle, source):
+    return prepare_schema_change(handle, {
         "name": "split_duration",
         "definition": SplitRun,
         "migrator": {"source": source, "class_name": "SplitDuration"},
     })
+
+
+def _split_proposal(handle, source=SPLIT_SOURCE):
+    before = handle.get_version()
+    prepared = _prepare_split(handle, source)
     report = check_migrations(prepared)
     assert report.complete and report.eligible and report.token is not None
     assert report.blocking_count == 0
@@ -628,3 +639,173 @@ def test_publication_overlay_keeps_the_accepted_external_value_across_replay(nat
         check_overlay(rebuilt)
         assert tuple(files.glob(working_root))
     assert calls == [(overlay_id, record_id)] * 4
+
+
+def test_read_only_live_migration_refusal_cannot_reuse_a_transient_reading(native_catalog):
+    path, identity, _, _ = native_catalog
+    catalog = Catalog(path)
+    with catalog.open(database_id=identity) as storage:
+        backend, handle, _, (applied, lazy) = _run_records(storage, 125, 185)
+        applied_id, lazy_id = instance_id(applied), instance_id(lazy)
+        prepared, token = _split_proposal(handle)
+        with handle.transaction() as transaction:
+            stage_schema_change(transaction, prepared, token)
+            assert applied.whole_minutes == 2
+        published = backend.get_version()
+        target = backend.get_instance(_head(backend)).get_property("target_schema").value
+        current_reading = backend.reading(applied_id, "whole_minutes")
+        assert backend.reading(applied_id, "whole_minutes", cached=current_reading) is current_reading
+        assert backend.transaction_info() is None
+
+    with catalog.open(database_id=identity, read_only=True) as storage:
+        reader = storage.get_handle("root")
+        configure_runner(ObjectHandle(reader))
+        fixed = reader.at(published)
+        committed = reader.reading(lazy_id, "whole_minutes", committed=True)
+        captured = fixed.reading(lazy_id, "whole_minutes")
+        assert committed.view == captured.view
+        assert committed.view.version == published and committed.view.transaction_uuid is None
+        assert committed.value.value == captured.value.value == 3
+        assert reader.reading(lazy_id, "whole_minutes", cached=committed, committed=True) is committed
+        assert fixed.reading(lazy_id, "whole_minutes", cached=captured) is captured
+        for cached in (None, committed, captured):
+            with pytest.raises(NotAllowed, match="migration_requires_write"):
+                reader.reading(lazy_id, "whole_minutes", cached=cached)
+            assert reader.transaction_info() is None
+            with migration_callback():
+                with pytest.raises(NotAllowed, match="migration_transaction_control"):
+                    reader.reading(lazy_id, "whole_minutes", cached=cached)
+
+        read_only_current = reader.reading(applied_id, "whole_minutes")
+        assert read_only_current.value.value == 2
+        assert reader.reading(applied_id, "whole_minutes", cached=read_only_current) is read_only_current
+        assert reader.transaction_info() is None and reader.get_version() == published
+        with pytest.raises(NotThere):
+            _receipt(reader, lazy_id, target)
+
+
+def test_parent_publication_reports_conflict_with_a_committed_local_overlay_head(native_catalog):
+    path, identity, _, _ = native_catalog
+    catalog = Catalog(path)
+    with catalog.open(database_id=identity) as storage:
+        parent, handle, _, (record,) = _run_records(storage, 125)
+        record_id = instance_id(record)
+        parent_version = parent.get_version()
+        child = parent.create_handle(HandleEnum.OVERLAY)
+        child_id = child.get_id()
+        child_objects = ObjectHandle(child)
+        child_start = child.get_version()
+        before_parent = handle.at(parent_version)
+        before_child = child_objects.at(child_start)
+
+        local = prepare_schema_change(child_objects, {
+            "name": "add_local_note",
+            "definition": RunWithNote,
+        })
+        local_report = check_migrations(local)
+        assert local_report.complete and local_report.eligible and local_report.token is not None
+        with child_objects.transaction() as transaction:
+            stage_schema_change(transaction, local, local_report.token)
+            held = child_objects.get(record_id)
+            assert held.duration_seconds == 125 and held.note is None
+            held.note = "local note"
+        child_version = child.get_version()
+        local_head = _head(child)
+        local_transition = child.get_instance(local_head)
+        assert local_transition.get_property("kind").value == "identity"
+        local_target = local_transition.get_property("target_schema").value
+        receipt = _receipt(child, record_id, local_target)
+        receipt_payload = child.record(receipt)
+        assert receipt_payload["properties"]["owner_uuid"] == child_id
+        assert receipt_payload["properties"]["record_uuid"] == record_id
+
+        pending = _prepare_split(handle, SPLIT_SOURCE)
+        rows = []
+        conflict = check_migrations(pending, report=lambda row: not rows.append(row))
+        assert not conflict.eligible and conflict.token is None and conflict.blocking_count > 0
+        assert any(
+            row.handle == child_id and row.reason == "migration_conflict" and row.blocks_publication
+            for row in rows
+        )
+        assert parent.transaction_info() is child.transaction_info() is None
+        assert parent.get_version() == parent_version and child.get_version() == child_version
+        assert _head(child) == local_head and _receipt(child, record_id, local_target) == receipt
+        assert child.record(receipt) == receipt_payload
+        assert held.duration_seconds == 125 and held.note == "local note"
+        assert not hasattr(held, "whole_minutes")
+        for fixed in (before_parent, before_child):
+            old = fixed.get(record_id)
+            assert old.duration_seconds == 125
+            assert not hasattr(old, "note") and not hasattr(old, "whole_minutes")
+        with pytest.raises(NotThere):
+            _head(parent)
+        with pytest.raises(NotThere):
+            _receipt(parent, record_id, local_target)
+
+    with catalog.open(database_id=identity, read_only=True) as reopened:
+        parent = reopened.get_handle("root")
+        child = next(item for item in parent.iterator() if item.get_id() == child_id)
+        assert parent.get_version() == parent_version and child.get_version() == child_version
+        assert _head(child) == local_head and _receipt(child, record_id, local_target) == receipt
+        assert child.record(receipt) == receipt_payload
+        current_child = ObjectHandle(child).get(record_id)
+        assert current_child.duration_seconds == 125 and current_child.note == "local note"
+        assert not hasattr(current_child, "whole_minutes")
+        old_child = ObjectHandle(child.at(child_start)).get(record_id)
+        assert old_child.duration_seconds == 125 and not hasattr(old_child, "note")
+        old_parent = ObjectHandle(parent.at(parent_version)).get(record_id)
+        assert old_parent.duration_seconds == 125 and not hasattr(old_parent, "whole_minutes")
+        with pytest.raises(NotThere):
+            _head(parent)
+        with pytest.raises(NotThere):
+            _receipt(parent, record_id, local_target)
+        assert parent.transaction_info() is child.transaction_info() is None
+
+
+def test_ordinary_overlay_schema_commit_preserves_its_base_after_parent_writes(native_catalog):
+    path, identity, _, _ = native_catalog
+    catalog = Catalog(path)
+    with catalog.open(database_id=identity) as storage:
+        parent = storage.get_handle("root")
+        objects = ObjectHandle(parent)
+        with objects.transaction():
+            objects.define(OldRun)
+        with objects.transaction():
+            local = objects.create("MigrationRun", title="child original", duration_seconds=125)
+            peer = objects.create("MigrationRun", title="parent original", duration_seconds=185)
+        local_id, peer_id = instance_id(local), instance_id(peer)
+        with pytest.raises(NotThere):
+            parent.get_concept("Migration")
+        child = parent.create_handle(HandleEnum.OVERLAY)
+        child_id = child.get_id()
+        child.start_transaction()
+        before = child.transaction_info()
+        child.get_concept("MigrationRun").define_property("note", PropertyType.STRING, False)
+        child.set(local_id, "title", "child edit")
+        child.set(local_id, "note", "child addition")
+        with parent.transaction():
+            parent.set(peer_id, "title", "parent edit")
+        parent_version = parent.get_version()
+        assert parent_version.layers != before.base.layers[1:]
+        assert child.transaction_info().attempt == before.attempt
+        change = child.commit()
+
+        def check_overlay(receiver):
+            stored = receiver.at(change)
+            assert stored.get_version().layers[1:] == before.base.layers[1:]
+            assert stored.get_instance(peer_id).get_property("title").value == "parent original"
+            assert receiver.get_instance(peer_id).get_property("title").value == "parent edit"
+            item = receiver.get_instance(local_id)
+            assert item.get_property("title").value == "child edit"
+            assert item.get_property("note").value == "child addition"
+            assert receiver.transaction_info() is None
+
+        check_overlay(child)
+        assert parent.get_version() == parent_version
+        assert parent.get_instance(local_id).get_property("title").value == "child original"
+        with pytest.raises(NotAcceptable, match="undefined_property"):
+            parent.get_concept("MigrationRun").get_property_definition("note")
+    with catalog.open(database_id=identity, read_only=True) as reopened:
+        parent = reopened.get_handle("root")
+        assert parent.get_version() == parent_version
+        check_overlay(next(item for item in parent.iterator() if item.get_id() == child_id))
