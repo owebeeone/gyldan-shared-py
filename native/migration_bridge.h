@@ -376,12 +376,57 @@ MigrationPyObject migration_get_exception() {
     return own_migration_python(PyErr_GetRaisedException());
 }
 
-[[noreturn]] void migration_runner_exception() {
+struct MigrationAssignmentFailure {
+    MigrationPyObject python;
+    std::exception_ptr native;
+};
+
+using MigrationAssignmentFailures = std::vector<MigrationAssignmentFailure>;
+
+std::exception_ptr escaping_assignment(PyObject *error,
+                                      const MigrationAssignmentFailures &assignments) {
+    const auto find = [&](PyObject *identity) -> std::exception_ptr {
+        for (const auto &assignment : assignments) {
+            if (assignment.python.get() == identity) {
+                return assignment.native;
+            }
+        }
+        return {};
+    };
+    if (auto original = find(error)) {
+        return original;
+    }
+    if (assignments.empty()) {
+        return {};
+    }
+    PyOwner cause(PyException_GetCause(error));
+    auto original = find(cause.get());
+    if (!original) {
+        return {};
+    }
+    // The stored-source runner wraps its escaping error explicitly. An
+    // implicit __context__ or a new ordinary error is a different failure.
+    PyOwner core_package(PyImport_ImportModule("gyldan_core"));
+    PyOwner failure_type(core_package.get()
+                             ? PyObject_GetAttrString(core_package.get(), "MigrationFailed")
+                             : nullptr);
+    if (!failure_type.get()) {
+        PyErr_Clear();
+        return {};
+    }
+    return reinterpret_cast<PyObject *>(Py_TYPE(error)) == failure_type.get()
+               ? original : std::exception_ptr{};
+}
+
+[[noreturn]] void migration_runner_exception(const MigrationAssignmentFailures &assignments = {}) {
     const bool reportable = PyErr_ExceptionMatches(PyExc_Exception) != 0 &&
                             PyErr_ExceptionMatches(PyExc_MemoryError) == 0;
     auto error = migration_get_exception();
     if (!reportable) {
         throw MigrationPythonException{std::move(error)};
+    }
+    if (const auto original = escaping_assignment(error.get(), assignments)) {
+        std::rethrow_exception(original);
     }
     PyOwner reason(PyObject_GetAttrString(error.get(), "reason"));
     const char *name = reason.get() && PyUnicode_Check(reason.get()) ?
@@ -430,6 +475,7 @@ struct MigrationProxyScope {
     const std::thread::id thread = std::this_thread::get_id();
     bool active = true;
     std::vector<std::shared_ptr<const c::MigrationRecordReader>> references;
+    MigrationAssignmentFailures assignments;
 
     void check() const {
         if (!active || thread != std::this_thread::get_id()) {
@@ -444,6 +490,7 @@ struct MigrationProxyInvocation {
     ~MigrationProxyInvocation() {
         scope->active = false;
         scope->references.clear();
+        scope->assignments.clear();
     }
 };
 
@@ -527,6 +574,17 @@ PyObject *migration_record_call(PyObject *, PyObject *arguments) {
     } catch (const MigrationPythonException &error) {
         error.restore();
         return nullptr;
+    } catch (const c::MigrationAssignmentError &) {
+        const auto original = std::current_exception();
+        translate();
+        try {
+            auto raised = migration_get_exception();
+            proxy->scope->assignments.push_back({raised, original});
+            PyErr_SetRaisedException(Py_NewRef(raised.get()));
+        } catch (const std::bad_alloc &) {
+            PyErr_NoMemory();
+        }
+        return nullptr;
     } catch (const PythonFailure &) {
         return nullptr;
     } catch (...) {
@@ -550,7 +608,18 @@ class PythonMigrationRunner final : public c::MigrationRunner {
             if (!result.get()) {
                 throw PythonFailure{};
             }
-            return model_text(result.get());
+            if (!PyUnicode_Check(result.get())) {
+                throw c::StateError(c::StateFault::migration_runtime_mismatch);
+            }
+            try {
+                return model_text(result.get());
+            } catch (const PythonFailure &) {
+                if (PyErr_ExceptionMatches(PyExc_UnicodeError)) {
+                    PyErr_Clear();
+                    throw c::StateError(c::StateFault::migration_runtime_mismatch);
+                }
+                throw;
+            }
         } catch (const PythonFailure &) {
             migration_runner_exception();
         }
@@ -574,7 +643,7 @@ class PythonMigrationRunner final : public c::MigrationRunner {
                 throw PythonFailure{};
             }
         } catch (const PythonFailure &) {
-            migration_runner_exception();
+            migration_runner_exception(proxies.scope->assignments);
         }
     }
 };

@@ -4,7 +4,12 @@ from dataclasses import replace
 from uuid import uuid4
 
 import pytest
-from gyldan.migrations import check_migrations, configure_runner, prepare_schema_change
+from gyldan.migrations import (
+    PythonMigrationRunner,
+    check_migrations,
+    configure_runner,
+    prepare_schema_change,
+)
 from gyldan_core import (
     HandleEnum,
     NotAllowed,
@@ -195,6 +200,75 @@ def test_assessing_a_default_does_not_materialize_it(native_catalog):
         assert not backend.in_transaction()
         assert handle.get_version() == before
         assert not hasattr(handle.get(record_id), "execution_mode")
+
+
+@pytest.mark.parametrize("read_only", [True, False], ids=["read-only", "writable"])
+@pytest.mark.parametrize("callback", ["converter", "report"])
+def test_preflight_callbacks_read_healthy_unopened_shared_overlay(
+    native_catalog, read_only, callback,
+):
+    root, identity, _, _ = native_catalog
+    catalog = Catalog(root)
+    with catalog.open(database_id=identity) as seed:
+        publisher = ObjectHandle(seed.get_handle("root"))
+        record = _create(
+            publisher, OldRun, "MigrationRun", title="Parent", duration_seconds=125
+        )
+        record_id = instance_id(record)
+        child = publisher.create_handle(HandleEnum.OVERLAY)
+        with child.transaction():
+            child.get(record_id).title = "Committed overlay value"
+        child_version = child.get_version()
+        child_id = child_version.layers[0].handle_uuid
+
+    journal = root / ".gyldan" / f"alpha.u{child_id.replace('-', '')}.jrnl"
+    journal_before = journal.read_bytes()
+    with (
+        catalog.open(database_id=identity) as source,
+        catalog.open(database_id=identity, read_only=read_only) as peer,
+    ):
+        publisher = ObjectHandle(source.get_handle("root"))
+        peer_root = peer.get_handle("root")
+        observed = []
+
+        def inspect_cold_child():
+            visible = next(handle for handle in peer_root.iterator() if handle.get_id() == child_id)
+            assert visible.get_version() == child_version
+            assert visible.record(record_id)["properties"]["title"] == "Committed overlay value"
+            assert not visible.in_transaction()
+            observed.append(visible)
+
+        class InspectingRunner(PythonMigrationRunner):
+            def invoke(self, invocation, old, new):
+                if callback == "converter":
+                    inspect_cold_child()
+                return super().invoke(invocation, old, new)
+
+        def inspect_report(row):
+            inspect_cold_child()
+            return True
+
+        configure_runner(publisher, InspectingRunner())
+        prepared = prepare_schema_change(
+            publisher,
+            {
+                "name": "split_duration",
+                "definition": SplitRun,
+                "migrator": {"source": SPLIT_SOURCE, "class_name": "SplitDuration"},
+            },
+        )
+        assert child_id in dict(prepared.versions)
+        assessed = check_migrations(
+            prepared, report=inspect_report if callback == "report" else None
+        )
+        assert assessed.complete and assessed.eligible and observed
+        assert journal.read_bytes() == journal_before
+
+        if not read_only:
+            writable_child = observed[0]
+            with writable_child.transaction():
+                writable_child.set(record_id, "title", "Edited after callback")
+            assert writable_child.record(record_id)["properties"]["title"] == "Edited after callback"
 
 
 def test_preflight_does_not_recover_an_unopened_shared_overlay(native_catalog):

@@ -5,6 +5,7 @@ from contextlib import closing
 from dataclasses import replace
 from hashlib import sha256
 from threading import Event
+from textwrap import indent
 from uuid import uuid4
 
 import pytest
@@ -13,13 +14,192 @@ from gyldan.migrations import (
     PythonMigrationRunner, check_migrations, configure_runner, prepare_schema_change,
 )
 from gyldan_core import (
-    HandleEnum, NotAllowed, PropertyDescriptor, PropertyType, PropertyValue, QueryKey,
+    HandleEnum, NotAcceptable, NotAllowed, PropertyDescriptor, PropertyType, PropertyValue, QueryKey,
 )
 from gyldan_core.migrations import (
     MigrationMode, MigrationOutcome, MigrationProposal, PythonMigrationScript, canonical_json,
 )
+from gyldan_core.validation import value as validated_value
 from gyldan_shared import Catalog
 from gyldan_testing import MemoryCatalog
+
+
+def _bridge_manifest(**overrides):
+    return canonical_json({
+        "runner": "gyldan.python_migration.v1",
+        "implementation": "fixture",
+        "python_version": "fixture",
+        "cache_tag": "fixture",
+        "environment_digest": "0" * 64,
+        "modules": [],
+        **overrides,
+    }).decode()
+
+
+def _script_proposal(handle, subject, source, runner, *, validators=False):
+    descriptor = handle.schema(subject)[subject]
+    if validators:
+        rule = PropertyValue((validated_value >= 0).to_json(), PropertyType.STRING)
+        descriptor = replace(
+            descriptor,
+            properties=tuple(
+                replace(prop, metadata=(*prop.metadata, ("validator", rule)))
+                for prop in descriptor.properties
+            ),
+        )
+    script = PythonMigrationScript(
+        source, "Trial", runner.runtime_manifest(), sha256(source.encode()).digest()
+    )
+    return MigrationProposal(subject, "bridge_trial", (descriptor,), script)
+
+
+@pytest.mark.parametrize("runner_kind", ["raw", "stored"])
+def test_assignment_selector_tracks_the_exact_escaping_exception(storage_factory, runner_kind):
+    database = storage_factory()
+    handle = database.get_handle("main")
+    with handle.transaction():
+        subject = handle.define_concept("AssignmentReport", {
+            "amount": "number", "alternate": "number",
+        })
+        record = handle.create_record("AssignmentReport", {"amount": -5, "alternate": 4})
+    committed = handle.get_version()
+    definition = next(
+        prop.identity for prop in handle.schema(subject)[subject].properties if prop.name == "amount"
+    )
+    def number(value):
+        return PropertyValue(value, PropertyType.NUMBER)
+
+    scenario = "escape"
+
+    class RawRunner:
+        def runtime_manifest(self):
+            return _bridge_manifest()
+
+        def invoke(self, invocation, old, new):
+            if scenario == "escape":
+                new.set("amount", number(-2))
+                pytest.fail("invalid assignment was accepted")
+            try:
+                new.set("amount", number(-2))
+            except NotAcceptable as original:
+                assert type(original) is NotAcceptable and original.reason == "validator_failed"
+                assert new.get("amount") == number(-5)
+                if scenario == "reraised":
+                    with pytest.raises(NotAcceptable, match="validator_failed"):
+                        new.set("alternate", number(-3))
+                    raise original
+                if scenario == "same_reason":
+                    raise NotAcceptable("validator_failed", "independent validation") from None
+                if scenario == "different_reason":
+                    raise NotAcceptable("invalid_migration_result") from None
+            new.set("amount", number(2))
+
+    def stored_source(body):
+        return (
+            "from gyldan_core import NotAcceptable\n\n"
+            "class Trial:\n    def migrator(self, old, new):\n"
+            + indent(body, " " * 8)
+            + "\n"
+        )
+
+    original_block = (
+        "try:\n"
+        "    new.amount = -2\n"
+        "except NotAcceptable as original:\n"
+        "    assert type(original) is NotAcceptable and original.reason == 'validator_failed'\n"
+        "    assert new.amount == -5\n"
+    )
+    bodies = {
+        "escape": "new.amount = -2",
+        "reraised": original_block
+        + "    try:\n"
+        "        new.alternate = -3\n"
+        "    except NotAcceptable as later:\n"
+        "        assert later.reason == 'validator_failed'\n"
+        "    raise original",
+        "same_reason": original_block
+        + "    raise NotAcceptable('validator_failed', 'independent validation') from None",
+        "different_reason": original_block + "    raise NotAcceptable('invalid_migration_result')",
+        "correct": original_block + "new.amount = 2",
+    }
+    for scenario, body in bodies.items():
+        if runner_kind == "raw":
+            source = "class Trial:\n    pass\n"
+            runner = RawRunner()
+        else:
+            source = stored_source(body)
+            runner = PythonMigrationRunner()
+        handle.set_migration_runner(runner)
+        prepared = handle.prepare_schema_change(
+            _script_proposal(handle, subject, source, runner, validators=True)
+        )
+        rows = []
+        report = handle.check_migrations(prepared, lambda row: not rows.append(row))
+        assert report.complete and len(rows) == 1
+        (row,) = rows
+        assert row.record == record
+        if scenario == "correct":
+            assert report.eligible and report.blocking_count == 0
+            assert row.outcome is MigrationOutcome.PASSES_AFTER_CONVERSION
+        else:
+            assert not report.eligible and report.blocking_count == 1
+            assert row.outcome is MigrationOutcome.CONVERSION_FAILED
+            if scenario in {"escape", "reraised"}:
+                assert (row.reason, row.property, row.definition, row.key) == (
+                    "validator_failed", "amount", definition, QueryKey(None),
+                )
+            else:
+                assert (row.property, row.definition, row.key) == ("", None, None)
+                assert row.reason == (
+                    "validator_failed" if scenario == "same_reason" else "invalid_migration_result"
+                )
+    assert handle.get_version() == committed and not handle.in_transaction()
+    assert handle.record(record)["properties"]["amount"] == -5
+
+
+def test_returned_manifest_refuses_precisely_before_invoking_shared_runner(storage_factory):
+    database = storage_factory()
+    handle = database.get_handle("main")
+    with handle.transaction():
+        subject = handle.define_concept("ManifestReport", {"amount": "number"})
+        handle.create_record("ManifestReport", {"amount": 5})
+
+    class Runner:
+        manifest = _bridge_manifest()
+        calls = 0
+
+        def runtime_manifest(self):
+            return self.manifest
+
+        def invoke(self, invocation, old, new):
+            self.calls += 1
+
+    runner = Runner()
+    handle.set_migration_runner(runner)
+    prepared = handle.prepare_schema_change(
+        _script_proposal(handle, subject, "class Trial:\n    pass\n", runner)
+    )
+    assert handle.check_migrations(prepared, None).eligible and runner.calls == 1
+    for returned, reason in (
+        (_bridge_manifest(environment_digest="1" * 64), "migration_dependency_changed"),
+        (_bridge_manifest(modules=[["dependency", "1" * 64]]), "migration_dependency_changed"),
+        (_bridge_manifest(python_version="other"), "migration_runtime_mismatch"),
+        (_bridge_manifest(implementation="other"), "migration_runtime_mismatch"),
+        (_bridge_manifest(cache_tag="other"), "migration_runtime_mismatch"),
+        (_bridge_manifest(runner="other"), "migration_runtime_mismatch"),
+        (_bridge_manifest() + "\n", "migration_runtime_mismatch"),
+        ("{", "migration_runtime_mismatch"),
+        ("\ud800", "migration_runtime_mismatch"),
+        (None, "migration_runtime_mismatch"),
+    ):
+        runner.manifest = returned
+        rows = []
+        report = handle.check_migrations(prepared, lambda row: not rows.append(row))
+        assert not report.complete and not report.eligible and runner.calls == 1
+        assert report.blocking_count == 1 and report.runtime_digest is None
+        (row,) = rows
+        assert row.outcome is MigrationOutcome.UNREADABLE
+        assert row.reason == reason and row.blocks_publication
 
 
 def test_preflight_owns_the_runner_and_seals_detached_records(storage_factory):

@@ -191,10 +191,7 @@ class NativeMigrationRunner:
 
     def runtime_manifest(self):
         with migration_callback():
-            manifest = self._runner.runtime_manifest()
-            if not isinstance(manifest, str):
-                raise NotAcceptable("invalid_migration")
-            return manifest
+            return self._runner.runtime_manifest()
 
     def invoke(self, wire, source, target):
         with migration_callback():
