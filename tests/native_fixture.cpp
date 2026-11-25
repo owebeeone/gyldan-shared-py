@@ -31,18 +31,20 @@ bool is_fixture_directory(const std::filesystem::path &root) {
 }
 
 namespace gyldan::engine::detail {
-// This separately built fixture authors one committed transition on disposable
+enum class FixtureTransition { split, combine };
+
+// This separately built fixture authors an exact transition on disposable
 // test storage. The Python extension has no unguarded publication route.
 struct MigrationFixtureAccess {
     template <class Engine, class Journal>
-    static c::Uuid publish_split(Engine &engine, Journal journal,
-                                 std::shared_ptr<const c::ViewGuard> guard, c::Uuid subject,
-                                 std::string manifest) {
+    static c::Uuid publish(Engine &engine, Journal journal,
+                           std::shared_ptr<const c::ViewGuard> guard, c::Uuid subject,
+                           std::string manifest, FixtureTransition transition) {
         const auto session =
             engine.make_session(f::SystemUuidSource{}, std::move(journal), std::move(guard));
         const auto unit = session->database->root;
         if (!unit) {
-            throw std::invalid_argument("split fixture requires a committed root");
+            throw std::invalid_argument("migration fixture requires a committed root");
         }
         const auto root = session->root(unit->label);
         const auto endpoint = session->endpoint(unit, {});
@@ -51,22 +53,10 @@ struct MigrationFixtureAccess {
 
         const auto graph = migration::capture_graph(view, view.visible_concepts());
         const auto *old = migration::descriptor(graph, subject);
-        if (!old || !migration::binding(old, "duration_seconds")) {
-            throw std::invalid_argument("missing split fixture source schema");
+        if (!old) {
+            throw std::invalid_argument("missing fixture source concept");
         }
-        auto target = *old;
-        std::erase_if(target.properties, [](const auto &property) {
-            return property.name == "duration_seconds";
-        });
-        c::PropertyDefinition minutes{
-            session->next(), "whole_minutes", c::PropertyType::number,
-            c::Required::required, {}, {}};
-        minutes.validator =
-            R"({"op":"ge","left":{"kind":"$self"},"right":{"kind":"literal","type":"integer","data":"0"}})";
-        target.properties.push_back(std::move(minutes));
-        target.properties.push_back({session->next(), "remaining_seconds", c::PropertyType::number,
-                                     c::Required::required, {}, {}});
-        const std::string source =
+        constexpr std::string_view split_source =
             "class SplitDuration:\n"
             "    def migrator(self, old, new):\n"
             "        duration = old.duration_seconds\n"
@@ -79,18 +69,50 @@ struct MigrationFixtureAccess {
             "        if duration < 0:\n"
             "            raise ValueError('duration must be nonnegative')\n"
             "        new.whole_minutes, new.remaining_seconds = divmod(duration, 60)\n";
+        constexpr std::string_view combine_source =
+            "class CombineDuration:\n"
+            "    def migrator(self, old, new):\n"
+            "        new.total_seconds = 60 * old.whole_minutes + old.remaining_seconds\n";
+        const bool split = transition == FixtureTransition::split;
+        const auto previous = migration::migration_head(view, subject);
+        if (split ? previous.has_value() || !migration::binding(old, "duration_seconds")
+                  : !previous || !migration::binding(old, "whole_minutes") ||
+                        !migration::binding(old, "remaining_seconds")) {
+            throw std::invalid_argument("missing fixture source schema");
+        }
+        auto target = *old;
+        std::erase_if(target.properties, [split](const auto &property) {
+            return split ? property.name == "duration_seconds"
+                         : property.name == "whole_minutes" || property.name == "remaining_seconds";
+        });
+        if (split) {
+            c::PropertyDefinition minutes{
+                session->next(), "whole_minutes", c::PropertyType::number,
+                c::Required::required, {}, {}};
+            minutes.validator =
+                R"({"op":"ge","left":{"kind":"$self"},"right":{"kind":"literal","type":"integer","data":"0"}})";
+            target.properties.push_back(std::move(minutes));
+        }
+        target.properties.push_back({session->next(), split ? "remaining_seconds" : "total_seconds",
+                                     c::PropertyType::number, c::Required::required, {}, {}});
+        std::vector<c::Uuid> depends_on;
+        if (previous) {
+            depends_on.push_back(*previous);
+        }
+        const auto source = split ? split_source : combine_source;
         const auto prepared = root.prepare_schema_change({
-            subject, "fixture_split_duration", {target},
-            c::PythonMigrationScript{source, "SplitDuration", std::move(manifest),
+            subject, split ? "fixture_split_duration" : "fixture_combine_duration", {target},
+            c::PythonMigrationScript{std::string(source), split ? "SplitDuration" : "CombineDuration",
+                                     std::move(manifest),
                                      c::migration_encoding::digest(source)},
-            {}, {}, {}, c::ValidatorRetention::retain_existing});
+            depends_on, {}, {}, c::ValidatorRetention::retain_existing});
         const auto &capture =
             dynamic_cast<const migration::Prepared<View> &>(*prepared.state());
         const auto pin = std::ranges::find_if(capture.views, [&](const auto &item) {
             return item.topology.handle == unit->id;
         });
         if (pin == capture.views.end() || !pin->source || !pin->target || !pin->issues.empty()) {
-            throw std::invalid_argument("incomplete split fixture schema");
+            throw std::invalid_argument("incomplete fixture schema");
         }
         const auto next_change = pin->source->anchor.layers().front().change.next();
         const auto target_at_publication = [&](const auto &selected) {
@@ -99,7 +121,7 @@ struct MigrationFixtureAccess {
                 auto layers = selected.source->anchor.layers();
                 const auto publisher = std::ranges::find(layers, unit->id, &c::LayerChange::handle);
                 if (publisher == layers.end()) {
-                    throw std::invalid_argument("split fixture binding lacks publisher ancestry");
+                    throw std::invalid_argument("fixture binding lacks publisher ancestry");
                 }
                 publisher->change = next_change;
                 target_schema.anchor = c::Version(std::move(layers));
@@ -109,7 +131,7 @@ struct MigrationFixtureAccess {
         std::vector<migration::StoredBinding> bindings;
         for (const auto &selected : capture.views) {
             if (!selected.source || !selected.target || !selected.issues.empty()) {
-                throw std::invalid_argument("incomplete split fixture binding");
+                throw std::invalid_argument("incomplete fixture binding");
             }
             const auto role = selected.topology.handle == unit->id
                                   ? migration::BindingRole::publisher
@@ -124,7 +146,8 @@ struct MigrationFixtureAccess {
         const migration::StoredTransition step{
             capture.migration, subject, capture.proposal().name, *pin->source,
             target_at_publication(*pin),
-            capture.proposal().script, {}, {}, {}, capture.proposal().validator_policy,
+            capture.proposal().script, capture.proposal().depends_on, {}, {},
+            capture.proposal().validator_policy,
             std::move(bindings), c::migration_encoding::digest("fixture assessment")};
         auto batch = migration::transition_batch(view, step);
         for (const auto definition : capture.effects.definitions) {
@@ -146,8 +169,9 @@ struct MigrationFixtureAccess {
 };
 } // namespace gyldan::engine::detail
 
-void publish_split(const std::filesystem::path &path, c::Uuid database_id, c::Uuid subject,
-                   std::string manifest) {
+void publish_fixture_transition(const std::filesystem::path &path, c::Uuid database_id,
+                                c::Uuid subject, std::string manifest,
+                                gyldan::engine::detail::FixtureTransition transition) {
     auto folder = f::DiskFolders{}.open(f::FolderPath::from_native(path));
     const auto database = s::DatabaseId::from_uuid(database_id);
     const auto selected =
@@ -164,9 +188,9 @@ void publish_split(const std::filesystem::path &path, c::Uuid database_id, c::Uu
     auto journal = s::JournalRouter(
         [factory = native.factory](c::Uuid unit) { return factory.journal_binding(unit); },
         s::SessionJournalSink{native.factory.control()});
-    const auto migration = gyldan::engine::detail::MigrationFixtureAccess::publish_split(
+    const auto migration = gyldan::engine::detail::MigrationFixtureAccess::publish(
         native.engine, std::move(journal), native.factory.control()->guard(s::ViewUse::retained),
-        subject, std::move(manifest));
+        subject, std::move(manifest), transition);
     std::cout << migration.text() << '\n';
 }
 
@@ -190,14 +214,17 @@ int main(int argc, char **argv) {
             }
             return 0;
         }
-        if (std::string_view(argv[1]) == "publish-split") {
+        const std::string_view command(argv[1]);
+        if (command == "publish-split" || command == "publish-combine") {
             if (argc != 6 || !is_fixture_directory(root)) {
                 return 4;
             }
             const auto manifest = decoded(argv[5]);
-            publish_split(path, c::Uuid::parse(argv[3]), c::Uuid::parse(argv[4]),
-                          std::string(reinterpret_cast<const char *>(manifest.data()),
-                                      manifest.size()));
+            using gyldan::engine::detail::FixtureTransition;
+            publish_fixture_transition(
+                path, c::Uuid::parse(argv[3]), c::Uuid::parse(argv[4]),
+                std::string(reinterpret_cast<const char *>(manifest.data()), manifest.size()),
+                command == "publish-split" ? FixtureTransition::split : FixtureTransition::combine);
             return 0;
         }
         if (argc != 4 || std::string_view(argv[1]) != "seed") {
