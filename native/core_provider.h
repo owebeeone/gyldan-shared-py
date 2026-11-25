@@ -330,19 +330,11 @@ class CoreDescribeGuard final : public c::ViewGuard {
     }
 };
 
-struct CoreMigrationSchema {
-    bool aware = false;
-    bool staged = false;
-};
-
-CoreMigrationSchema core_migration_schema(const c::Handle &visible, const c::Handle &committed,
-                                          c::Uuid concept_id) {
+bool core_migration_aware(const c::Handle &schema, c::Uuid concept_id) {
     constexpr std::string_view head = "migration_head";
-    CoreMigrationSchema result;
-    if (!visible.property_definition(c::builtins::concept_id, head)) {
-        return result;
+    if (!schema.property_definition(c::builtins::concept_id, head)) {
+        return false;
     }
-    const bool pending = visible.view_identity().transaction_uuid.has_value();
     std::set<c::Uuid> seen;
     std::vector<c::Uuid> ancestors{concept_id};
     while (!ancestors.empty()) {
@@ -351,28 +343,25 @@ CoreMigrationSchema core_migration_schema(const c::Handle &visible, const c::Han
         if (!seen.insert(id).second) {
             continue;
         }
-        const auto transition = visible.try_get(id, head);
+        const auto transition = schema.try_get(id, head);
         if (transition && transition->is_reference() && !transition->is_null_reference()) {
-            result.aware = true;
-            if (pending && transition != committed.try_get(id, head)) {
-                result.staged = true;
-            }
+            return true;
         }
-        for (const auto &key : visible.keys(id, "extends")) {
-            const auto parent = visible.try_get(id, "extends", key);
+        for (const auto &key : schema.keys(id, "extends")) {
+            const auto parent = schema.try_get(id, "extends", key);
             if (parent && parent->is_reference() && !parent->is_null_reference()) {
                 ancestors.push_back(*parent->as_reference());
             }
         }
     }
-    return result;
+    return false;
 }
 
 CoreMetadata core_describe(const c::Handle &handle, const c::Uuid &instance) {
     // The caller supplies one captured snapshot. Describe its known UUID directly;
     // an all-instances cursor would enumerate the whole concept on every lookup.
     const auto concept_id = handle.concept_of(instance);
-    auto schema = c::detail::ReadCapture::from(handle, c::SnapshotState::committed);
+    const auto schema = c::detail::ReadCapture::schema(handle, concept_id);
     auto available = c::SchemaAvailability::available;
     try {
         static_cast<void>(schema.concept_of(concept_id));
@@ -383,13 +372,8 @@ CoreMetadata core_describe(const c::Handle &handle, const c::Uuid &instance) {
         }
         available = c::SchemaAvailability::absent;
     }
-    CoreMigrationSchema migration;
-    if (available == c::SchemaAvailability::available) {
-        migration = core_migration_schema(handle, schema, concept_id);
-        if (migration.staged) {
-            schema = handle;
-        }
-    }
+    const auto aware = available == c::SchemaAvailability::available &&
+                       core_migration_aware(schema, concept_id);
     auto descriptors = available == c::SchemaAvailability::available
                            ? core_schema(schema, concept_id)
                            : std::vector<c::ConceptDescriptor>{};
@@ -399,7 +383,7 @@ CoreMetadata core_describe(const c::Handle &handle, const c::Uuid &instance) {
         handle.view_identity(), schema.view_identity(), std::move(descriptors),
         std::make_shared<CoreDescribeGuard>(handle));
     return core_capture(
-        c::QueryResult(instance, concept_id, available, std::move(metadata), migration.aware));
+        c::QueryResult(instance, concept_id, available, std::move(metadata), aware));
 }
 
 PyObject *core_metadata(const CoreMetadata &metadata) {
@@ -431,7 +415,7 @@ PyObject *core_metadata(const CoreMetadata &metadata) {
     return result.release();
 }
 
-PyObject *core_token(const c::ViewIdentity &view) {
+PyObject *core_token(const c::ViewIdentity &view, bool may_attach) {
     PyOwner version(core_version(view.version));
     PyOwner pending(view.transaction_uuid ? model_text(view.transaction_uuid->text())
                                           : Py_NewRef(Py_None));
@@ -439,8 +423,9 @@ PyObject *core_token(const c::ViewIdentity &view) {
         throw PythonFailure{};
     }
     return Py_BuildValue(
-        "(OOK)", version.get(), pending.get(),
-        static_cast<unsigned long long>(c::NumericCodec::to_external(view.revision)));
+        "(OOKO)", version.get(), pending.get(),
+        static_cast<unsigned long long>(c::NumericCodec::to_external(view.revision)),
+        may_attach ? Py_True : Py_False);
 }
 
 std::vector<c::ConceptDescriptor> core_schema(const c::Handle &handle, const c::Uuid &concept_id) {
@@ -681,7 +666,7 @@ bool core_mutates_handle(std::string_view operation) {
     constexpr std::string_view mutations[] = {
         "begin", "commit", "rollback", "close_handle", "create_instance", "set", "remove",
         "define_property", "use_property", "set_store", "create_handle", "merge_to_parent",
-        "set_migration_runner", "install_migrations", "ensure_migrated",
+        "set_migration_runner", "install_migrations", "ensure_migrated", "stage_schema_change",
     };
     return std::find(std::begin(mutations), std::end(mutations), operation) != std::end(mutations);
 }
@@ -798,6 +783,21 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
                 [&](const auto &input) { return input.first.check_migrations(input.second, sink); });
             return migration_assessment(*owner, assessment);
         }
+        if (op == "stage_schema_change") {
+            const auto attempt = id(0);
+            const auto &prepared =
+                bound_migration<c::PreparedMigration>(*owner, item(1), prepared_migration_tag);
+            const auto &assessment =
+                bound_migration<c::MigrationAssessment>(*owner, item(2), migration_assessment_tag);
+            model_run_with_callbacks(
+                *owner,
+                [&] { return std::tuple(handle(), prepared.payload->get(), assessment.payload->get()); },
+                [&](auto &pinned) {
+                    auto &[endpoint, change, token] = pinned;
+                    endpoint.stage_schema_change(attempt, change, token);
+                });
+            Py_RETURN_NONE;
+        }
         if (op == "get_id") {
             return model_text(model_run(*owner, [&] { return handle().uuid().text(); }));
         }
@@ -847,8 +847,8 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
             Py_RETURN_NONE;
         }
         if (op == "commit") {
-            return PyLong_FromUnsignedLongLong(
-                c::NumericCodec::to_external(model_run(*owner, [&] { return handle().commit(); })));
+            const auto change = run_callback_handle([](auto &endpoint) { return endpoint.commit(); });
+            return PyLong_FromUnsignedLongLong(c::NumericCodec::to_external(change));
         }
         if (op == "find_concept") {
             const auto name = text(0);
@@ -1088,11 +1088,8 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
             const auto concept_id = id(0);
             const auto captured = model_run(*owner, [&] {
                 const auto visible = c::detail::ReadCapture::from(handle());
-                auto schema = c::detail::ReadCapture::from(visible, c::SnapshotState::committed);
+                const auto schema = c::detail::ReadCapture::schema(visible, concept_id);
                 static_cast<void>(schema.concept_of(concept_id));
-                if (core_migration_schema(visible, schema, concept_id).staged) {
-                    schema = visible;
-                }
                 return std::pair{schema.version(), core_schema(schema, concept_id)};
             });
             PyOwner result(PyDict_New());
@@ -1111,11 +1108,24 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
             const auto entries = item(4) == Py_True;
             const auto state =
                 item(5) == Py_True ? c::SnapshotState::committed : c::SnapshotState::visible;
+            struct Capture {
+                c::Handle snapshot;
+                c::ViewIdentity identity;
+                bool may_attach;
+            };
             const auto captured = model_run(*owner, [&] {
-                auto snapshot = c::detail::ReadCapture::from(handle(), state);
-                return std::pair{snapshot, snapshot.view_identity()};
+                const auto &receiver = handle();
+                const bool may_attach = state == c::SnapshotState::visible && !owner->read_only &&
+                                        !c::in_migration_callback() &&
+                                        receiver.pinning() == c::Pinning::live;
+                auto snapshot = c::detail::ReadCapture::from(receiver, state);
+                const auto identity = snapshot.view_identity();
+                return Capture{std::move(snapshot), identity, may_attach};
             });
-            PyOwner token(core_token(captured.second));
+            PyOwner token(core_token(captured.identity, captured.may_attach));
+            if (!token.get()) {
+                throw PythonFailure{};
+            }
             if (cached != Py_None) {
                 const auto equal = PyObject_RichCompareBool(cached, token.get(), Py_EQ);
                 if (equal < 0) {
@@ -1126,7 +1136,7 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
                 }
             }
             const auto metadata =
-                model_run(*owner, [&] { return core_describe(captured.first, instance); });
+                model_run(*owner, [&] { return core_describe(captured.snapshot, instance); });
 
             struct Reading {
                 c::PropertyDefinition definition;
@@ -1134,10 +1144,11 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
                 std::vector<std::pair<c::Key, c::Value>> entries;
                 std::optional<CoreMetadata> reference;
                 std::vector<std::pair<c::Key, CoreMetadata>> references;
+                bool cacheable = true;
             };
 
             const auto reading = model_run_with_callbacks(
-                *owner, [&] { return captured.first; }, [&](const auto &snapshot) {
+                *owner, [&] { return captured.snapshot; }, [&](const auto &snapshot) {
                     const auto definition =
                         snapshot.property_definition(snapshot.concept_of(instance), property);
                     if (!definition) {
@@ -1170,6 +1181,11 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
                             }
                         }
                     }
+                    // An idle capture can recur after rolling back a conversion it opened.
+                    if (captured.may_attach && metadata.migration_aware &&
+                        !captured.identity.transaction_uuid) {
+                        result.cacheable = !handle().transaction_info();
+                    }
                     return result;
                 });
             PyOwner result(PyDict_New());
@@ -1179,7 +1195,7 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
             core_field(result.get(), "metadata", core_metadata(metadata));
             core_field(result.get(), "definition", core_definition(reading.definition));
             core_field(result.get(), "value", core_optional(reading.value));
-            core_field(result.get(), "token", token.release());
+            core_field(result.get(), "token", reading.cacheable ? token.release() : Py_NewRef(Py_None));
             core_field(result.get(), "reference",
                        reading.reference ? core_metadata(*reading.reference) : Py_NewRef(Py_None));
             core_field(result.get(), "entries",

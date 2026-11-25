@@ -162,7 +162,9 @@ struct MigrationFixtureAccess {
         using Txn = std::remove_reference_t<decltype(transaction)>;
         transaction.attach_migration_batch(batch.instances, batch.slots, batch.stores,
                                            Txn::MigrationBatchKind::logical);
-        session->commit(unit, endpoint);
+        session->commit(unit, endpoint, [](const Txn &) {
+            return std::shared_ptr<const void>{};
+        });
         session->close_session();
         return step.id;
     }

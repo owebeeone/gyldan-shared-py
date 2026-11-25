@@ -292,6 +292,9 @@ template <class Value> PyObject *wrap_migration(Connection &owner, const Value &
 
 template <class Value> BoundMigration<Value> &bound_migration(Connection &owner, PyObject *capsule,
                                                                const char *tag) {
+    if (!PyCapsule_IsValid(capsule, tag)) {
+        throw c::StateError(c::StateFault::migration_token_stale);
+    }
     auto *bound = static_cast<BoundMigration<Value> *>(PyCapsule_GetPointer(capsule, tag));
     if (!bound) {
         throw PythonFailure{};

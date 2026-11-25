@@ -5,6 +5,7 @@ Engine validates model changes, captures views and evaluates the shared Query
 AST; this module never selects or imports a reference storage provider.
 """
 
+from dataclasses import dataclass, field
 from types import MappingProxyType
 
 from gyldan_core import (
@@ -177,6 +178,11 @@ def _legacy_output(value):
     return value.value
 
 
+@dataclass(frozen=True)
+class _NativePropertyReading(PropertyReading):
+    _cache_token: tuple | None = field(default=None, repr=False, compare=False)
+
+
 class CoreHandle(NativeHandle, Handle):
     """An owning Core Py handle with the existing scripting conveniences."""
 
@@ -274,6 +280,18 @@ class CoreHandle(NativeHandle, Handle):
             raise NotAllowed("migration_token_stale")
         sink = None if report is None else report_sink(report)
         return migration_assessment(self._core("check_migrations", prepared._capsule, sink))
+
+    def stage_schema_change(self, expected_attempt, prepared, assessment):
+        reject_migration_reentry()
+        from ._migration import NativeMigrationAssessment, NativePreparedMigration
+
+        if not isinstance(prepared, NativePreparedMigration) or not isinstance(
+            assessment, NativeMigrationAssessment,
+        ):
+            raise NotAllowed("migration_token_stale")
+        self._core(
+            "stage_schema_change", _uuid(expected_attempt), prepared._capsule, assessment._capsule,
+        )
 
     def close(self):
         reject_migration_reentry()
@@ -395,15 +413,12 @@ class CoreHandle(NativeHandle, Handle):
         selector = QueryKey(key)
         scope = self.database_identity()
         cache_token = None
-        if isinstance(cached, PropertyReading) and (
+        if isinstance(cached, _NativePropertyReading) and (
             cached.database_identity is scope and cached.instance_id == instance_id
             and cached.property_name == property_name and cached.key == selector
             and (cached.entries is not None) == entries
         ):
-            cache_token = (
-                _version_input(cached.view.version), cached.view.transaction_uuid,
-                cached.view.revision,
-            )
+            cache_token = cached._cache_token
         result = self._core("reading", instance_id, property_name, selector.value,
                             cache_token, entries, committed)
         if result is None and cache_token is not None:
@@ -420,12 +435,13 @@ class CoreHandle(NativeHandle, Handle):
             }
             graph = _descriptors(graph_items.values(), owner["schema_version"])
         metadata = _metadata(owner, graph)
-        return PropertyReading(
+        return _NativePropertyReading(
             scope, instance_id, property_name, selector, _unvalue(result["value"]),
             _property(result["definition"]), metadata.query_view, metadata,
             None if reference is None else _metadata(reference, graph),
             None if pairs is None else tuple((QueryKey(k), _unvalue(v)) for k, v in pairs),
             MappingProxyType({QueryKey(k): _metadata(v, graph) for k, v in references}),
+            result["token"],
         )
 
     def get_store_property(self, property_name):

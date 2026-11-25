@@ -1,0 +1,630 @@
+"""Guarded publication through the installed Shared provider and public Python API."""
+
+import json
+import subprocess
+import sys
+from dataclasses import replace
+from hashlib import sha256
+from uuid import uuid4
+
+import pytest
+from gyldan import ObjectHandle, concept, concept_property, current, instance_id
+from gyldan.migrations import (
+    PythonMigrationRunner, check_migrations, configure_runner, install, prepare_schema_change,
+    stage_schema_change,
+)
+from gyldan_core import (
+    HandleEnum, NotAcceptable, NotAllowed, NotThere, PropertyType, PropertyValue, TransactionStatus,
+)
+from gyldan_core.migrations import MigrationMode, MigrationOutcome, canonical_json, migration_callback
+from gyldan_shared import Catalog
+
+from test_migration_live_binding import _displace_working_set, _root_journal
+from test_migration_preflight_integration import OldRun, OldTask, SPLIT_SOURCE, SplitRun, TightenedTask
+
+
+class DiscardPublication(Exception):
+    pass
+
+
+class AttestingRunner(PythonMigrationRunner):
+    def __init__(self, backend):
+        super().__init__()
+        self.backend = backend
+        self.attempts = []
+        self.manifest_override = None
+
+    def runtime_manifest(self):
+        info = self.backend.transaction_info()
+        if info is not None:
+            self.attempts.append(info.attempt)
+        return self.manifest_override or super().runtime_manifest()
+
+
+@concept(name="MigrationRun")
+class SplitRunWithMode:
+    title: str
+    whole_minutes: int = concept_property(required=True)
+    remaining_seconds: int = concept_property(required=True)
+    execution_mode: str
+
+
+def _run_records(storage, *durations):
+    backend = storage.get_handle("root")
+    handle = ObjectHandle(backend)
+    runner = AttestingRunner(backend)
+    configure_runner(handle, runner)
+    with handle.transaction():
+        install(handle)
+        handle.define(OldRun)
+    with handle.transaction():
+        records = tuple(handle.create(
+            "MigrationRun", title=f"{duration} seconds", duration_seconds=duration,
+        ) for duration in durations)
+    return backend, handle, runner, records
+
+
+def _split_proposal(handle, source=SPLIT_SOURCE):
+    before = handle.get_version()
+    prepared = prepare_schema_change(handle, {
+        "name": "split_duration",
+        "definition": SplitRun,
+        "migrator": {"source": source, "class_name": "SplitDuration"},
+    })
+    report = check_migrations(prepared)
+    assert report.complete and report.eligible and report.token is not None
+    assert report.blocking_count == 0
+    assert handle.get_version() == before
+    return prepared, report.token
+
+
+def _head(backend, name="MigrationRun"):
+    return backend.get_concept(name).get_property("migration_head").value
+
+
+def _receipt(backend, record, target):
+    return backend.get_keyed_property("migration_applied", f"{record}/{target}").value
+
+
+def _encoded_version(version):
+    return [[layer.handle_uuid, str(layer.change_number)] for layer in version.layers]
+
+
+def test_public_field_split_is_atomic_across_aliases_rollback_and_replay(native_catalog):
+    path, identity, _, _ = native_catalog
+    catalog = Catalog(path)
+    with catalog.open(database_id=identity) as storage:
+        backend, handle, runner, (held, unconverted) = _run_records(storage, 125, 185)
+        accepted = instance_id(held)
+        abandoned = instance_id(unconverted)
+        publisher = backend.get_id()
+        concept_id = backend.get_concept("MigrationRun").get_instance_id()
+        initial = handle.get_version()
+        fixed = handle.at(initial)
+        committed_view = current(held)
+        preparing_alias = ObjectHandle(storage.get_handle("root"))
+        configure_runner(preparing_alias, runner)
+        prepared, token = _split_proposal(preparing_alias)
+        manifest = json.loads(runner.runtime_manifest())
+        manifest["environment_digest"] = (
+            "0" * 64 if manifest["environment_digest"] != "0" * 64 else "1" * 64
+        )
+
+        with pytest.raises(DiscardPublication), handle.transaction() as rollback:
+            stage_schema_change(rollback, prepared, token)
+            assert runner.attempts and set(runner.attempts) == {rollback.attempt}
+            rejected_migration = _head(backend)
+            rejected_target = backend.get_instance(rejected_migration).get_property("target_schema").value
+            assert backend.transaction_info().attempt == rollback.attempt
+            assert held.whole_minutes == 2
+            assert instance_id(held) == accepted and handle.get(accepted) is held
+            rejected_receipt = _receipt(backend, accepted, rejected_target)
+            assert committed_view.duration_seconds == fixed.get(accepted).duration_seconds == 125
+            raise DiscardPublication
+
+        assert backend.transaction_info() is None
+        assert handle.get_version() == initial
+        assert held.duration_seconds == 125 and not hasattr(held, "whole_minutes")
+        with pytest.raises(NotThere):
+            _head(backend)
+        for record in (rejected_migration, rejected_receipt):
+            with pytest.raises(NotThere):
+                backend.get_instance(record)
+
+        prepared, token = _split_proposal(handle)
+        try:
+            with pytest.raises(NotAllowed, match="migration_dependency_changed"):
+                with preparing_alias.transaction() as refused:
+                    stage_schema_change(refused, prepared, token)
+                    runtime_rejected = _head(backend)
+                    runner.manifest_override = canonical_json(manifest).decode()
+        finally:
+            runner.manifest_override = None
+        assert backend.transaction_info() is None
+        assert handle.get_version() == initial
+        with pytest.raises(NotThere):
+            backend.get_instance(runtime_rejected)
+
+        prepared, token = _split_proposal(handle)
+        with catalog.open(database_id=identity, read_only=True) as observer:
+            independent = observer.get_handle("root")
+            with preparing_alias.transaction() as commit:
+                backend.set_store_property("publication_control", PropertyValue("retained", PropertyType.STRING))
+                stage_schema_change(commit, prepared, token)
+                accepted_attempt = commit.attempt
+                migration = _head(backend)
+                transition = backend.get_instance(migration)
+                source_schema = transition.get_property("source_schema").value
+                target_schema = transition.get_property("target_schema").value
+                assert migration != rejected_migration
+                assert transition.get_property("concept").value == concept_id
+                assert transition.get_property("python_source").value == SPLIT_SOURCE
+                assert transition.get_property("python_class").value == "SplitDuration"
+                assert transition.get_property("source_digest").value == sha256(SPLIT_SOURCE.encode()).hexdigest()
+                assert backend.get_concept("MigrationRun").get_instance_id() == concept_id
+                assert held.whole_minutes == 2 and held.remaining_seconds == 5
+                assert handle.get(accepted) is held
+                receipt = _receipt(backend, accepted, target_schema)
+                assert backend.transaction_info().attempt == accepted_attempt
+                assert independent.get_version() == initial
+                with pytest.raises(NotThere):
+                    _head(independent)
+                prior_record = independent.at(initial).get_instance(accepted)
+                assert prior_record.get_property("duration_seconds").value == 125
+                attestations_before_commit = len(runner.attempts)
+
+        final_attestations = runner.attempts[attestations_before_commit:]
+        assert final_attestations and set(final_attestations) == {accepted_attempt}
+        published = handle.get_version()
+        assert published.layers[0].change_number == initial.layers[0].change_number + 1
+        assert storage.transaction_outcome(publisher, accepted_attempt).status is TransactionStatus.COMMITTED
+        assert backend.get_store_property("publication_control").value == "retained"
+        assert backend.transaction_info() is None
+        for schema, version in ((source_schema, initial), (target_schema, published)):
+            stored_view = backend.get_instance(schema).get_property("view").value
+            assert json.loads(stored_view) == _encoded_version(version)
+        metadata = {
+            record: backend.record(record) for record in (migration, source_schema, target_schema, receipt)
+        }
+        accepted_values = backend.record(accepted)
+        assert backend.get_instance(abandoned).get_property("whole_minutes").value == 3
+        discarded_receipt = _receipt(backend, abandoned, target_schema)
+        backend.rollback()
+        assert handle.get_version() == published
+        assert fixed.get(abandoned).duration_seconds == 185
+
+    def check_reopened(backend):
+        assert backend.get_version() == published
+        assert _head(backend) == migration
+        assert backend.record(accepted) == accepted_values
+        assert {record: backend.record(record) for record in metadata} == metadata
+        assert _receipt(backend, accepted, target_schema) == receipt
+        with pytest.raises(NotThere):
+            _receipt(backend, abandoned, target_schema)
+        for absent in (discarded_receipt, rejected_migration, rejected_receipt, runtime_rejected):
+            with pytest.raises(NotThere):
+                backend.get_instance(absent)
+        before = backend.at(initial)
+        assert before.get_instance(accepted).get_property("duration_seconds").value == 125
+        assert before.get_instance(abandoned).get_property("duration_seconds").value == 185
+        assert backend.transaction_info() is None
+
+    with catalog.open(database_id=identity, read_only=True) as reopened:
+        check_reopened(reopened.get_handle("root"))
+    files, working_root = _displace_working_set(path, _root_journal(path, catalog, identity), publisher)
+    assert not tuple(files.glob(working_root))
+    with catalog.open(database_id=identity) as rebuilt:
+        backend = rebuilt.get_handle("root")
+        check_reopened(backend)
+        assert tuple(files.glob(working_root))
+        with pytest.raises(NotAllowed, match="migration_runner_unavailable"):
+            backend.record(abandoned)
+        assert backend.transaction_info() is None
+
+
+def test_public_default_only_tail_keeps_the_applied_epoch_and_record_history(native_catalog):
+    path, identity, _, _ = native_catalog
+    catalog = Catalog(path)
+    with catalog.open(database_id=identity) as storage:
+        backend, handle, _, (record,) = _run_records(storage, 125)
+        record_id = instance_id(record)
+        prepared, token = _split_proposal(handle)
+        with handle.transaction() as transaction:
+            stage_schema_change(transaction, prepared, token)
+            assert record.whole_minutes == 2
+        migration = _head(backend)
+        target = backend.get_instance(migration).get_property("target_schema").value
+        receipt = _receipt(backend, record_id, target)
+        last_edit = backend.last_change_number(record_id)
+        split_view = handle.at(handle.get_version())
+
+        with handle.transaction():
+            definition = handle.define(SplitRunWithMode)
+            definition.properties["execution_mode"].default = "batch"
+
+        assert not hasattr(split_view.get(record_id), "execution_mode")
+        assert _head(backend) == migration
+        before_read = handle.get_version()
+        assert record.execution_mode == "batch"
+        assert record.whole_minutes == 2
+        assert backend.last_change_number(record_id) == last_edit
+        assert _receipt(backend, record_id, target) == receipt
+        assert backend.transaction_info() is None
+        assert handle.get_version() == before_read
+
+    with catalog.open(database_id=identity, read_only=True) as storage:
+        backend = storage.get_handle("root")
+        assert ObjectHandle(backend).get(record_id).execution_mode == "batch"
+        assert backend.last_change_number(record_id) == last_edit
+        assert _receipt(backend, record_id, target) == receipt
+        assert backend.transaction_info() is None
+
+
+def test_public_validator_tightening_refuses_strict_and_retains_existing_overlay(native_catalog):
+    path, identity, _, _ = native_catalog
+    catalog = Catalog(path)
+    with catalog.open(database_id=identity) as storage:
+        backend = storage.get_handle("root")
+        handle = ObjectHandle(backend)
+        with handle.transaction():
+            install(handle)
+            handle.define(OldTask)
+        with handle.transaction():
+            estimate = handle.create("MigrationTask", title="Estimate", estimate_hours=4)
+        record = instance_id(estimate)
+        overlay = backend.create_handle(HandleEnum.OVERLAY)
+        overlay_id = overlay.get_id()
+        overlay_objects = ObjectHandle(overlay)
+        with overlay_objects.transaction():
+            overlay_objects.get(record).estimate_hours = -2
+        fixed = overlay.at(overlay.get_version())
+        proposal = {"name": "tighten_estimate", "definition": TightenedTask}
+
+        strict = prepare_schema_change(handle, {**proposal, "validator_policy": "require_repair"})
+        blocked = check_migrations(strict)
+        assert blocked.complete and not blocked.eligible and blocked.token is None
+        assert blocked.blocking_count > 0
+        ineligible = backend.check_migrations(strict, None)
+        before = backend.get_version()
+        with pytest.raises(DiscardPublication), handle.transaction() as transaction:
+            with pytest.raises(NotAllowed, match="migration_token_stale"):
+                backend.stage_schema_change(transaction.attempt, strict, ineligible)
+            assert backend.transaction_info().attempt == transaction.attempt
+            with pytest.raises(NotThere):
+                _head(backend, "MigrationTask")
+            raise DiscardPublication
+        assert backend.get_version() == before
+
+        prepared = prepare_schema_change(handle, proposal)
+        rows = []
+        report = check_migrations(prepared, report=lambda row: not rows.append(row))
+        assert report.complete and report.eligible and report.token is not None
+        assert any(
+            row.handle == overlay_id and row.record == record and row.property == "estimate_hours"
+            and row.outcome is MigrationOutcome.REPAIR_REQUIRED and row.reason == "validator_failed"
+            and not row.blocks_publication
+            for row in rows
+        )
+        with handle.transaction() as transaction:
+            stage_schema_change(transaction, prepared, report.token)
+        assert _head(backend, "MigrationTask")
+        assert estimate.estimate_hours == 4
+        if backend.transaction_info() is not None:
+            backend.rollback()
+        assert fixed.get_instance(record).get_property("estimate_hours").value == -2
+        with pytest.raises(DiscardPublication), overlay.transaction():
+            item = overlay.get_instance(record)
+            retained = item.get_property("estimate_hours")
+            assert retained.value == -2
+            with pytest.raises(NotAcceptable, match="validator_failed"):
+                item.set_property("estimate_hours", PropertyValue(-3, retained.property_type))
+            raise DiscardPublication
+        assert overlay.transaction_info() is None
+
+
+def test_publication_refuses_stale_tokens_attempts_and_causal_pending_edits(native_catalog):
+    path, identity, _, _ = native_catalog
+    catalog = Catalog(path)
+    with catalog.open(database_id=identity) as storage:
+        backend, handle, _, (record,) = _run_records(storage, 125)
+        record_id = instance_id(record)
+        overlay = backend.create_handle(HandleEnum.OVERLAY)
+        prepared, token = _split_proposal(handle)
+        other_prepared = prepare_schema_change(handle, prepared.proposal)
+        assert other_prepared.proposal_digest == prepared.proposal_digest
+        other_token = check_migrations(other_prepared).token
+        assert other_token is not None
+        incomplete = backend.check_migrations(prepared, lambda row: False)
+        assert not incomplete.complete
+
+        with pytest.raises(DiscardPublication), overlay.transaction():
+            with pytest.raises(NotAllowed, match="migration_token_stale"):
+                overlay.stage_schema_change(overlay.transaction_info().attempt, prepared, token)
+            assert overlay.transaction_info() is not None
+            raise DiscardPublication
+
+        with catalog.open(database_id=identity) as second:
+            foreign = second.get_handle("root")
+            with pytest.raises(DiscardPublication), foreign.transaction():
+                with pytest.raises(NotAllowed, match="migration_token_stale"):
+                    foreign.stage_schema_change(foreign.transaction_info().attempt, prepared, token)
+                assert foreign.transaction_info() is not None
+                raise DiscardPublication
+
+        with pytest.raises(DiscardPublication), handle.transaction() as transaction:
+            attempt = transaction.attempt
+            with migration_callback():
+                with pytest.raises(NotAllowed, match="migration_transaction_control"):
+                    backend.stage_schema_change(attempt, prepared, token)
+                with pytest.raises(NotAllowed, match="migration_transaction_control"):
+                    backend._core("stage_schema_change", attempt, prepared._capsule, token._capsule)
+            for expected, changed, assessment in (
+                (str(uuid4()), prepared, token),
+                (attempt, prepared, other_token),
+                (attempt, prepared, replace(token, _capsule=prepared._capsule)),
+            ):
+                with pytest.raises(NotAllowed, match="migration_token_stale"):
+                    backend.stage_schema_change(expected, changed, assessment)
+                assert backend.transaction_info().attempt == attempt
+            with pytest.raises(NotAllowed, match="migration_scan_incomplete"):
+                backend.stage_schema_change(attempt, prepared, incomplete)
+
+            record.title = "pending captured input"
+            with pytest.raises(NotAllowed, match="migration_token_stale"):
+                stage_schema_change(transaction, prepared, token)
+            assert backend.transaction_info().attempt == attempt
+            assert backend.get_instance(record_id).get_property("title").value == "pending captured input"
+            with pytest.raises(NotThere):
+                _head(backend)
+            raise DiscardPublication
+        assert record.title == "125 seconds"
+
+
+_REMOTE_ACTIVITY = """
+import json
+import sys
+from gyldan_core import HandleEnum, NotThere, PropertyType, PropertyValue, WriterBusy
+from gyldan_shared import Catalog
+
+path, identity, child_id, closing_id, *operations = sys.argv[1:]
+with Catalog(path).open(database_id=identity) as session:
+    root = session.get_handle("root")
+    try:
+        head = root.get_concept("MigrationRun").get_property("migration_head").value
+    except NotThere:
+        head = None
+    units = {unit.get_id(): unit for unit in root.iterator()}
+    child, closing = units[child_id], units[closing_id]
+    outcomes = {}
+    for operation in operations:
+        try:
+            if operation in ("write", "ancestor_write"):
+                writer = child if operation == "write" else root
+                with writer.transaction():
+                    writer.set_store_property(
+                        "publication_remote_write", PropertyValue("second process", PropertyType.STRING),
+                    )
+                outcomes[operation] = "ok"
+            elif operation == "create":
+                outcomes[operation] = child.create_handle(HandleEnum.OVERLAY).get_id()
+            elif operation == "close":
+                closing.close()
+                outcomes[operation] = "ok"
+        except WriterBusy as error:
+            assert error.reason == "writer_busy"
+            outcomes[operation] = "writer_busy"
+    assert child.transaction_info() is None
+    assert root.transaction_info() is None
+print(json.dumps([head, outcomes]))
+"""
+
+
+def _remote_activity(path, identity, child, closing, *operations):
+    result = subprocess.run(
+        [sys.executable, "-c", _REMOTE_ACTIVITY, str(path), identity, child, closing, *operations],
+        capture_output=True, text=True, timeout=90,
+    )
+    assert result.returncode == 0, result.stderr
+    return json.loads(result.stdout)
+
+
+def test_publication_rechecks_and_reserves_cross_process_descendant_activity(native_catalog):
+    path, identity, _, _ = native_catalog
+    with Catalog(path).open(database_id=identity) as storage:
+        backend, handle, _, (record,) = _run_records(storage, 125)
+        child = backend.create_handle(HandleEnum.OVERLAY)
+        closing = child.create_handle(HandleEnum.OVERLAY)
+        guarded = child.create_handle(HandleEnum.OVERLAY)
+        child_id, closing_id, guarded_id = child.get_id(), closing.get_id(), guarded.get_id()
+        initial = backend.get_version()
+
+        for activity in ("create", "close", "write"):
+            prepared, token = _split_proposal(handle)
+            observed_head, outcome = _remote_activity(path, identity, child_id, closing_id, activity)
+            assert observed_head is None
+            assert outcome[activity] != "writer_busy"
+            with pytest.raises(DiscardPublication), handle.transaction() as transaction:
+                backend.set_store_property(
+                    "publication_unrelated", PropertyValue(activity, PropertyType.STRING),
+                )
+                with pytest.raises(NotAllowed, match="migration_token_stale"):
+                    stage_schema_change(transaction, prepared, token)
+                assert backend.transaction_info().attempt == transaction.attempt
+                assert backend.get_store_property("publication_unrelated").value == activity
+                with pytest.raises(NotThere):
+                    _head(backend)
+                raise DiscardPublication
+            assert backend.get_version() == initial
+            assert record.duration_seconds == 125
+
+        assert closing.is_closed()
+        prepared, token = _split_proposal(handle)
+        with pytest.raises(DiscardPublication), handle.transaction() as transaction:
+            stage_schema_change(transaction, prepared, token)
+            observed_head, outcome = _remote_activity(path, identity, child_id, guarded_id, "write")
+            assert observed_head is None and outcome == {"write": "writer_busy"}
+            raise DiscardPublication
+        observed_head, outcome = _remote_activity(path, identity, child_id, guarded_id, "write")
+        assert observed_head is None and outcome == {"write": "ok"}
+        assert backend.get_version() == initial
+
+        prepared, token = _split_proposal(handle)
+        child_version = child.get_version()
+        guarded_version = guarded.get_version()
+        with handle.transaction() as transaction:
+            stage_schema_change(transaction, prepared, token)
+            migration = _head(backend)
+            observed_head, outcome = _remote_activity(
+                path, identity, child_id, guarded_id, "write", "create", "close",
+            )
+            assert observed_head is None
+            assert outcome == {"write": "writer_busy", "create": "writer_busy", "close": "writer_busy"}
+            assert backend.transaction_info().attempt == transaction.attempt
+        published = backend.get_version()
+        assert published.layers[0].change_number == initial.layers[0].change_number + 1
+        assert child.get_version().layers[0] == child_version.layers[0]
+        assert guarded.get_version().layers[0] == guarded_version.layers[0]
+        assert not guarded.is_closed()
+
+        observed_head, outcome = _remote_activity(
+            path, identity, child_id, guarded_id, "write", "create", "close",
+        )
+        assert observed_head == migration
+        assert outcome["write"] == outcome["close"] == "ok"
+        assert outcome["create"] in {unit.get_id() for unit in child.iterator()}
+        assert guarded.is_closed()
+        assert backend.get_version() == published
+
+
+def test_publication_on_overlay_rechecks_and_reserves_the_live_ancestor(native_catalog):
+    path, identity, _, _ = native_catalog
+    with Catalog(path).open(database_id=identity) as storage:
+        root, _, _, (record,) = _run_records(storage, 125)
+        child = root.create_handle(HandleEnum.OVERLAY)
+        child_id = child.get_id()
+        publisher = ObjectHandle(child)
+        configure_runner(publisher)
+        prepared, token = _split_proposal(publisher)
+
+        observed_head, outcome = _remote_activity(path, identity, child_id, child_id, "ancestor_write")
+        assert observed_head is None and outcome == {"ancestor_write": "ok"}
+        with pytest.raises(DiscardPublication), publisher.transaction() as transaction:
+            with pytest.raises(NotAllowed, match="migration_token_stale"):
+                stage_schema_change(transaction, prepared, token)
+            assert child.transaction_info().attempt == transaction.attempt
+            raise DiscardPublication
+
+        ancestor_before = root.get_version()
+        prepared, token = _split_proposal(publisher)
+        with publisher.transaction() as transaction:
+            stage_schema_change(transaction, prepared, token)
+            migration = _head(child)
+            observed_head, outcome = _remote_activity(path, identity, child_id, child_id, "ancestor_write")
+            assert observed_head is None and outcome == {"ancestor_write": "writer_busy"}
+            assert child.transaction_info().attempt == transaction.attempt
+        assert root.get_version() == ancestor_before
+        assert record.duration_seconds == 125
+        assert _head(child) == migration
+        observed_head, outcome = _remote_activity(path, identity, child_id, child_id, "ancestor_write")
+        assert observed_head is None and outcome == {"ancestor_write": "ok"}
+
+
+def test_publication_overlay_keeps_the_accepted_external_value_across_replay(native_catalog, tmp_path):
+    path, identity, _, _ = native_catalog
+    catalog = Catalog(path)
+    host_input = tmp_path / "minutes.txt"
+    host_input.write_text("7", encoding="ascii")
+    source = (
+        "class SplitDuration:\n"
+        "    def migrator(self, old, new):\n"
+        f"        with open({str(host_input)!r}, encoding='ascii') as source:\n"
+        "            new.whole_minutes = int(source.read())\n"
+        "        new.remaining_seconds = old.duration_seconds % 60\n"
+    )
+    calls = []
+
+    class CountingRunner(PythonMigrationRunner):
+        def invoke(self, invocation, old, new):
+            if invocation.mode is MigrationMode.LIVE:
+                calls.append((invocation.handle, invocation.record))
+            return super().invoke(invocation, old, new)
+
+    with catalog.open(database_id=identity) as storage:
+        backend, handle, _, (parent_record,) = _run_records(storage, 125)
+        record_id = instance_id(parent_record)
+        fixed = handle.at(handle.get_version())
+        overlay = backend.create_handle(HandleEnum.OVERLAY)
+        overlay_id = overlay.get_id()
+        child_objects = ObjectHandle(overlay)
+        configure_runner(child_objects, CountingRunner())
+        held = child_objects.get(record_id)
+
+        prepared, token = _split_proposal(handle, source)
+        with handle.transaction() as transaction:
+            stage_schema_change(transaction, prepared, token)
+        published = backend.get_version()
+        transition = backend.get_instance(_head(backend))
+        binding = transition.get_keyed_property("bindings", overlay_id).value
+        target = backend.get_instance(binding).get_property("target_schema").value
+        parent_target = transition.get_property("target_schema").value
+
+        for reader, committed in ((overlay.snapshot(), False), (overlay, True)):
+            historical = reader.reading(record_id, "whole_minutes", committed=committed)
+            assert historical.value.value == 7
+            assert overlay.transaction_info() is None
+            live = overlay.reading(record_id, "whole_minutes", cached=historical)
+            assert live is not historical and live.view == historical.view
+            assert overlay.transaction_info() is not None
+            assert _receipt(overlay, record_id, target)
+            overlay.rollback()
+
+        assert held.whole_minutes == 7 and held.remaining_seconds == 5
+        alias = ObjectHandle(overlay).get(record_id)
+        assert alias.whole_minutes == 7
+        discarded = _receipt(overlay, record_id, target)
+        overlay.rollback()
+        assert overlay.transaction_info() is None
+        with pytest.raises(NotThere):
+            _receipt(overlay, record_id, target)
+        host_input.write_text("8", encoding="ascii")
+        assert held.whole_minutes == alias.whole_minutes == 8
+        overlay.commit()
+        accepted = _receipt(overlay, record_id, target)
+        accepted_receipt = overlay.record(accepted)
+        assert accepted != discarded
+        assert accepted_receipt["properties"]["owner_uuid"] == overlay_id
+        assert backend.get_version() == published and backend.transaction_info() is None
+        with pytest.raises(NotThere):
+            _receipt(backend, record_id, parent_target)
+
+        host_input.write_text("15", encoding="ascii")
+        with handle.transaction():
+            parent_record.whole_minutes = 99
+            parent_record.title = "later parent title"
+        assert parent_record.whole_minutes == 99
+        assert held.whole_minutes == 8 and held.title == "later parent title"
+        assert current(held).whole_minutes == 8
+        cached = overlay.reading(record_id, "whole_minutes")
+        assert overlay.reading(record_id, "whole_minutes", cached=cached) is cached
+        assert fixed.get(record_id).duration_seconds == 125
+        assert overlay.transaction_info() is None
+
+    def check_overlay(storage):
+        parent = storage.get_handle("root")
+        child = next(item for item in parent.iterator() if item.get_id() == overlay_id)
+        record = ObjectHandle(child).get(record_id)
+        assert (record.whole_minutes, record.remaining_seconds, record.title) == (8, 5, "later parent title")
+        assert _receipt(child, record_id, target) == accepted
+        assert child.record(accepted) == accepted_receipt
+        with pytest.raises(NotThere):
+            child.get_instance(discarded)
+        assert child.transaction_info() is None
+
+    with catalog.open(database_id=identity, read_only=True) as reopened:
+        check_overlay(reopened)
+    files, working_root = _displace_working_set(path, _root_journal(path, catalog, identity), overlay_id)
+    assert not tuple(files.glob(working_root))
+    with catalog.open(database_id=identity) as rebuilt:
+        check_overlay(rebuilt)
+        assert tuple(files.glob(working_root))
+    assert calls == [(overlay_id, record_id)] * 4
