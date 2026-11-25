@@ -14,7 +14,8 @@ from gyldan.migrations import (
     stage_schema_change,
 )
 from gyldan_core import (
-    HandleEnum, NotAcceptable, NotAllowed, NotThere, PropertyType, PropertyValue, TransactionStatus,
+    HandleEnum, NotAcceptable, NotAllowed, NotThere, PropertyType, PropertyValue, SchemaChanged,
+    TransactionStatus,
 )
 from gyldan_core.migrations import MigrationMode, MigrationOutcome, canonical_json, migration_callback
 from gyldan_shared import Catalog
@@ -54,6 +55,11 @@ class RunWithNote:
     title: str
     duration_seconds: int
     note: str
+
+
+@concept(name="ProbeTask")
+class ProbeTask:
+    caption: str
 
 
 def _run_records(storage, *durations):
@@ -809,3 +815,116 @@ def test_ordinary_overlay_schema_commit_preserves_its_base_after_parent_writes(n
         parent = reopened.get_handle("root")
         assert parent.get_version() == parent_version
         check_overlay(next(item for item in parent.iterator() if item.get_id() == child_id))
+
+
+def test_ordinary_inheritance_refuses_an_unproved_migration_for_existing_records(native_catalog):
+    path, identity, _, _ = native_catalog
+    catalog = Catalog(path)
+    with catalog.open(database_id=identity) as storage:
+        backend, handle, _, _ = _run_records(storage, 125)
+        publisher = backend.get_id()
+        with handle.transaction():
+            handle.define(ProbeTask)
+            plain_parent = backend.define_concept("PlainParent", {"label": "string"})
+            plain_child = backend.define_concept("PlainChild", {"summary": "string"})
+            empty = backend.define_concept("EmptyProbe")
+            pending_child = backend.define_concept("PendingProbe", {"caption": "string"})
+            late_concept = backend.define_concept("LateOverlayProbe", {"caption": "string"})
+        with handle.transaction():
+            probe = handle.create("ProbeTask", caption="prior caption")
+            probe_id = instance_id(probe)
+            plain_record = backend.create_record("PlainChild", {"summary": "ordinary value"})
+        run = backend.get_concept("MigrationRun").get_instance_id()
+        task = backend.get_concept("ProbeTask").get_instance_id()
+        proposal = prepare_schema_change(handle, {"name": "add_note", "definition": RunWithNote})
+        report = check_migrations(proposal)
+        assert report.eligible and report.token is not None
+        with handle.transaction() as transaction:
+            stage_schema_change(transaction, proposal, report.token)
+        before = backend.get_version()
+        fixed = backend.at(before)
+        head = _head(backend)
+        target = backend.get_instance(head).get_property("target_schema").value
+
+        def assert_probe_visible(receiver):
+            assert _head(receiver) == head
+            assert not receiver.concept_is_a(task, run)
+            with pytest.raises(NotThere):
+                receiver.get_instance(task).get_keyed_property("extends", run)
+            with pytest.raises(NotThere):
+                _receipt(receiver, probe_id, target)
+            assert receiver.reading(probe_id, "caption").value.value == "prior caption"
+            assert receiver.transaction_info() is None
+
+        assert_probe_visible(backend)
+        with pytest.raises(SchemaChanged, match="schema_changed"), handle.transaction():
+            backend.get_instance(task).set_keyed_property(
+                "extends", run, PropertyValue(run, PropertyType.CONCEPT_INSTANCE),
+            )
+        assert backend.get_version() == before
+        assert probe.caption == "prior caption"
+        assert_probe_visible(backend)
+        assert_probe_visible(fixed)
+
+        with backend.transaction():
+            backend.get_instance(plain_child).set_keyed_property(
+                "extends", plain_parent, PropertyValue(plain_parent, PropertyType.CONCEPT_INSTANCE),
+            )
+        with backend.transaction():
+            backend.get_instance(empty).set_keyed_property(
+                "extends", run, PropertyValue(run, PropertyType.CONCEPT_INSTANCE),
+            )
+        with handle.transaction():
+            fresh = handle.create("EmptyProbe", title="created under the inherited head", duration_seconds=10)
+            fresh_id = instance_id(fresh)
+        with backend.transaction():
+            pending_record = backend.create_record("PendingProbe", {"caption": "created before the edge"})
+            backend.get_instance(pending_child).set_keyed_property(
+                "extends", run, PropertyValue(run, PropertyType.CONCEPT_INSTANCE),
+            )
+        published = backend.get_version()
+        late = backend.create_handle(HandleEnum.OVERLAY)
+        late_id = late.get_id()
+        with late.transaction():
+            late_record = late.create_record("LateOverlayProbe", {"caption": "created in the late overlay"})
+            late.get_instance(late_concept).set_keyed_property(
+                "extends", run, PropertyValue(run, PropertyType.CONCEPT_INSTANCE),
+            )
+        late_version = late.get_version()
+
+        def assert_controls(receiver):
+            assert receiver.concept_is_a(plain_child, plain_parent)
+            assert receiver.reading(plain_record, "summary").value.value == "ordinary value"
+            assert receiver.concept_is_a(empty, run)
+            assert receiver.reading(fresh_id, "duration_seconds").value.value == 10
+            assert receiver.concept_is_a(pending_child, run)
+            assert receiver.reading(pending_record, "caption").value.value == "created before the edge"
+            assert not receiver.concept_is_a(late_concept, run)
+            assert receiver.transaction_info() is None
+
+        def assert_late_overlay(receiver):
+            assert receiver.get_version() == late_version
+            assert _head(receiver) == head
+            assert receiver.concept_is_a(late_concept, run)
+            assert receiver.reading(late_record, "caption").value.value == "created in the late overlay"
+            assert receiver.transaction_info() is None
+
+        assert_probe_visible(backend)
+        assert_controls(backend)
+        assert_late_overlay(late)
+
+    def assert_recovered(storage):
+        backend = storage.get_handle("root")
+        assert backend.get_version() == published
+        assert_probe_visible(backend)
+        assert_probe_visible(backend.at(before))
+        assert_controls(backend)
+        assert_late_overlay(next(item for item in backend.iterator() if item.get_id() == late_id))
+
+    with catalog.open(database_id=identity, read_only=True) as reopened:
+        assert_recovered(reopened)
+    files, working_root = _displace_working_set(path, _root_journal(path, catalog, identity), publisher)
+    assert not tuple(files.glob(working_root))
+    with catalog.open(database_id=identity) as rebuilt:
+        assert_recovered(rebuilt)
+        assert tuple(files.glob(working_root))
