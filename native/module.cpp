@@ -1022,6 +1022,75 @@ PyObject *is_closed(PyObject *, PyObject *capsule) {
     }
 }
 
+// The engine's read index for this open database (ENG-48): whether it was
+// built in, whether it is on, and its counters.
+PyObject *read_index_statistics(PyObject *, PyObject *capsule) {
+    auto *owner = connection(capsule);
+    if (!owner) {
+        return nullptr;
+    }
+    try {
+        namespace r = gyldan::engine::read_index;
+        r::Statistics value;
+        bool on = false;
+        {
+            ReleasedGil released;
+            std::lock_guard held(owner->mutex);
+            if (!owner->storage) {
+                throw std::runtime_error("native storage is closed");
+            }
+            auto &index = owner->storage->read_index();
+            value = index.statistics();
+            on = index.state() == r::Switch::on;
+        }
+        const auto count = [](r::EventCount events) {
+            return static_cast<unsigned long long>(gyldan::base::NumberAccess::raw(events));
+        };
+        return Py_BuildValue(
+            "{sN,sN,sK,sK,sK,sK,sK,sK,sK,sK,sK,sK,sK,sK,sK}", "built",
+            PyBool_FromLong(r::read_index_build == r::Build::with_index), "enabled",
+            PyBool_FromLong(on), "hits", count(value.hits), "fetches", count(value.fetches),
+            "absorbed_changes", count(value.absorbed_changes), "restarts", count(value.restarts),
+            "value_drops", count(value.value_drops), "history_fetches",
+            count(value.history_fetches), "derived_hits", count(value.derived_hits),
+            "derived_computed", count(value.derived_computed), "bypass_switched_off",
+            count(value.bypass_switched_off), "bypass_no_stamp", count(value.bypass_no_stamp),
+            "bypass_older_stamp", count(value.bypass_older_stamp), "bypass_below_range",
+            count(value.bypass_below_range), "bypass_catching_up",
+            count(value.bypass_catching_up));
+    } catch (...) {
+        translate();
+        return nullptr;
+    }
+}
+
+PyObject *set_read_index(PyObject *, PyObject *arguments) {
+    PyObject *capsule = nullptr;
+    int enabled = 0;
+    if (!PyArg_ParseTuple(arguments, "Op", &capsule, &enabled)) {
+        return nullptr;
+    }
+    auto *owner = connection(capsule);
+    if (!owner) {
+        return nullptr;
+    }
+    try {
+        namespace r = gyldan::engine::read_index;
+        {
+            ReleasedGil released;
+            std::lock_guard held(owner->mutex);
+            if (!owner->storage) {
+                throw std::runtime_error("native storage is closed");
+            }
+            owner->storage->read_index().set(enabled ? r::Switch::on : r::Switch::off);
+        }
+        Py_RETURN_NONE;
+    } catch (...) {
+        translate();
+        return nullptr;
+    }
+}
+
 PyObject *close(PyObject *, PyObject *capsule) {
     auto *owner = connection(capsule);
     if (!owner) {
@@ -1172,6 +1241,9 @@ PyMethodDef methods[] = {
     {"database_id", database_id, METH_O, "Logical database UUID."},
     {"creation_warnings", creation_warnings, METH_O, "Warnings from this creation attempt."},
     {"is_closed", is_closed, METH_O, "Whether native storage is closed."},
+    {"read_index_statistics", read_index_statistics, METH_O,
+     "The engine read index's state and counters."},
+    {"set_read_index", set_read_index, METH_VARARGS, "Switch the engine read index on or off."},
     {"close", close, METH_O, "Stop logging and close native storage."},
     {"enable", enable, METH_VARARGS, "Enable default or directory-selected native logging."},
     {"disable", disable, METH_O, "Drain and join the logging worker."},

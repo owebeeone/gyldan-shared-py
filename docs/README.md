@@ -60,6 +60,45 @@ the `sync_folder` capability refusal. A final flush failure raises `OSError`
 with `published_database_id`. Check the catalog before retrying that error.
 See the [CLI reference](cli-reference.md) for the matching command options.
 
+## Read index
+
+Each open database keeps a read index in process memory. It remembers what
+reads of committed data found, so repeated reads and schema lookups do not go
+back to storage. It is on by default, needs no configuration, is never written
+to disk, and does not change what any read returns.
+
+```python
+from gyldan_shared import Catalog
+
+with Catalog("./data").open(name="library") as database:
+    before = database.read_index_statistics()
+    ...  # read through handles as usual
+    after = database.read_index_statistics()
+    print(after["hits"] - before["hits"], "reads served from the index")
+```
+
+`read_index_statistics()` returns a dictionary:
+
+| Entry | Meaning |
+| --- | --- |
+| `built` | Whether the engine was built with the index. |
+| `enabled` | Whether this database's index is on. |
+| `hits`, `fetches` | Values served from the index, and values read from storage and kept. |
+| `derived_hits`, `derived_computed` | Schema facts served, and computed and kept. |
+| `absorbed_changes` | Committed transactions the index has caught up on. |
+| `restarts` | Times a handle's index dropped what it held and started again. |
+| `value_drops` | Times a handle's index shed its kept values at its bound. |
+| `history_fetches` | Times a read fetched change lists to catch up. |
+| `bypass_switched_off`, `bypass_no_stamp`, `bypass_older_stamp`, `bypass_below_range`, `bypass_catching_up` | Reads that went to storage directly, by reason. |
+
+`set_read_index(False)` switches the index off for that open database and
+drops what it holds; `set_read_index(True)` switches it on again. Use it to
+measure or to rule the index out when diagnosing a problem. Reads with pending
+writes in an open transaction always go to storage for those writes.
+
+An engine built with the CMake option `GYLDAN_ENGINE_READ_INDEX=OFF` has no
+index: `built` and `enabled` are false and `set_read_index` has no effect.
+
 `Catalog.open` and `Catalog.create` return native sessions implementing
 `gyldan_core.StorageIf`. Wrap their Core Py handles in `gyldan.ObjectHandle` to
 define concepts, obtain generated Python classes, edit object attributes and

@@ -104,6 +104,32 @@ class NativeDatabaseSession(StorageIf):
         self._check()
         return self._extension.database_id(self._capsule)
 
+    def read_index_statistics(self) -> dict:
+        """The engine read index of this open database.
+
+        ``built`` says whether the engine was built with the index, and
+        ``enabled`` whether it is on. It is on by default. The other entries
+        are counters since this database was opened: ``hits`` and ``fetches``
+        for values served and read from storage, ``derived_hits`` and
+        ``derived_computed`` for schema facts, ``absorbed_changes``,
+        ``restarts``, ``value_drops``, ``history_fetches``, and one
+        ``bypass_*`` counter for each reason a read went to storage directly.
+        """
+        self._check()
+        return self._extension.read_index_statistics(self._capsule)
+
+    def set_read_index(self, enabled: bool) -> None:
+        """Switch this open database's read index on or off.
+
+        The index is on by default and never changes what a read returns.
+        Switching it off drops everything it holds; this is for measurement
+        and diagnosis.
+        """
+        if type(enabled) is not bool:
+            raise TypeError("enabled must be bool")
+        self._check()
+        self._extension.set_read_index(self._capsule, enabled)
+
     @property
     def creation_warnings(self) -> tuple[CreationWarning, ...]:
         """Diagnostics from this successful creation; empty on open."""
