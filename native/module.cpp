@@ -581,7 +581,7 @@ template <class Value> class NativePayload final : public NativeResource {
 };
 
 struct Connection {
-    std::shared_ptr<s::Storage> storage;
+    std::unique_ptr<s::Storage> storage;
     ControlOwner control;
     std::string database;
     const std::vector<s::CreationWarning> creation_warnings;
@@ -603,7 +603,7 @@ struct Connection {
     }
 
     void close() {
-        std::shared_ptr<s::Storage> retiring_storage;
+        std::unique_ptr<s::Storage> retiring_storage;
         std::vector<std::weak_ptr<NativeResource>> retiring_resources;
         {
             std::lock_guard held(mutex);
@@ -611,6 +611,7 @@ struct Connection {
             retiring_storage = std::move(storage);
             retiring_resources.swap(resources);
         }
+        retiring_storage.reset();
         // Releasing a migration runner may call Python finalizers. Existing
         // payload operations see closed storage before this teardown begins.
         for (const auto &resource : retiring_resources) {
@@ -678,11 +679,19 @@ PyObject *open_database(PyObject *, PyObject *args) {
     const char *level = nullptr;
     const char *directory = nullptr;
     int read_only = 0;
-    if (!PyArg_ParseTuple(args, "szzzpzz", &path, &database_id, &name, &journal, &read_only, &level,
-                          &directory)) {
+    int in_callback = 0;
+    if (!PyArg_ParseTuple(args, "szzzpzzp", &path, &database_id, &name, &journal, &read_only, &level,
+                          &directory, &in_callback)) {
         return nullptr;
     }
     try {
+        std::optional<gyldan::core::MigrationCallbackScope> callback;
+        if (in_callback) {
+            callback.emplace();
+        }
+        if (!read_only) {
+            gyldan::core::require_outside_migration_callback();
+        }
         std::unique_ptr<Connection> result;
         {
             ReleasedGil released;

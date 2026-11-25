@@ -13,6 +13,7 @@ from gyldan_core import (
     PropertyDescriptor, PropertyKey, PropertyReading, PropertyType, PropertyValue,
     QueryCursor, QueryKey, QueryMetadata, QueryView, Version,
 )
+from gyldan_core.migrations import in_migration_callback, reject_migration_reentry
 from gyldan_core.values import _text, _uuid
 
 from .model import NativeHandle
@@ -182,7 +183,7 @@ class CoreHandle(NativeHandle, Handle):
     def _core(self, operation, *arguments):
         self._database._check()
         return self._database._extension.core_call(
-            self._database._capsule, self._capsule, operation, arguments,
+            self._database._capsule, self._capsule, operation, arguments, in_migration_callback(),
         )
 
     def _wrap(self, capsule):
@@ -242,6 +243,7 @@ class CoreHandle(NativeHandle, Handle):
         return _version(self._core("get_version"))
 
     def set_migration_runner(self, runner):
+        reject_migration_reentry()
         from ._migration import NativeMigrationRunner
 
         bridge = None if runner is None else NativeMigrationRunner(self._database._extension, runner)
@@ -261,17 +263,21 @@ class CoreHandle(NativeHandle, Handle):
         return migration_assessment(self._core("check_migrations", prepared._capsule, sink))
 
     def close(self):
+        reject_migration_reentry()
         self._core("close_handle")
 
     def start_transaction(self):
+        reject_migration_reentry()
         self._core("begin")
         return self
 
     def commit(self):
+        reject_migration_reentry()
         self.last_commit = self._core("commit")
         return self.last_commit
 
     def rollback(self):
+        reject_migration_reentry()
         self._core("rollback")
 
     def at(self, version):
@@ -419,6 +425,7 @@ class CoreHandle(NativeHandle, Handle):
         self.set_keyed_store_property(property_name, None, value)
 
     def set_keyed_store_property(self, property_name, key, value):
+        reject_migration_reentry()
         _text(property_name)
         self._core("set_store", property_name, _key(key), _value(value))
 
@@ -439,6 +446,7 @@ class CoreHandle(NativeHandle, Handle):
         return iter(result)
 
     def create_handle(self, mode, *, parents=()):
+        reject_migration_reentry()
         if not isinstance(mode, HandleEnum):
             raise NotAcceptable("invalid_mode")
         if not isinstance(parents, (tuple, list)) or any(not isinstance(p, CoreHandle) for p in parents):
@@ -459,6 +467,7 @@ class CoreHandle(NativeHandle, Handle):
         return self.merge_to_parent(AllKeysEnum.ALL, parent=parent)
 
     def merge_to_parent(self, keys, *, parent=None):
+        reject_migration_reentry()
         if keys is AllKeysEnum.ALL:
             selection = None
         elif isinstance(keys, (set, frozenset)):
@@ -643,6 +652,7 @@ class NativeInstance(ConceptInstance):
         return tuple(sorted(QueryKey(key) for key in rows if key is not None))
 
     def _writable(self):
+        reject_migration_reentry()
         self._handle._database._check()
         if self._history is not None:
             raise NotAllowed("fixed")
@@ -688,12 +698,14 @@ class NativeBuilder(ConceptBuilder):
         self.set_keyed_property(property_name, None, value)
 
     def set_keyed_property(self, property_name, property_instance_id, value):
+        reject_migration_reentry()
         self._check()
         _text(property_name)
         key = QueryKey(property_instance_id)
         self._values[property_name, key] = _value(value)
 
     def build(self):
+        reject_migration_reentry()
         self._check()
         _text(self._name)
         result = self._handle._core("create_instance", self._concept, self._name, [

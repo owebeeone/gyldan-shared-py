@@ -1,14 +1,25 @@
 """Exercise the Shared CPython runner and streamed report boundary."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from hashlib import sha256
+from threading import Event
 from uuid import uuid4
 
 import pytest
-from gyldan_core import NotAllowed, PropertyDescriptor, PropertyType, PropertyValue, QueryKey
+from gyldan import ObjectHandle, concept
+from gyldan.migrations import (
+    PythonMigrationRunner, check_migrations, configure_runner, prepare_schema_change,
+)
+from gyldan_core import (
+    HandleEnum, NotAllowed, PropertyDescriptor, PropertyType, PropertyValue, QueryKey,
+)
 from gyldan_core.migrations import (
     MigrationMode, MigrationOutcome, MigrationProposal, PythonMigrationScript, canonical_json,
 )
+from gyldan_shared import Catalog
+from gyldan_testing import MemoryCatalog
 
 
 def test_preflight_owns_the_runner_and_seals_detached_records(storage_factory):
@@ -135,3 +146,135 @@ def test_preflight_owns_the_runner_and_seals_detached_records(storage_factory):
     assert error.value is cancellation
     assert not handle.in_transaction()
     assert handle.get_version() == committed
+
+
+def test_shared_mutations_refuse_reference_reports_and_authoring_callbacks(native_catalog):
+    root, identity, _, _ = native_catalog
+    catalog = Catalog(root)
+
+    def text(value):
+        return PropertyValue(value, PropertyType.STRING)
+
+    with catalog.open(database_id=identity) as database:
+        main = database.get_handle()
+        with main.transaction():
+            subject = main.define_concept("BridgeRecord", {
+                "title": "string",
+                "slots": {"property_type": "string", "shape": "map"},
+            })
+            record_id = main.create_record("BridgeRecord", {"title": "original"})
+        writer = main.create_handle(HandleEnum.OVERLAY)
+        writer.start_transaction()
+        existing = writer.get_instance(record_id)
+        existing.set_property("title", text("legitimate"))
+        builder = writer.get_instance(subject).get_concept_builder("")
+        builder.set_property("title", text("draft"))
+        builder.set_keyed_property("slots", True, text("prior"))
+
+        def assert_mutations_refused():
+            for operation in (
+                writer.start_transaction,
+                lambda: existing.set_property("title", text("injected")),
+                writer.commit,
+                writer.rollback,
+                lambda: builder.set_property("title", text("injected")),
+                lambda: builder.set_keyed_property("slots", True, text("prior")),
+                lambda: builder.set_keyed_property("slots", True, text("injected")),
+                builder.build,
+                lambda: catalog.open(database_id=identity),
+                # Direct dispatch separately exercises the native scope seam.
+                lambda: writer._core("set", record_id, "title", None, ("string", "native")),
+            ):
+                with pytest.raises(NotAllowed, match="migration_transaction_control"):
+                    operation()
+            assert existing.get_property("title") == text("legitimate")
+
+        class Resolver:
+            def environment_digest(self):
+                assert_mutations_refused()
+                return "0" * 64
+
+        @concept(name="ReferenceBridgeRecord")
+        class ReferenceSource:
+            title: str
+
+        @concept(name="ReferenceBridgeRecord")
+        class ReferenceTarget:
+            title: str
+            added: str
+
+        with closing(MemoryCatalog().create("reference-bridge")) as reference:
+            objects = ObjectHandle(reference.get_handle("root"))
+            with objects.transaction():
+                objects.define(ReferenceSource)
+            with objects.transaction():
+                objects.create("ReferenceBridgeRecord", title="reference")
+            configure_runner(objects, PythonMigrationRunner(resolver=Resolver()))
+            prepared = prepare_schema_change(objects, {
+                "definition": ReferenceTarget,
+                "migrator": {
+                    "source": "class Converter:\n    def migrator(self, old, new):\n        pass\n",
+                    "class_name": "Converter",
+                },
+            })
+
+            def report(_):
+                assert_mutations_refused()
+                return True
+
+            assert check_migrations(prepared, report=report).eligible
+            native_prepared = main.prepare_schema_change(MigrationProposal(
+                subject, "native_builder_trial", (main.schema(subject)[subject],),
+            ))
+            assert main.check_migrations(native_prepared, report).eligible
+
+        built = builder.build()
+        writer.commit()
+        assert writer.get_instance(record_id).get_property("title") == text("legitimate")
+        completed = writer.get_instance(built)
+        assert completed.get_property("title") == text("draft")
+        assert completed.get_keyed_property("slots", True) == text("prior")
+
+
+def test_close_abandons_a_writer_while_a_report_is_parked(native_catalog):
+    root, identity, _, _ = native_catalog
+    catalog = Catalog(root)
+    with (catalog.open(database_id=identity) as scanning,
+          catalog.open(database_id=identity) as independent):
+        main = scanning.get_handle()
+        with main.transaction():
+            subject = main.define_concept("CloseTrial", {"title": "string"})
+            record = main.create_record("CloseTrial", {"title": "committed"})
+        overlay = main.create_handle(HandleEnum.OVERLAY)
+        overlay_id = overlay.get_id()
+        competitor = next(
+            handle for handle in independent.get_handle().iterator() if handle.get_id() == overlay_id
+        )
+        overlay.start_transaction()
+        overlay.set(record, "title", "abandoned")
+        prepared = main.prepare_schema_change(MigrationProposal(
+            subject, "parked_report", (main.schema(subject)[subject],),
+        ))
+        entered, resume = Event(), Event()
+
+        def report(_):
+            entered.set()
+            assert resume.wait(15)
+            return True
+
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            result = worker.submit(main.check_migrations, prepared, report)
+            try:
+                assert entered.wait(15)
+                scanning.close()
+                assert scanning.is_closed()
+                assert not result.done()
+                competitor.start_transaction()
+                try:
+                    assert competitor.record(record)["properties"]["title"] == "committed"
+                finally:
+                    competitor.rollback()
+            finally:
+                resume.set()
+            with pytest.raises(NotAllowed, match="closed_handle"):
+                result.result(timeout=15)

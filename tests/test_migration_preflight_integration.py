@@ -3,9 +3,15 @@
 from dataclasses import replace
 from uuid import uuid4
 
-from gyldan import ObjectHandle, concept, concept_property, instance_id
+import pytest
 from gyldan.migrations import check_migrations, configure_runner, prepare_schema_change
-from gyldan_core import HandleEnum, PropertyDescriptor, PropertyType, PropertyValue
+from gyldan_core import (
+    HandleEnum,
+    NotAllowed,
+    PropertyDescriptor,
+    PropertyType,
+    PropertyValue,
+)
 from gyldan_core.migrations import (
     MigrationOutcome,
     MigrationProposal,
@@ -13,6 +19,8 @@ from gyldan_core.migrations import (
 )
 from gyldan_core.validation import value
 from gyldan_shared import Catalog
+
+from gyldan import ObjectHandle, concept, concept_property, instance_id
 
 
 @concept(name="MigrationRun")
@@ -187,3 +195,68 @@ def test_assessing_a_default_does_not_materialize_it(native_catalog):
         assert not backend.in_transaction()
         assert handle.get_version() == before
         assert not hasattr(handle.get(record_id), "execution_mode")
+
+
+def test_preflight_does_not_recover_an_unopened_shared_overlay(native_catalog):
+    root, identity, _, _ = native_catalog
+    catalog = Catalog(root)
+    with catalog.open(database_id=identity) as session:
+        publisher = ObjectHandle(session.get_handle("root"))
+        record = _create(
+            publisher, OldTask, "MigrationTask", title="Estimate", estimate_hours=4
+        )
+        record_id = instance_id(record)
+        child = publisher.create_handle(HandleEnum.OVERLAY)
+        with child.transaction():
+            child.get(record_id).estimate_hours = -2
+        child_id = child.get_version().layers[0].handle_uuid
+
+    files = root / ".gyldan"
+    stem = f"alpha.u{child_id.replace('-', '')}"
+    journal = files / f"{stem}.jrnl"
+    assert tuple(files.glob(f"{stem}.w*.root.gyldan"))
+    journal_before = journal.read_bytes()
+    working_before = {
+        path.name: (path.stat().st_size, path.stat().st_mtime_ns)
+        for path in files.glob(f"{stem}.w*.gyldan")
+    }
+    proposal = {"name": "tighten_estimate", "definition": TightenedTask}
+
+    with catalog.open(database_id=identity) as session:
+        backend = session.get_handle("root")
+        publisher = ObjectHandle(backend)
+        prepared = prepare_schema_change(publisher, proposal)
+        assert child_id in dict(prepared.versions)
+        report = check_migrations(prepared)
+        assert report.complete and report.eligible
+        assert not backend.in_transaction()
+        assert journal.read_bytes() == journal_before
+        assert {
+            path.name: (path.stat().st_size, path.stat().st_mtime_ns)
+            for path in files.glob(f"{stem}.w*.gyldan")
+        } == working_before
+
+    # Take the derived working set out of the catalog. Discovery can find
+    # renamed files by their headers, so keep the originals outside .gyldan.
+    held = root / "held-working-set"
+    held.mkdir()
+    for filename in working_before:
+        (files / filename).rename(held / filename)
+    with catalog.open(database_id=identity) as session:
+        backend = session.get_handle("root")
+        publisher = ObjectHandle(backend)
+        assert not tuple(files.glob(f"{stem}.w*.gyldan"))
+        with pytest.raises(NotAllowed) as refusal:
+            prepare_schema_change(publisher, proposal)
+        assert refusal.value.reason == "migration_scan_incomplete"
+        assert not backend.in_transaction()
+        assert not tuple(files.glob(f"{stem}.w*.gyldan"))
+        assert journal.read_bytes() == journal_before
+
+        reopened_child = next(
+            handle
+            for handle in backend.iterator()
+            if handle.get_version().layers[0].handle_uuid == child_id
+        )
+        assert ObjectHandle(reopened_child).get(record_id).estimate_hours == -2
+        assert tuple(files.glob(f"{stem}.w*.root.gyldan"))

@@ -5,6 +5,8 @@ script and CLI helpers. The C++ Engine owns validation, storage and history.
 """
 from contextlib import contextmanager
 
+from gyldan_core.migrations import in_migration_callback, reject_migration_reentry
+
 
 class NativeHandle:
     def __init__(self, database, capsule):
@@ -14,7 +16,9 @@ class NativeHandle:
 
     def _call(self, operation, *arguments):
         db = self._database
-        return db._extension.model_call(db._capsule, self._capsule, operation, arguments)
+        return db._extension.model_call(
+            db._capsule, self._capsule, operation, arguments, in_migration_callback(),
+        )
 
     @property
     def version(self):
@@ -41,13 +45,16 @@ class NativeHandle:
             number = self.previous_change(number)
 
     def start_transaction(self):
+        reject_migration_reentry()
         self._call("begin")
 
     def commit(self):
+        reject_migration_reentry()
         self.last_commit = self._call("commit")
         return self.last_commit
 
     def rollback(self):
+        reject_migration_reentry()
         self._call("rollback")
 
     @contextmanager
@@ -68,14 +75,17 @@ class NativeHandle:
         return self._call("find_concept", name)
 
     def create_record(self, concept, values=None):
+        reject_migration_reentry()
         return self._call("create", self.concept_id(concept), "",
                           [(name, None, value) for name, value in (values or {}).items()])
 
     def set(self, instance, property_name, value, *, key=None):
+        reject_migration_reentry()
         self._call("set", instance, property_name, key, value)
 
     def remove(self, instance, property_name, *, key=None):
         """Remove a property value; this does not delete the instance."""
+        reject_migration_reentry()
         self._call("remove", instance, property_name, key)
 
     def define_concept(self, name, properties=None, *, extends=()):
@@ -85,6 +95,7 @@ class NativeHandle:
         required, default, shape, target_concept, element_type or value_type.
         target_concept names a concept visible to this handle.
         """
+        reject_migration_reentry()
         identity = self._call("create", self.concept_id("concept"), name, [])
         for parent in extends:
             parent_id = self.concept_id(parent)

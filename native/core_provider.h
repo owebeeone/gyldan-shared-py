@@ -597,7 +597,8 @@ c::Handle core_history_source(const c::Handle &receiver, const std::optional<c::
 PyObject *core_get_handle(PyObject *, PyObject *arguments) {
     PyObject *database = nullptr;
     PyObject *label = nullptr;
-    if (!PyArg_ParseTuple(arguments, "OO", &database, &label)) {
+    int in_callback = 0;
+    if (!PyArg_ParseTuple(arguments, "OOp", &database, &label, &in_callback)) {
         return nullptr;
     }
     auto *owner = connection(database);
@@ -605,6 +606,10 @@ PyObject *core_get_handle(PyObject *, PyObject *arguments) {
         return nullptr;
     }
     try {
+        std::optional<c::MigrationCallbackScope> callback;
+        if (in_callback) {
+            callback.emplace();
+        }
         const auto name = model_text(label);
         return wrap_handle(
             *owner, model_run(*owner, [&] { return owner->storage->get_handle(name); }), database);
@@ -633,8 +638,9 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
     PyObject *capsule = nullptr;
     PyObject *args = nullptr;
     const char *operation = nullptr;
-    if (!PyArg_ParseTuple(arguments, "OOsO!", &database, &capsule, &operation, &PyTuple_Type,
-                          &args)) {
+    int in_callback = 0;
+    if (!PyArg_ParseTuple(arguments, "OOsO!p", &database, &capsule, &operation, &PyTuple_Type,
+                          &args, &in_callback)) {
         return nullptr;
     }
     auto *owner = connection(database);
@@ -642,6 +648,10 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
         return nullptr;
     }
     try {
+        std::optional<c::MigrationCallbackScope> callback;
+        if (in_callback) {
+            callback.emplace();
+        }
         const std::string_view op(operation);
         if (core_mutates_handle(op)) {
             c::require_outside_migration_callback();
@@ -705,13 +715,15 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
             const auto &prepared =
                 bound_migration<c::PreparedMigration>(*owner, item(0), prepared_migration_tag);
             auto *report = item(1);
-            c::MigrationReportSink sink;
-            if (report != Py_None) {
-                if (!PyCallable_Check(report)) {
-                    throw c::ValueError(c::ValueFault::invalid_migration);
-                }
-                sink = [report](const auto &row) { return deliver_migration_report(report, row); };
+            if (report != Py_None && !PyCallable_Check(report)) {
+                throw c::ValueError(c::ValueFault::invalid_migration);
             }
+            const c::MigrationReportSink sink = [owner, report](const auto &row) {
+                require_open_connection(*owner);
+                const auto keep_going = report == Py_None || deliver_migration_report(report, row);
+                require_open_connection(*owner);
+                return keep_going;
+            };
             const auto assessment = model_run_migration(
                 *owner, [&] { return std::pair(handle(), prepared.payload->get()); },
                 [&](const auto &input) { return input.first.check_migrations(input.second, sink); });

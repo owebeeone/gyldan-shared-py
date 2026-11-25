@@ -291,11 +291,18 @@ auto model_run_migration(Connection &owner, Capture capture, Operation operation
         if (!owner.storage) {
             throw c::StateError(c::StateFault::closed_handle);
         }
-        return std::pair(owner.storage, capture());
+        return capture();
     }();
-    // The captured handles and issuer state outlive a concurrent close. Python
-    // can read this connection or another one without either connection lock.
-    return operation(pinned.second);
+    // Only the handle and capture pins outlive close. The connection can
+    // destroy Storage and abandon its writers while a callback is parked.
+    return operation(pinned);
+}
+
+void require_open_connection(Connection &owner) {
+    std::lock_guard held(owner.mutex);
+    if (!owner.storage) {
+        throw c::StateError(c::StateFault::closed_handle);
+    }
 }
 
 PyObject *migration_prepared(Connection &owner, const c::PreparedMigration &prepared,
@@ -405,6 +412,11 @@ MigrationPyObject migration_get_exception() {
         {"migration_cycle", Value::migration_cycle},
         {"migration_conflict", Value::migration_conflict},
         {"migration_dependency_missing", Value::migration_dependency_missing},
+        {"value_too_large", Value::value_too_large},
+        {"validator_failed", Value::validator_failed},
+        {"wrong_reference_target", Value::wrong_reference_target},
+        {"wrong_key_kind", Value::wrong_key_kind},
+        {"wrong_value_kind", Value::wrong_value_kind},
     };
     for (const auto &[text, fault] : value_faults) {
         if (text == name) {

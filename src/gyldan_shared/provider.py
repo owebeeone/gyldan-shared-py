@@ -10,6 +10,7 @@ from gyldan_core import (
     DatabaseIdentity, LoggingControl, NotAllowed, StorageIf,
     TransactionOutcome, TransactionStatus,
 )
+from gyldan_core.migrations import in_migration_callback, reject_migration_reentry
 from gyldan_core.values import _text, _uuid
 
 from . import _logging
@@ -95,7 +96,9 @@ class NativeDatabaseSession(StorageIf):
 
     def _core(self, operation, *arguments):
         self._check()
-        return self._extension.core_call(self._capsule, None, operation, arguments)
+        return self._extension.core_call(
+            self._capsule, None, operation, arguments, in_migration_callback(),
+        )
 
     def database_id(self):
         self._check()
@@ -121,7 +124,7 @@ class NativeDatabaseSession(StorageIf):
         from .core_provider import CoreHandle
         self._check()
         _text(name, nonempty=True)
-        capsule = self._extension.core_get_handle(self._capsule, name)
+        capsule = self._extension.core_get_handle(self._capsule, name, in_migration_callback())
         if name not in self._handles:
             self._handles[name] = CoreHandle(self, capsule)
         return self._handles[name]
@@ -135,8 +138,6 @@ class NativeDatabaseSession(StorageIf):
         return self._extension.is_closed(self._capsule)
 
     def close(self):
-        from gyldan_core.migrations import reject_migration_reentry
-
         reject_migration_reentry()
         if self._pid != os.getpid():
             raise NotAllowed("forked")
@@ -186,8 +187,10 @@ def open_database(path, *, database_id=None, name=None, root_journal=None,
         raise ValueError("database path must be a nonempty text path without NUL")
     if type(read_only) is not bool:
         raise TypeError("read_only must be bool")
+    if not read_only:
+        reject_migration_reentry()
     capsule = extension.open_database(path, database_id, name, root_journal,
-                                      bool(read_only), level, directory)
+                                      read_only, level, directory, in_migration_callback())
     try:
         database = NativeDatabaseSession(extension, capsule)
         if level is not None:
@@ -202,7 +205,6 @@ def create_database(path, name, *, log_level=None, log_directory=None, segment_s
                     directory_durability="required"):
     """Create with required directory sync or explicitly allow best effort on local ReFS."""
     from gyldan_core import validate_database_name
-    from gyldan_core.migrations import reject_migration_reentry
 
     reject_migration_reentry()
     validate_database_name(name)

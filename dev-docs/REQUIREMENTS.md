@@ -51,5 +51,8 @@
 15. Expose Engine's detached migration preparation and assessment through Core
     Py. Retain provider-issued capture state and stream typed report rows. Run
     Python callbacks with the GIL held and connection locks released. Preserve
-    caller report exceptions and cancellation. Block reentrant provider
-    mutations and expire the converter's detached record views when it returns.
+    caller report exceptions and cancellation. Refuse reentrant provider
+    mutations, including buffered builder edits and calls from another
+    provider's Python callback. Expire detached record views when the
+    invocation returns. Session close abandons pending writers even when an
+    assessment callback is still running.

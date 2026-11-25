@@ -222,8 +222,9 @@ PyObject *model_call(PyObject *, PyObject *args) {
     PyObject *capsule = nullptr;
     PyObject *arguments = nullptr;
     const char *operation = nullptr;
-    if (!PyArg_ParseTuple(args, "OOsO!", &database, &capsule, &operation, &PyTuple_Type,
-                          &arguments)) {
+    int in_callback = 0;
+    if (!PyArg_ParseTuple(args, "OOsO!p", &database, &capsule, &operation, &PyTuple_Type,
+                          &arguments, &in_callback)) {
         return nullptr;
     }
     auto *owner = connection(database);
@@ -237,6 +238,10 @@ PyObject *model_call(PyObject *, PyObject *args) {
     }
     const auto handle = [&]() -> c::Handle & { return bound->payload->get(); };
     try {
+        std::optional<c::MigrationCallbackScope> callback;
+        if (in_callback) {
+            callback.emplace();
+        }
         const auto item = [&](Py_ssize_t index) {
             if (index >= PyTuple_Size(arguments)) {
                 throw std::invalid_argument("missing model argument");
