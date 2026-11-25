@@ -4,7 +4,7 @@ import json
 from dataclasses import replace
 
 import pytest
-from gyldan import ObjectHandle, instance_id
+from gyldan import ObjectHandle, concept, concept_property, instance_id
 from gyldan.migrations import (
     PythonMigrationRunner,
     check_migrations,
@@ -12,7 +12,9 @@ from gyldan.migrations import (
     prepare_schema_change,
     stage_schema_change,
 )
-from gyldan_core import HandleEnum, NotAcceptable, NotThere, PropertyKey
+from gyldan_core import (
+    HandleEnum, NotAcceptable, NotThere, PropertyKey, PropertyType, PropertyValue, SchemaChanged,
+)
 from gyldan_shared import Catalog
 
 from test_migration_live_binding import _displace_working_set, _root_journal
@@ -27,11 +29,25 @@ class MergeSplitDuration:
 """
 
 
-def _approve_split(handle, backend, subject):
+@concept(name="MigrationRun")
+class OptionalTotal:
+    title: str
+    total: int = concept_property(required=False)
+
+
+CONDITIONAL_SOURCE = """\
+class OptionalConverter:
+    def migrator(self, old, new):
+        if old.duration_seconds > 0:
+            new.total = old.duration_seconds
+"""
+
+
+def _approve_merge(handle, backend, subject, definition, class_name, source, outputs):
     draft = prepare_schema_change(handle, {
-        "name": "merge_split",
-        "definition": SplitRun,
-        "migrator": {"source": SOURCE, "class_name": "MergeSplitDuration"},
+        "name": "merge_duration",
+        "definition": definition,
+        "migrator": {"source": source, "class_name": class_name},
     })
     old_graph = backend.schema(subject)[subject]
     prepared = prepare_schema_change(handle, replace(
@@ -39,17 +55,24 @@ def _approve_split(handle, backend, subject):
         input_definitions=tuple(prop.identity for prop in old_graph.properties if prop.name == "duration_seconds"),
         output_definitions=tuple(
             prop.identity for prop in draft.proposal.target_graph[0].properties
-            if prop.name in {"whole_minutes", "remaining_seconds"}
+            if prop.name in outputs
         ),
     ))
     assert len(prepared.proposal.input_definitions) == 1
-    assert len(prepared.proposal.output_definitions) == 2
+    assert len(prepared.proposal.output_definitions) == len(outputs)
     report = check_migrations(prepared)
     assert report.complete and report.eligible and report.token is not None
     with handle.transaction() as transaction:
         stage_schema_change(transaction, prepared, report.token)
     head = _head(backend)
     return head, backend.get_instance(head).get_property("target_schema").value
+
+
+def _approve_split(handle, backend, subject):
+    return _approve_merge(
+        handle, backend, subject, SplitRun, "MergeSplitDuration", SOURCE,
+        {"whole_minutes", "remaining_seconds"},
+    )
 
 
 def test_cow_merge_maps_an_older_source_only_into_its_receiving_parent(native_catalog):
@@ -182,6 +205,190 @@ def test_cow_merge_maps_an_older_source_only_into_its_receiving_parent(native_ca
     with catalog.open(database_id=identity, read_only=True) as reopened:
         assert_recovered(reopened)
     files, working_root = _displace_working_set(path, _root_journal(path, catalog, identity), receiver_id)
+    assert not tuple(files.glob(working_root))
+    with catalog.open(database_id=identity) as rebuilt:
+        assert_recovered(rebuilt)
+        assert tuple(files.glob(working_root))
+
+
+def test_merge_accepts_compatible_schema_tails_and_refuses_an_overlay_collision(native_catalog):
+    path, identity, _, _ = native_catalog
+    catalog = Catalog(path)
+
+    def add_fields(handle, **defaults):
+        with handle.transaction():
+            definition = handle.get_concept("MigrationRun")
+            for field, default in defaults.items():
+                definition.define_property(field, PropertyType.STRING, False, PropertyValue(default, PropertyType.STRING))
+
+    with catalog.open(database_id=identity) as storage:
+        root, objects, _, (original,) = _run_records(storage, 125)
+        record = instance_id(original)
+        subject = root.get_concept("MigrationRun").get_instance_id()
+        head, target = _approve_split(objects, root, subject)
+        with objects.transaction():
+            assert original.whole_minutes == 2
+        receipt = _receipt(root, record, target)
+        receipt_row = root.record(receipt)
+
+        child = root.create_handle(HandleEnum.COW)
+        add_fields(child, team="unassigned", draft_only="unselected")
+        child_version = child.get_version()
+        before = root.get_version()
+        select_team = {PropertyKey(subject, "properties", "team")}
+        assert child.merge_to_parent(select_team) == before.layers[0].change_number + 1
+        assert child.get_version() == child_version
+        assert original.team == "unassigned" and not hasattr(original, "draft_only")
+        assert _head(root) == head and _receipt(root, record, target) == receipt
+
+        child = root.create_handle(HandleEnum.COW)
+        add_fields(child, region="global")
+        child_version = child.get_version()
+        before = root.get_version()
+        assert child.merge() == before.layers[0].change_number + 1
+        assert child.get_version() == child_version and original.region == "global"
+        assert _head(root) == head and root.record(receipt) == receipt_row
+
+        source = root.create_handle(HandleEnum.COW)
+        add_fields(source, channel="default", companion="safe if merged alone")
+        overlay = root.create_handle(HandleEnum.OVERLAY)
+        with overlay.transaction():
+            derived = overlay.define_concept("ChannelRun", {"channel": "number"}, extends=("MigrationRun",))
+        before, overlay_version, source_version = root.get_version(), overlay.get_version(), source.get_version()
+        existing = overlay.schema(derived)[derived]
+        with pytest.raises((NotAcceptable, SchemaChanged)) as refusal:
+            source.merge_to_parent({
+                PropertyKey(subject, "properties", "channel"),
+                PropertyKey(subject, "properties", "companion"),
+            })
+        assert refusal.value.reason in {"migration_conflict", "schema_changed"}
+        assert root.get_version() == before and source.get_version() == source_version
+        assert overlay.get_version() == overlay_version and overlay.schema(derived)[derived] == existing
+        assert not {"channel", "companion"} & root.get_concept("MigrationRun").get_own_property_definitions().keys()
+        assert root.record(receipt) == receipt_row and root.transaction_info() is None
+
+    with catalog.open(database_id=identity, read_only=True) as reopened:
+        root = reopened.get_handle("root")
+        recovered = ObjectHandle(root).get(record)
+        assert (recovered.team, recovered.region, recovered.whole_minutes) == ("unassigned", "global", 2)
+        assert _head(root) == head and root.record(receipt) == receipt_row
+        assert root.get_version() == before
+        assert not {"draft_only", "channel", "companion"} & root.get_concept("MigrationRun").get_own_property_definitions().keys()
+
+
+def test_merge_with_no_authorized_output_preserves_receiving_receipt(native_catalog):
+    path, identity, _, _ = native_catalog
+    with Catalog(path).open(database_id=identity) as storage:
+        root, objects, _, (original,) = _run_records(storage, 125)
+        record = instance_id(original)
+        subject = root.get_concept("MigrationRun").get_instance_id()
+        child = root.create_handle(HandleEnum.COW)
+        child_objects = ObjectHandle(child)
+        with child_objects.transaction():
+            child_objects.get(record).duration_seconds = 0
+        child_version = child.get_version()
+        _, target = _approve_merge(
+            objects, root, subject, OptionalTotal, "OptionalConverter", CONDITIONAL_SOURCE, {"total"},
+        )
+        with objects.transaction():
+            assert original.total == 125
+        before = root.get_version()
+        receipt = _receipt(root, record, target)
+        payload = root.record(receipt)
+
+        assert child.merge_to_parent({PropertyKey(record, "duration_seconds", None)}) == before.layers[0].change_number
+        assert root.get_version() == before and child.get_version() == child_version
+        assert original.total == 125 and child_objects.get(record).duration_seconds == 0
+        assert _receipt(root, record, target) == receipt and root.record(receipt) == payload
+        with pytest.raises(NotThere):
+            _receipt(child, record, target)
+        assert root.transaction_info() is child.transaction_info() is None
+
+
+def test_same_edge_merge_uses_lazy_overlay_outputs_and_owned_legacy_input(native_catalog):
+    path, identity, _, _ = native_catalog
+    catalog = Catalog(path)
+
+    def output(handle, record):
+        return tuple(handle.reading(record, field).value.value for field in ("whole_minutes", "remaining_seconds"))
+
+    with catalog.open(database_id=identity) as storage:
+        root, objects, _, (original,) = _run_records(storage, 125)
+        original_id = instance_id(original)
+        subject = root.get_concept("MigrationRun").get_instance_id()
+        named = root.create_handle(HandleEnum.OVERLAY)
+        whole = root.create_handle(HandleEnum.OVERLAY)
+        named_objects, whole_objects = ObjectHandle(named), ObjectHandle(whole)
+        with named_objects.transaction():
+            newborn = instance_id(named_objects.create("MigrationRun", duration_seconds=421))
+        with whole_objects.transaction():
+            whole_objects.get(original_id).duration_seconds = 365
+        named_id, whole_id = named.get_id(), whole.get_id()
+        old_named, old_whole = named.get_version(), whole.get_version()
+        head, target = _approve_split(objects, root, subject)
+        transition = root.get_instance(head)
+        overlay_targets = [
+            root.get_instance(transition.get_keyed_property("bindings", source_id).value)
+            .get_property("target_schema").value
+            for source_id in (named_id, whole_id)
+        ]
+
+        def assert_sources_are_lazy(named, whole):
+            for source, capture, record, epoch in (
+                (named, old_named, newborn, overlay_targets[0]),
+                (whole, old_whole, original_id, overlay_targets[1]),
+            ):
+                assert source.get_version().layers[0] == capture.layers[0]
+                assert source.transaction_info() is None
+                with pytest.raises(NotThere):
+                    _receipt(source, record, epoch)
+
+        assert output(named.snapshot(committed=True), newborn) == (7, 1)
+        assert output(whole.snapshot(committed=True), original_id) == (6, 5)
+        assert_sources_are_lazy(named, whole)
+        with pytest.raises(NotThere):
+            root.get_instance(newborn)
+
+        before = root.get_version()
+        assert named.merge_to_parent({PropertyKey(newborn, "title", None)}) == before.layers[0].change_number
+        assert root.get_version() == before
+        with pytest.raises(NotThere):
+            root.get_instance(newborn)
+        assert named.merge_to_parent({
+            PropertyKey(newborn, "whole_minutes", None),
+            PropertyKey(newborn, "remaining_seconds", None),
+        }) == before.layers[0].change_number + 1
+        assert output(root, newborn) == (7, 1)
+        assert root.reading(newborn, "title").value is None
+
+        before = root.get_version()
+        assert whole.merge() == before.layers[0].change_number + 1
+        assert output(root, original_id) == (6, 5)
+        assert_sources_are_lazy(named, whole)
+        committed = root.get_version()
+        receipts = {}
+        for record, kind in ((newborn, "created"), (original_id, "converted")):
+            assert root.get_instance(record).get_concept_id() == subject
+            receipt = _receipt(root, record, target)
+            receipts[record] = root.record(receipt)
+            props = receipts[record]["properties"]
+            assert (props["owner_uuid"], props["record_uuid"], props["kind"]) == (root.get_id(), record, kind)
+
+    def assert_recovered(storage):
+        root = storage.get_handle("root")
+        children = {child.get_id(): child for child in root.iterator()}
+        assert root.get_version() == committed and _head(root) == head
+        assert output(root, newborn) == (7, 1) and output(root, original_id) == (6, 5)
+        assert root.reading(newborn, "title").value is None
+        for record, receipt in receipts.items():
+            assert root.record(_receipt(root, record, target)) == receipt
+        assert_sources_are_lazy(children[named_id], children[whole_id])
+        assert children[named_id].at(old_named).reading(newborn, "duration_seconds").value.value == 421
+        assert children[whole_id].at(old_whole).reading(original_id, "duration_seconds").value.value == 365
+
+    with catalog.open(database_id=identity, read_only=True) as reopened:
+        assert_recovered(reopened)
+    files, working_root = _displace_working_set(path, _root_journal(path, catalog, identity), identity)
     assert not tuple(files.glob(working_root))
     with catalog.open(database_id=identity) as rebuilt:
         assert_recovered(rebuilt)
