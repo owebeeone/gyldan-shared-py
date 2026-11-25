@@ -180,6 +180,10 @@ def test_returned_manifest_refuses_precisely_before_invoking_shared_runner(stora
         _script_proposal(handle, subject, "class Trial:\n    pass\n", runner)
     )
     assert handle.check_migrations(prepared, None).eligible and runner.calls == 1
+
+    class ManifestText(str):
+        pass
+
     for returned, reason in (
         (_bridge_manifest(environment_digest="1" * 64), "migration_dependency_changed"),
         (_bridge_manifest(modules=[["dependency", "1" * 64]]), "migration_dependency_changed"),
@@ -191,6 +195,7 @@ def test_returned_manifest_refuses_precisely_before_invoking_shared_runner(stora
         ("{", "migration_runtime_mismatch"),
         ("\ud800", "migration_runtime_mismatch"),
         (None, "migration_runtime_mismatch"),
+        (ManifestText(_bridge_manifest()), "migration_runtime_mismatch"),
     ):
         runner.manifest = returned
         rows = []

@@ -1,6 +1,8 @@
 """Installed Shared preflight through the authored Python migration API."""
 
+from contextlib import closing
 from dataclasses import replace
+from hashlib import sha256
 from uuid import uuid4
 
 import pytest
@@ -12,18 +14,24 @@ from gyldan.migrations import (
 )
 from gyldan_core import (
     HandleEnum,
+    NotAcceptable,
     NotAllowed,
     PropertyDescriptor,
     PropertyType,
     PropertyValue,
+    QueryKey,
 )
 from gyldan_core.migrations import (
     MigrationOutcome,
     MigrationProposal,
+    MigrationReportRow,
+    PythonMigrationScript,
     ValidatorRetention,
+    canonical_json,
 )
 from gyldan_core.validation import value
 from gyldan_shared import Catalog
+from gyldan_testing import MemoryStorage
 
 from gyldan import ObjectHandle, concept, concept_property, instance_id
 
@@ -200,6 +208,154 @@ def test_assessing_a_default_does_not_materialize_it(native_catalog):
         assert not backend.in_transaction()
         assert handle.get_version() == before
         assert not hasattr(handle.get(record_id), "execution_mode")
+
+
+@pytest.mark.parametrize("policy", tuple(ValidatorRetention))
+def test_raw_assignment_selectors_match_reference_and_installed_shared(
+    native_catalog, policy
+):
+    root, identity, _, _ = native_catalog
+    catalog = Catalog(root)
+    manifest = canonical_json(
+        {
+            "runner": "gyldan.python_migration.v1",
+            "implementation": "test",
+            "python_version": "3",
+            "cache_tag": "test",
+            "environment_digest": "0" * 64,
+            "modules": [],
+        }
+    ).decode("utf-8")
+    script = "class Converter:\n    pass\n"
+    source = PythonMigrationScript(
+        script, "Converter", manifest, sha256(script.encode()).digest()
+    )
+    accepted = PropertyValue(7, PropertyType.NUMBER)
+    assigned = PropertyValue(2, PropertyType.NUMBER)
+    entry = PropertyValue("existing", PropertyType.STRING)
+    refused = MigrationOutcome.CONVERSION_FAILED
+
+    def fresh(new):
+        with pytest.raises(NotAcceptable, match="invalid_migration_result"):
+            new.remove("parts", QueryKey(False))
+        assert new.get("parts", QueryKey(False)) == entry
+        raise NotAcceptable(
+            "invalid_migration_result", "independent converter failure"
+        ) from None
+
+    def exercise(storage):
+        handle = storage.get_handle("root")
+        handle.start_transaction()
+        subject = (
+            handle.get_concept("concept").get_concept_builder("AssignmentTrial").build()
+        )
+        schema = handle.get_instance(subject)
+        schema.define_property("amount", PropertyType.NUMBER, False)
+        schema.define_property("alternate", PropertyType.NUMBER, False)
+        parts = schema.define_property("parts", PropertyType.STRING, False)
+        handle.get_instance(parts).set_property(
+            "shape", PropertyValue("map", PropertyType.STRING)
+        )
+        record = schema.create_instance()
+        item = handle.get_instance(record)
+        item.set_property("amount", accepted)
+        item.set_keyed_property("parts", False, entry)
+        handle.commit()
+        descriptor = handle.schema(subject)[subject]
+        definitions = {prop.name: prop.identity for prop in descriptor.properties}
+        version = handle.get_version()
+        restricted = (definitions["alternate"],)
+
+        def check(
+            action, name, key, *, outputs=restricted, reason="invalid_migration_result"
+        ):
+            invocations = []
+
+            class Runner:
+                def runtime_manifest(self):
+                    return manifest
+
+                def invoke(self, invocation, old, new):
+                    invocations.append(invocation)
+                    action(new)
+
+            handle.set_migration_runner(Runner())
+            prepared = handle.prepare_schema_change(
+                MigrationProposal(
+                    subject,
+                    "assignment_attribution",
+                    (descriptor,),
+                    source,
+                    output_definitions=outputs,
+                    validator_policy=policy,
+                )
+            )
+            rows = []
+            assessment = handle.check_migrations(
+                prepared, lambda row: not rows.append(row)
+            )
+            (invocation,) = invocations
+            assert (
+                assessment.complete
+                and not assessment.eligible
+                and assessment.blocking_count == 1
+            )
+            assert assessment.counts == tuple(
+                (value, int(value is refused)) for value in MigrationOutcome
+            )
+            assert rows == [
+                MigrationReportRow(
+                    database_uuid=storage.database_id(),
+                    handle=version.layers[0].handle_uuid,
+                    handle_label="root",
+                    version=version,
+                    record=record,
+                    actual_concept=subject,
+                    definition=definitions.get(name),
+                    property=name,
+                    key=key,
+                    migration=invocation.migration,
+                    step=invocation.migration,
+                    outcome=refused,
+                    reason=reason,
+                    blocks_publication=True,
+                )
+            ]
+            assert handle.get_version() == version and not handle.in_transaction()
+            assert item.get_property("amount") == accepted
+            assert item.get_keyed_property("parts", False) == entry
+
+        check(lambda new: new.set("amount", assigned), "amount", QueryKey(None))
+        check(
+            lambda new: new.remove("parts", QueryKey(False)), "parts", QueryKey(False)
+        )
+        check(
+            lambda new: new.set("missing", assigned, QueryKey(0)),
+            "missing",
+            QueryKey(0),
+        )
+        check(fresh, "", None)
+        check(
+            lambda new: new.remove("parts"),
+            "parts",
+            QueryKey(None),
+            outputs=(),
+            reason="wrong_key_kind",
+        )
+        check(
+            lambda new: new.set("amount", entry),
+            "amount",
+            QueryKey(None),
+            outputs=(),
+            reason="property_type_mismatch",
+        )
+
+    with (
+        closing(MemoryStorage()) as reference,
+        catalog.open(database_id=identity) as shared,
+    ):
+        exercise(reference)
+        exercise(shared)
 
 
 @pytest.mark.parametrize("read_only", [True, False], ids=["read-only", "writable"])

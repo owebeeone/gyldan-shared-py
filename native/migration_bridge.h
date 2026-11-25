@@ -608,7 +608,7 @@ class PythonMigrationRunner final : public c::MigrationRunner {
             if (!result.get()) {
                 throw PythonFailure{};
             }
-            if (!PyUnicode_Check(result.get())) {
+            if (!PyUnicode_CheckExact(result.get())) {
                 throw c::StateError(c::StateFault::migration_runtime_mismatch);
             }
             try {
