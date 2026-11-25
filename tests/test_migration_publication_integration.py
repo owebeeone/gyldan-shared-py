@@ -62,6 +62,17 @@ class ProbeTask:
     caption: str
 
 
+@concept(name="CleanupPeer")
+class CleanupPeer:
+    topic: str
+
+
+@concept(name="CleanupPeer")
+class CleanupPeerWithMemo:
+    topic: str
+    memo: str
+
+
 def _run_records(storage, *durations):
     backend = storage.get_handle("root")
     handle = ObjectHandle(backend)
@@ -105,6 +116,27 @@ def _receipt(backend, record, target):
 
 def _encoded_version(version):
     return [[layer.handle_uuid, str(layer.change_number)] for layer in version.layers]
+
+
+def _publish_identity(backend, handle, concept_name, declaration, record):
+    prepared = prepare_schema_change(handle, {
+        "name": f"extend_{concept_name.lower()}",
+        "definition": declaration,
+    })
+    report = check_migrations(prepared)
+    assert report.eligible and report.token is not None
+    with handle.transaction() as transaction:
+        stage_schema_change(transaction, prepared, report.token)
+        backend.get_instance(record)
+    head = _head(backend, concept_name)
+    target = backend.get_instance(head).get_property("target_schema").value
+    return head, target
+
+
+def _set_parent(backend, child, parent):
+    backend.get_instance(child).set_keyed_property(
+        "extends", parent, PropertyValue(parent, PropertyType.CONCEPT_INSTANCE),
+    )
 
 
 def test_public_field_split_is_atomic_across_aliases_rollback_and_replay(native_catalog):
@@ -927,4 +959,196 @@ def test_ordinary_inheritance_refuses_an_unproved_migration_for_existing_records
     assert not tuple(files.glob(working_root))
     with catalog.open(database_id=identity) as rebuilt:
         assert_recovered(rebuilt)
+        assert tuple(files.glob(working_root))
+
+
+def test_ordinary_inheritance_refuses_competing_migrations_for_empty_and_new_concepts(native_catalog):
+    path, identity, _, _ = native_catalog
+    catalog = Catalog(path)
+    with catalog.open(database_id=identity) as storage:
+        backend, handle, _, (run_record,) = _run_records(storage, 125)
+        publisher = backend.get_id()
+        run_record_id = instance_id(run_record)
+        with handle.transaction():
+            handle.define(CleanupPeer)
+            existing = {
+                name: backend.define_concept(name, {"caption": "string"})
+                for name in ("CompetingBefore", "CompetingAfter", "CompetingEmpty", "SingleBefore", "SingleAfter")
+            }
+        with handle.transaction():
+            peer_record = instance_id(handle.create("CleanupPeer", topic="independent source"))
+        run = backend.get_concept("MigrationRun").get_instance_id()
+        peer = backend.get_concept("CleanupPeer").get_instance_id()
+        parents = (run, peer)
+        run_head, run_target = _publish_identity(
+            backend, handle, "MigrationRun", RunWithNote, run_record_id,
+        )
+        peer_head, peer_target = _publish_identity(
+            backend, handle, "CleanupPeer", CleanupPeerWithMemo, peer_record,
+        )
+        assert run_head != peer_head
+        run_receipt = _receipt(backend, run_record_id, run_target)
+        peer_receipt = _receipt(backend, peer_record, peer_target)
+        before = backend.get_version()
+        rejected_records = []
+        rejected_existing = ("CompetingBefore", "CompetingAfter", "CompetingEmpty")
+        rejected_classes = ("NewCompeting", "NewCompetingEmpty")
+
+        for name in (*rejected_existing, *rejected_classes):
+            with pytest.raises(NotAcceptable, match="migration_conflict"), backend.transaction():
+                child = existing.get(name)
+                if child is None:
+                    child = backend.define_concept(name, {"caption": "string"})
+                if name in ("CompetingBefore", "NewCompeting"):
+                    rejected_records.append(backend.create_record(name, {"caption": "before"}))
+                for parent in parents:
+                    _set_parent(backend, child, parent)
+                if name == "CompetingAfter":
+                    rejected_records.append(backend.create_record(name, {"caption": "after"}))
+            assert backend.get_version() == before
+            assert backend.transaction_info() is None
+
+        def assert_rejected(receiver):
+            assert _head(receiver) == run_head
+            assert _head(receiver, "CleanupPeer") == peer_head
+            assert _receipt(receiver, run_record_id, run_target) == run_receipt
+            assert _receipt(receiver, peer_record, peer_target) == peer_receipt
+            for name in rejected_existing:
+                child = existing[name]
+                for parent in parents:
+                    assert not receiver.concept_is_a(child, parent)
+                    with pytest.raises(NotThere):
+                        receiver.get_instance(child).get_keyed_property("extends", parent)
+                assert not tuple(receiver.instances_of(child))
+            for name in rejected_classes:
+                with pytest.raises(NotThere):
+                    receiver.get_concept(name)
+            for record in rejected_records:
+                with pytest.raises(NotThere):
+                    receiver.get_instance(record)
+                for target in (run_target, peer_target):
+                    with pytest.raises(NotThere):
+                        _receipt(receiver, record, target)
+
+        assert_rejected(backend)
+        with backend.transaction():
+            single_before = backend.create_record("SingleBefore", {"caption": "one head before"})
+            _set_parent(backend, existing["SingleBefore"], run)
+        with backend.transaction():
+            _set_parent(backend, existing["SingleAfter"], peer)
+            single_after = backend.create_record("SingleAfter", {"caption": "one head after"})
+        published = backend.get_version()
+        assert backend.reading(single_before, "caption").value.value == "one head before"
+        assert backend.reading(single_after, "caption").value.value == "one head after"
+        assert backend.transaction_info() is None
+
+    def assert_recovered(receiver):
+        assert receiver.get_version() == published
+        assert_rejected(receiver)
+        assert_rejected(receiver.at(before))
+        for child, parent, other, record, caption in (
+            (existing["SingleBefore"], run, peer, single_before, "one head before"),
+            (existing["SingleAfter"], peer, run, single_after, "one head after"),
+        ):
+            assert receiver.concept_is_a(child, parent) and not receiver.concept_is_a(child, other)
+            assert receiver.reading(record, "caption").value.value == caption
+        assert receiver.reading(run_record_id, "duration_seconds").value.value == 125
+        assert receiver.reading(peer_record, "topic").value.value == "independent source"
+        assert receiver.transaction_info() is None
+
+    with catalog.open(database_id=identity, read_only=True) as reopened:
+        assert_recovered(reopened.get_handle("root"))
+    files, working_root = _displace_working_set(path, _root_journal(path, catalog, identity), publisher)
+    assert not tuple(files.glob(working_root))
+    with catalog.open(database_id=identity) as rebuilt:
+        assert_recovered(rebuilt.get_handle("root"))
+        assert tuple(files.glob(working_root))
+
+
+def test_ordinary_detachment_preserves_empty_scope_and_refuses_to_invalidate_receipts(native_catalog):
+    path, identity, _, _ = native_catalog
+    catalog = Catalog(path)
+    with catalog.open(database_id=identity) as storage:
+        backend, handle, _, (run_record,) = _run_records(storage, 125)
+        publisher = backend.get_id()
+        with backend.transaction():
+            classes = {
+                name: backend.define_concept(name, {"caption": "string"})
+                for name in ("DetachEmpty", "DetachPopulated", "DetachPending", "DetachNetZero")
+            }
+        run = backend.get_concept("MigrationRun").get_instance_id()
+        head, target = _publish_identity(
+            backend, handle, "MigrationRun", RunWithNote, instance_id(run_record),
+        )
+        with backend.transaction():
+            for name in ("DetachEmpty", "DetachPopulated", "DetachPending"):
+                _set_parent(backend, classes[name], run)
+        attached = backend.get_version()
+        with backend.transaction():
+            backend.get_instance(classes["DetachEmpty"]).remove_keyed_property("extends", run)
+        with backend.transaction():
+            detached_record = backend.create_record("DetachEmpty", {"caption": "detached ordinary record"})
+            populated_record = backend.create_record("DetachPopulated", {"caption": "committed under the head"})
+        before_refusals = backend.get_version()
+        receipt = _receipt(backend, populated_record, target)
+        receipt_payload = backend.record(receipt)
+        assert receipt_payload["properties"]["kind"] == "created"
+        assert receipt_payload["properties"]["record_uuid"] == populated_record
+
+        with pytest.raises(SchemaChanged, match="schema_changed"), backend.transaction():
+            backend.get_instance(classes["DetachPopulated"]).remove_keyed_property("extends", run)
+        assert backend.get_version() == before_refusals
+        assert backend.concept_is_a(classes["DetachPopulated"], run)
+        assert _receipt(backend, populated_record, target) == receipt
+        assert backend.transaction_info() is None
+
+        with pytest.raises(SchemaChanged, match="schema_changed"), backend.transaction():
+            pending_record = backend.create_record("DetachPending", {"caption": "created then detached"})
+            pending_receipt = _receipt(backend, pending_record, target)
+            assert backend.record(pending_receipt)["properties"]["kind"] == "created"
+            backend.get_instance(classes["DetachPending"]).remove_keyed_property("extends", run)
+        assert backend.get_version() == before_refusals
+
+        with pytest.raises(SchemaChanged, match="schema_changed"), backend.transaction():
+            net_zero = classes["DetachNetZero"]
+            _set_parent(backend, net_zero, run)
+            net_zero_record = backend.create_record("DetachNetZero", {"caption": "transient ancestry"})
+            net_zero_receipt = _receipt(backend, net_zero_record, target)
+            assert backend.record(net_zero_receipt)["properties"]["kind"] == "created"
+            backend.get_instance(net_zero).remove_keyed_property("extends", run)
+        assert backend.get_version() == before_refusals
+
+        def assert_stable(receiver):
+            assert receiver.get_version() == before_refusals
+            assert _head(receiver) == head
+            assert receiver.at(attached).concept_is_a(classes["DetachEmpty"], run)
+            assert not receiver.concept_is_a(classes["DetachEmpty"], run)
+            assert receiver.reading(detached_record, "caption").value.value == "detached ordinary record"
+            with pytest.raises(NotThere):
+                _receipt(receiver, detached_record, target)
+            for name in ("DetachPopulated", "DetachPending"):
+                assert receiver.concept_is_a(classes[name], run)
+                assert receiver.get_instance(classes[name]).get_keyed_property("extends", run).value == run
+            assert receiver.reading(populated_record, "caption").value.value == "committed under the head"
+            assert _receipt(receiver, populated_record, target) == receipt
+            assert receiver.record(receipt) == receipt_payload
+            assert not tuple(receiver.instances_of(classes["DetachPending"]))
+            assert not receiver.concept_is_a(classes["DetachNetZero"], run)
+            assert not tuple(receiver.instances_of(classes["DetachNetZero"]))
+            for discarded in (pending_record, pending_receipt, net_zero_record, net_zero_receipt):
+                with pytest.raises(NotThere):
+                    receiver.get_instance(discarded)
+            for discarded in (pending_record, net_zero_record):
+                with pytest.raises(NotThere):
+                    _receipt(receiver, discarded, target)
+            assert receiver.transaction_info() is None
+
+        assert_stable(backend)
+
+    with catalog.open(database_id=identity, read_only=True) as reopened:
+        assert_stable(reopened.get_handle("root"))
+    files, working_root = _displace_working_set(path, _root_journal(path, catalog, identity), publisher)
+    assert not tuple(files.glob(working_root))
+    with catalog.open(database_id=identity) as rebuilt:
+        assert_stable(rebuilt.get_handle("root"))
         assert tuple(files.glob(working_root))
