@@ -13,6 +13,8 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <type_traits>
+#include <utility>
 #include <vector>
 #include <gyldan/core/graph.h>
 #include <gyldan/core/migration.h>
@@ -414,9 +416,13 @@ void translate() noexcept {
         default:
             break;
         }
-        reason_error(error.reason() == gyldan::core::StateFault::writer_busy ? "WriterBusy"
-                                                                             : "NotAllowed",
-                     reason.c_str());
+        const char *kind = "NotAllowed";
+        if (error.reason() == gyldan::core::StateFault::writer_busy) {
+            kind = "WriterBusy";
+        } else if (error.reason() == gyldan::core::StateFault::schema_changed) {
+            kind = "SchemaChanged";
+        }
+        reason_error(kind, reason.c_str());
     } catch (const f::IoError &error) {
         PyObject *path = error.subject().path() ? path_object(error.subject().path()->get())
                                                 : Py_NewRef(Py_None);
@@ -588,6 +594,8 @@ struct Connection {
     bool read_only = false;
     const std::uint64_t identity;
     std::mutex mutex;
+    std::condition_variable storage_released;
+    bool releasing_storage = false;
     std::vector<std::weak_ptr<NativeResource>> resources;
 
     explicit Connection(s::OpenedDatabase opened, bool read_only_access = false)
@@ -606,12 +614,22 @@ struct Connection {
         std::unique_ptr<s::Storage> retiring_storage;
         std::vector<std::weak_ptr<NativeResource>> retiring_resources;
         {
-            std::lock_guard held(mutex);
+            std::unique_lock held(mutex);
+            if (!storage) {
+                storage_released.wait(held, [&] { return !releasing_storage; });
+                return;
+            }
             control->shutdown();
+            releasing_storage = true;
             retiring_storage = std::move(storage);
             retiring_resources.swap(resources);
         }
         retiring_storage.reset();
+        {
+            std::lock_guard held(mutex);
+            releasing_storage = false;
+        }
+        storage_released.notify_all();
         // Releasing a migration runner may call Python finalizers. Existing
         // payload operations see closed storage before this teardown begins.
         for (const auto &resource : retiring_resources) {

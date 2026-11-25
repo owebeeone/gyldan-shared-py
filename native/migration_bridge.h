@@ -244,6 +244,25 @@ PyObject *migration_versions(const c::MigrationVersions &versions) {
     });
 }
 
+PyObject *migration_transaction(const std::optional<c::TransactionInfo> &info) {
+    if (!info) {
+        Py_RETURN_NONE;
+    }
+    PyOwner result(PyDict_New());
+    if (!result.get()) {
+        throw PythonFailure{};
+    }
+    core_field(result.get(), "attempt", model_text(info->attempt.text()));
+    core_field(result.get(), "origin",
+               PyUnicode_FromString(info->origin == c::TransactionOrigin::explicit_user
+                                        ? "explicit_user" : "migration_read"));
+    core_field(result.get(), "base", core_version(info->base));
+    core_field(result.get(), "logical_revision",
+               PyLong_FromUnsignedLongLong(c::NumericCodec::to_external(info->logical_revision)));
+    core_field(result.get(), "rollback_only", PyBool_FromLong(info->rollback_only));
+    return result.release();
+}
+
 template <class Value> struct BoundMigration {
     std::uint64_t connection;
     std::shared_ptr<NativePayload<Value>> payload;
@@ -357,10 +376,18 @@ PyObject *migration_assessment(Connection &owner, const c::MigrationAssessment &
 using MigrationPyObject = std::shared_ptr<PyObject>;
 
 MigrationPyObject own_migration_python(PyObject *owned) {
-    return MigrationPyObject(owned, [](PyObject *object) {
-        const c::MigrationCallbackScope callback;
-        const AcquiredGil gil;
-        Py_DECREF(object);
+    PyOwner transfer(owned);
+    auto reference = std::make_unique<DeferredPythonDecref>();
+    reference->object = transfer.release();
+    return MigrationPyObject(owned, [decref = reference.release()](PyObject *object) {
+        std::unique_ptr<DeferredPythonDecref> pending(decref);
+        if (auto *call = ModelCallbackCall::locked()) {
+            call->defer_decref(std::move(pending));
+        } else {
+            const c::MigrationCallbackScope callback;
+            const AcquiredGil gil;
+            Py_DECREF(object);
+        }
     });
 }
 
@@ -602,49 +629,58 @@ class PythonMigrationRunner final : public c::MigrationRunner {
 
     std::string runtime_manifest() const override {
         const c::MigrationCallbackScope callback;
-        const AcquiredGil gil;
-        try {
-            PyOwner result(PyObject_CallMethod(runner_.get(), "runtime_manifest", nullptr));
-            if (!result.get()) {
-                throw PythonFailure{};
-            }
-            if (!PyUnicode_CheckExact(result.get())) {
-                throw c::StateError(c::StateFault::migration_runtime_mismatch);
-            }
+        ModelCallbackPause pause;
+        auto manifest = [&] {
+            const AcquiredGil gil;
             try {
-                return model_text(result.get());
-            } catch (const PythonFailure &) {
-                if (PyErr_ExceptionMatches(PyExc_UnicodeError)) {
-                    PyErr_Clear();
+                PyOwner result(PyObject_CallMethod(runner_.get(), "runtime_manifest", nullptr));
+                if (!result.get()) {
+                    throw PythonFailure{};
+                }
+                if (!PyUnicode_CheckExact(result.get())) {
                     throw c::StateError(c::StateFault::migration_runtime_mismatch);
                 }
-                throw;
+                try {
+                    return model_text(result.get());
+                } catch (const PythonFailure &) {
+                    if (PyErr_ExceptionMatches(PyExc_UnicodeError)) {
+                        PyErr_Clear();
+                        throw c::StateError(c::StateFault::migration_runtime_mismatch);
+                    }
+                    throw;
+                }
+            } catch (const PythonFailure &) {
+                migration_runner_exception();
             }
-        } catch (const PythonFailure &) {
-            migration_runner_exception();
-        }
+        }();
+        pause.resume();
+        return manifest;
     }
 
     void invoke(const c::MigrationInvocation &invocation, const c::MigrationRecordReader &source,
                 c::MigrationRecordTarget &target) override {
         const c::MigrationCallbackScope callback;
-        const AcquiredGil gil;
-        const MigrationProxyInvocation proxies;
-        try {
-            PyOwner wire(migration_invocation(invocation));
-            PyOwner old_record(wrap_migration_record(proxies.scope, source));
-            PyOwner new_record(wrap_migration_record(proxies.scope, target, &target));
-            if (!old_record.get() || !new_record.get()) {
-                throw PythonFailure{};
+        ModelCallbackPause pause;
+        {
+            const AcquiredGil gil;
+            const MigrationProxyInvocation proxies;
+            try {
+                PyOwner wire(migration_invocation(invocation));
+                PyOwner old_record(wrap_migration_record(proxies.scope, source));
+                PyOwner new_record(wrap_migration_record(proxies.scope, target, &target));
+                if (!old_record.get() || !new_record.get()) {
+                    throw PythonFailure{};
+                }
+                PyOwner result(PyObject_CallMethod(runner_.get(), "invoke", "OOO", wire.get(),
+                                                   old_record.get(), new_record.get()));
+                if (!result.get()) {
+                    throw PythonFailure{};
+                }
+            } catch (const PythonFailure &) {
+                migration_runner_exception(proxies.scope->assignments);
             }
-            PyOwner result(PyObject_CallMethod(runner_.get(), "invoke", "OOO", wire.get(),
-                                               old_record.get(), new_record.get()));
-            if (!result.get()) {
-                throw PythonFailure{};
-            }
-        } catch (const PythonFailure &) {
-            migration_runner_exception(proxies.scope->assignments);
         }
+        pause.resume();
     }
 };
 

@@ -56,3 +56,9 @@
     provider's Python callback. Expire detached record views when the
     invocation returns. Session close abandons pending writers even when an
     assessment callback is still running.
+16. Expose native transaction origin, migration vocabulary installation and
+    active-transaction conversion through Core Py. Preserve native capture
+    identity for direct property reads, graph projections and cursor rows.
+    Advance native cursors as their Python iterators consume rows. Suspend
+    connection locking at Python runner entry and reacquire it before native
+    work resumes, after any concurrent storage close has withdrawn its writer.

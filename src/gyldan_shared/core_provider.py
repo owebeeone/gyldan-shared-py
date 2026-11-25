@@ -108,7 +108,7 @@ def _metadata(value, graph=None):
         graph = _descriptors(value["descriptors"], schema_version)
     return QueryMetadata(
         value["instance_id"], value["concept_id"], _query_view(value),
-        _version(schema_version), graph, value["class_available"],
+        _version(schema_version), graph, value["class_available"], value["migration_aware"],
     )
 
 
@@ -242,6 +242,19 @@ class CoreHandle(NativeHandle, Handle):
     def get_version(self):
         return _version(self._core("get_version"))
 
+    def transaction_info(self):
+        from ._migration import transaction_info
+
+        return transaction_info(self._core("transaction_info"))
+
+    def install_migrations(self):
+        reject_migration_reentry()
+        self._core("install_migrations")
+
+    def ensure_migrated(self, instance_id):
+        reject_migration_reentry()
+        return self._core("ensure_migrated", _uuid(instance_id))
+
     def set_migration_runner(self, runner):
         reject_migration_reentry()
         from ._migration import NativeMigrationRunner
@@ -303,7 +316,7 @@ class CoreHandle(NativeHandle, Handle):
 
     def get_instance(self, instance_id):
         instance_id = _uuid(instance_id)
-        self._core("concept_of", instance_id)
+        self._core("get_instance", instance_id)
         return NativeInstance(self, instance_id)
 
     def get_concept(self, concept_name):
@@ -320,6 +333,7 @@ class CoreHandle(NativeHandle, Handle):
         actual = self._core("concept_of", _uuid(instance_id))
         if actual != concept and not (include_derived and self.concept_is_a(actual, concept)):
             raise NotThere("concept_instance")
+        self._core("get_instance", instance_id)
         return NativeInstance(self, instance_id)
 
     def instances_of(self, concept_id):
@@ -398,17 +412,20 @@ class CoreHandle(NativeHandle, Handle):
         pairs = result.get("entries")
         references = result.get("references") or ()
         owner = result["metadata"]
-        graph_items = {item["identity"]: item for item in owner["descriptors"]}
-        for related in ([reference] if reference is not None else []) + [row for _, row in references]:
-            graph_items.update((item["identity"], item) for item in related["descriptors"])
-        graph = _descriptors(graph_items.values(), owner.get("schema_version", owner["version"]))
+        related = ([reference] if reference is not None else []) + [row for _, row in references]
+        graph = None
+        if not any(row["staged_schema"] for row in [owner, *related]):
+            graph_items = {
+                item["identity"]: item for row in [owner, *related] for item in row["descriptors"]
+            }
+            graph = _descriptors(graph_items.values(), owner["schema_version"])
         metadata = _metadata(owner, graph)
         return PropertyReading(
             scope, instance_id, property_name, selector, _unvalue(result["value"]),
             _property(result["definition"]), metadata.query_view, metadata,
-            None if reference is None else _metadata(reference, metadata.descriptors),
+            None if reference is None else _metadata(reference, graph),
             None if pairs is None else tuple((QueryKey(k), _unvalue(v)) for k, v in pairs),
-            MappingProxyType({QueryKey(k): _metadata(v, metadata.descriptors) for k, v in references}),
+            MappingProxyType({QueryKey(k): _metadata(v, graph) for k, v in references}),
         )
 
     def get_store_property(self, property_name):
@@ -724,16 +741,25 @@ class NativeQueryCursor(QueryCursor):
 
     def __iter__(self):
         self._handle._database._check()
-        while not self._finished:
-            row = self._handle._core("cursor_next", self._capsule)
-            if row is None:
-                self._finished = True
-                break
-            metadata = _metadata(row)
-            instance = NativeInstance(self._handle, metadata.instance_id, concept_id=metadata.concept_id)
-            self._metadata[id(instance)] = (instance, metadata)
-            self._rows.append(instance)
-        return iter(self._rows)
+        return self._iterate_rows()
+
+    def _iterate_rows(self):
+        index = 0
+        while index < len(self._rows) or not self._finished:
+            if index == len(self._rows):
+                row = self._handle._core("cursor_next", self._capsule)
+                if row is None:
+                    self._finished = True
+                    return
+                metadata = _metadata(row)
+                instance = NativeInstance(
+                    self._handle, metadata.instance_id, concept_id=metadata.concept_id,
+                )
+                self._metadata[id(instance)] = (instance, metadata)
+                self._rows.append(instance)
+            instance = self._rows[index]
+            index += 1
+            yield instance
 
     def metadata(self, instance):
         self._handle._database._check()

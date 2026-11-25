@@ -9,7 +9,7 @@ from gyldan_core import (
 from gyldan_core.migrations import (
     MigrationAssessment, MigrationInvocation, MigrationMode, MigrationOutcome,
     MigrationProposal, MigrationReportRow, MigrationSchemaSnapshot, PreparedMigration,
-    PythonMigrationScript, ValidatorRetention, migration_callback,
+    PythonMigrationScript, TransactionInfo, TransactionOrigin, ValidatorRetention, migration_callback,
 )
 
 from .core_provider import _descriptors, _key, _query_view, _unvalue, _value, _version
@@ -118,6 +118,15 @@ def migration_assessment(wire):
         wire["read_set_digest"], _versions(wire["versions"]), wire["complete"], wire["eligible"],
         tuple((MigrationOutcome(outcome), count) for outcome, count in wire["counts"]),
         wire["blocking_count"], wire["capsule"],
+    )
+
+
+def transaction_info(wire):
+    if wire is None:
+        return None
+    return TransactionInfo(
+        wire["attempt"], TransactionOrigin(wire["origin"]), _version(wire["base"]),
+        wire["logical_revision"], wire["rollback_only"],
     )
 
 

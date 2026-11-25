@@ -133,6 +133,102 @@ template <class Function> auto model_run(Connection &owner, Function &&action) {
     return action();
 }
 
+struct DeferredPythonDecref {
+    PyObject *object;
+    std::unique_ptr<DeferredPythonDecref> next;
+};
+
+class ModelCallbackCall {
+    inline static thread_local ModelCallbackCall *current_ = nullptr;
+    ModelCallbackCall *const prior_;
+    std::unique_ptr<DeferredPythonDecref> deferred_;
+
+  public:
+    Connection &owner;
+    std::unique_lock<std::mutex> &held;
+
+    ModelCallbackCall(Connection &connection, std::unique_lock<std::mutex> &lock)
+        : prior_(std::exchange(current_, this)), owner(connection), held(lock) {}
+
+    ModelCallbackCall(const ModelCallbackCall &) = delete;
+    ModelCallbackCall &operator=(const ModelCallbackCall &) = delete;
+
+    ~ModelCallbackCall() {
+        current_ = prior_;
+        if (held.owns_lock()) {
+            held.unlock();
+        }
+        if (deferred_) {
+            const c::MigrationCallbackScope callback;
+            const AcquiredGil gil;
+            while (deferred_) {
+                auto reference = std::move(deferred_);
+                deferred_ = std::move(reference->next);
+                Py_DECREF(reference->object);
+            }
+        }
+    }
+
+    static ModelCallbackCall *locked() {
+        return current_ && current_->held.owns_lock() ? current_ : nullptr;
+    }
+
+    void defer_decref(std::unique_ptr<DeferredPythonDecref> reference) noexcept {
+        reference->next = std::move(deferred_);
+        deferred_ = std::move(reference);
+    }
+
+    void restore_lock() {
+        held.lock();
+        owner.storage_released.wait(held, [&] { return !owner.releasing_storage; });
+    }
+};
+
+// Native work retains normal connection serialization. User Python can read
+// the same or another connection while this operation is parked. If close
+// ran, finish its writer withdrawal before unwinding the parked operation.
+class ModelCallbackPause {
+    ModelCallbackCall *call_ = ModelCallbackCall::locked();
+
+  public:
+    ModelCallbackPause() {
+        if (call_) {
+            call_->held.unlock();
+        }
+    }
+    ModelCallbackPause(const ModelCallbackPause &) = delete;
+    ModelCallbackPause &operator=(const ModelCallbackPause &) = delete;
+
+    ~ModelCallbackPause() {
+        if (call_) {
+            call_->restore_lock();
+        }
+    }
+
+    void resume() {
+        if (auto *call = std::exchange(call_, nullptr)) {
+            call->restore_lock();
+            if (!call->owner.storage) {
+                throw c::StateError(c::StateFault::closed_handle);
+            }
+        }
+    }
+};
+
+template <class Capture, class Operation>
+auto model_run_with_callbacks(Connection &owner, Capture capture, Operation operation) {
+    ReleasedGil released;
+    // The captured provider must be destroyed after the mutex is unlocked.
+    std::optional<std::remove_cvref_t<decltype(capture())>> pinned;
+    std::unique_lock held(owner.mutex);
+    if (!owner.storage) {
+        throw c::StateError(c::StateFault::closed_handle);
+    }
+    pinned.emplace(capture());
+    ModelCallbackCall callback(owner, held);
+    return operation(*pinned);
+}
+
 void destroy_handle(PyObject *capsule) {
     auto *handle = static_cast<BoundHandle *>(PyCapsule_GetPointer(capsule, handle_tag));
     if (!handle) {
@@ -347,22 +443,27 @@ PyObject *model_call(PyObject *, PyObject *args) {
             const auto key = model_key(item(2));
             if (op == "set") {
                 const auto value = model_value(item(3));
-                model_run(*owner, [&] { handle().set(instance, property, key, value); });
+                model_run_with_callbacks(
+                    *owner, [&] { return handle(); },
+                    [&](auto &pinned) { pinned.set(instance, property, key, value); });
             } else {
-                model_run(*owner, [&] { handle().remove(instance, property, key); });
+                model_run_with_callbacks(
+                    *owner, [&] { return handle(); },
+                    [&](auto &pinned) { pinned.remove(instance, property, key); });
             }
             Py_RETURN_NONE;
         }
         if (op == "instances") {
             const auto concept_id = id(0);
-            const auto rows = model_run(*owner, [&] {
-                std::vector<std::string> result;
-                auto cursor = handle().instances_of(concept_id);
-                while (const auto next = cursor.next()) {
-                    result.push_back(next->instance_uuid().text());
-                }
-                return result;
-            });
+            const auto rows = model_run_with_callbacks(
+                *owner, handle, [&](const auto &pinned) {
+                    std::vector<std::string> result;
+                    auto cursor = pinned.instances_of(concept_id);
+                    while (const auto next = cursor.next()) {
+                        result.push_back(next->instance_uuid().text());
+                    }
+                    return result;
+                });
             PyOwner result(PyList_New(0));
             if (!result.get()) {
                 return nullptr;
@@ -377,8 +478,9 @@ PyObject *model_call(PyObject *, PyObject *args) {
         }
         if (op == "read") {
             const auto instance = id(0);
-            const auto record =
-                model_run(*owner, [&] { return read_model_record(handle(), instance); });
+            const auto record = model_run_with_callbacks(
+                *owner, [&] { return handle(); },
+                [&](const auto &pinned) { return read_model_record(pinned, instance); });
             return render_model_record(record, [](const auto &value) { return model_value(value); });
         }
         throw std::invalid_argument("unknown model operation");
