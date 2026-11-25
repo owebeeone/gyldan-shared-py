@@ -1286,9 +1286,10 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
             }
             const auto all = item(0) == Py_None;
             const auto selection = all ? std::vector<c::PropertyRef>{} : core_selection(item(0));
-            return PyLong_FromUnsignedLongLong(c::NumericCodec::to_external(model_run(*owner, [&] {
-                return all ? handle().merge_all_to_parent() : handle().merge_to_parent(selection);
-            })));
+            const auto change = run_callback_handle([&](auto &pinned) {
+                return all ? pinned.merge_all_to_parent() : pinned.merge_to_parent(selection);
+            });
+            return PyLong_FromUnsignedLongLong(c::NumericCodec::to_external(change));
         }
         if (op == "last_change") {
             const auto instance = id(0);
