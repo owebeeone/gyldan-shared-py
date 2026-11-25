@@ -855,3 +855,269 @@ def test_native_nested_overlay_composes_a_two_edge_path_after_local_edit(native_
         assert {record: child.record(record)["properties"]["total_seconds"] for record in values} == values
         assert {key: child.get_keyed_property("migration_applied", key).value for key in committed} == committed
         assert child.transaction_info() is None
+
+
+def test_native_earlier_target_reference_excludes_later_ordinary_state(native_catalog):
+    path, identity, _, _ = native_catalog
+    with Catalog(path).open(database_id=identity) as storage:
+        root = storage.get_handle()
+        config = None
+
+        def before_cutover(publisher, records):
+            nonlocal config
+            with publisher.transaction():
+                publisher.define_concept("MigrationTimingConfig", {"title": "string"})
+                config = publisher.create_record("MigrationTimingConfig", {"title": "early"})
+                publisher.set(records[1], "title", "peer early")
+
+        _, _, runner, (dependent, peer), _ = _publish_split(
+            native_catalog, root, (125, 185), before_publish=before_cutover,
+        )
+        subject = root.get_concept("NativeSplitRun")
+        first = subject.get_property("migration_head").value
+        earlier = root.at(root.get_version())
+        second = _publish_native_transition(
+            native_catalog, subject.get_instance_id(), runner, "publish-combine",
+        )
+        with root.transaction():
+            root.set(config, "title", "much later")
+            future = root.create_record("MigrationTimingConfig", {"title": "born after both edges"})
+
+        observed = []
+
+        def convert(invocation, old, new):
+            if invocation.migration == first:
+                minutes = old.get("duration_seconds").value // 60
+                if invocation.record == dependent:
+                    target_title = new.reference(config).get("title").value
+                    try:
+                        future_title = new.reference(future).get("title").value
+                    except NotAcceptable as error:
+                        assert error.reason == "migration_dependency_missing"
+                        future_title = None
+                    observed.append((
+                        old.reference(config).get("title").value, target_title,
+                        new.reference(peer).get("title").value, future_title,
+                    ))
+                    minutes = len(target_title)
+                new.set("whole_minutes", PropertyValue(minutes, PropertyType.NUMBER))
+                new.set("remaining_seconds", PropertyValue(0, PropertyType.NUMBER))
+            else:
+                assert invocation.migration == second
+                if invocation.record == dependent:
+                    observed.append((
+                        new.reference(config).get("title").value,
+                        new.reference(future).get("title").value,
+                    ))
+                total = old.get("whole_minutes").value * 60 + old.get("remaining_seconds").value
+                new.set("total_seconds", PropertyValue(total, PropertyType.NUMBER))
+
+        runner.invoke = convert
+        root.start_transaction()
+        attempt = root.transaction_info()
+        members = [item.get_instance_id() for item in root.find(
+            subject.get_instance_id(), _predicate("total_seconds", 300),
+        )]
+        total = root.record(dependent)["properties"]["total_seconds"]
+        assert root.transaction_info() == attempt
+        assert earlier.record(config)["properties"]["title"] == "early"
+        with pytest.raises(NotThere):
+            earlier.get_instance(future)
+        assert root.record(config)["properties"]["title"] == "much later"
+        assert (observed, members, total) == (
+            [("early", "early", "peer early", None), ("much later", "born after both edges")],
+            [dependent], 300,
+        )
+        root.rollback()
+        assert root.transaction_info() is None
+
+
+def test_native_delayed_cursor_reuses_accepted_intermediate_output(native_catalog):
+    path, identity, _, _ = native_catalog
+    with Catalog(path).open(database_id=identity) as storage:
+        root = storage.get_handle()
+        _, fixed, runner, (dependent, peer), _ = _publish_split(native_catalog, root, (125, 185))
+        subject = root.get_concept("NativeSplitRun")
+        first = subject.get_property("migration_head").value
+        second = _publish_native_transition(
+            native_catalog, subject.get_instance_id(), runner, "publish-combine",
+        )
+        target = root.get_instance(second).get_property("target_schema").value
+        calls = []
+        external = 7
+
+        def convert(invocation, old, new):
+            assert root.transaction_info().attempt == invocation.transaction == attempt.attempt
+            calls.append((invocation.record, invocation.migration, invocation.source_capture))
+            if invocation.migration == first:
+                minutes = (
+                    external if invocation.record == peer
+                    else new.reference(peer).get("whole_minutes").value
+                )
+                new.set("whole_minutes", PropertyValue(minutes, PropertyType.NUMBER))
+                remainder = int(invocation.record == dependent)
+                new.set("remaining_seconds", PropertyValue(remainder, PropertyType.NUMBER))
+            else:
+                assert invocation.migration == second
+                total = old.get("whole_minutes").value * 60 + old.get("remaining_seconds").value
+                new.set("total_seconds", PropertyValue(total, PropertyType.NUMBER))
+
+        runner.invoke = convert
+        root.start_transaction()
+        attempt = root.transaction_info()
+        delayed = iter(root.find(subject.get_instance_id(), _predicate("total_seconds", 421)))
+        assert root.record(peer)["properties"]["total_seconds"] == 420
+        external = 8
+        members = [row.get_instance_id() for row in delayed]
+        total = root.record(dependent)["properties"]["total_seconds"]
+        assert root.record(peer)["properties"]["total_seconds"] == 420
+        assert root.transaction_info() == attempt
+        receipts = {
+            f"{record}/{target}": root.get_keyed_property("migration_applied", f"{record}/{target}").value
+            for record in (dependent, peer)
+        }
+        root.rollback()
+        assert root.transaction_info() is None
+        for key, receipt in receipts.items():
+            with pytest.raises(NotThere):
+                root.get_keyed_property("migration_applied", key)
+            with pytest.raises(NotThere):
+                root.get_instance(receipt)
+        assert (members, total, [(record, edge) for record, edge, _ in calls]) == (
+            [dependent], 421, [(peer, first), (peer, second), (dependent, first), (dependent, second)],
+        )
+        peer_source, dependent_source = [source for _, edge, source in calls if edge == first]
+        assert peer_source == dependent_source
+        assert peer_source.version == fixed.get_version()
+        assert peer_source.transaction_uuid is None
+        assert fixed.get(peer).duration_seconds == 185
+
+
+def test_native_ancestor_receipt_requires_unchanged_earlier_reference_input(native_catalog):
+    path, identity, _, _ = native_catalog
+    catalog = Catalog(path)
+    with catalog.open(database_id=identity) as storage:
+        root = storage.get_handle()
+        child = control = None
+
+        def before_cutover(publisher, records):
+            nonlocal child, control
+            child = publisher.create_handle(HandleEnum.OVERLAY)
+            control = publisher.create_handle(HandleEnum.OVERLAY)
+            with child.transaction():
+                child.set(records[1], "title", "overlay old source")
+
+        _, _, root_runner, (record, dependency), _ = _publish_split(
+            native_catalog, root, (125, 185), before_publish=before_cutover,
+        )
+        child_id = child.get_id()
+        root_id = root.get_id()
+        transition_id = root.get_concept("NativeSplitRun").get_property("migration_head").value
+        transition = root.get_instance(transition_id)
+
+        def receipt_key(owner_id):
+            binding = transition.get_keyed_property("bindings", owner_id).value
+            target_schema = root.get_instance(binding).get_property("target_schema").value
+            return f"{record}/{target_schema}"
+
+        child_key = receipt_key(child_id)
+        control_key = receipt_key(control.get_id())
+        root_key = receipt_key(root_id)
+
+        def monitor(runner):
+            invoke = runner.invoke
+            observed = []
+
+            def convert(invocation, old, new):
+                invoke(invocation, old, new)
+                if invocation.record == record:
+                    title = old.reference(dependency).get("title").value
+                    observed.append(title)
+                    if title == "overlay old source":
+                        new.set("whole_minutes", PropertyValue(70, PropertyType.NUMBER))
+
+            runner.invoke = convert
+            return observed
+
+        child_runner = RecordingRunner(child)
+        configure_runner(ObjectHandle(child), child_runner)
+        child_titles = monitor(child_runner)
+        root_titles = monitor(root_runner)
+
+        assert child.record(record)["properties"]["whole_minutes"] == 70
+        assert child_titles == ["overlay old source"]
+        discarded = child.get_keyed_property("migration_applied", child_key).value
+        assert root.transaction_info() is None
+        assert not root_titles
+        child.rollback()
+        assert child.transaction_info() is None
+        with pytest.raises(NotThere):
+            child.get_keyed_property("migration_applied", child_key)
+
+        assert root.record(record)["properties"]["whole_minutes"] == 2
+        assert root_titles == ["185 seconds"]
+        root.commit()
+        parent_receipt = root.get_keyed_property("migration_applied", root_key).value
+        root_version = root.get_version()
+
+        control_runner = RecordingRunner(control)
+        configure_runner(ObjectHandle(control), control_runner)
+        assert control.record(record)["properties"]["whole_minutes"] == 2
+        assert control.transaction_info() is None
+        assert not control_runner.records
+        with control.transaction():
+            control.set(dependency, "title", "target-only control")
+        assert control.record(record)["properties"]["whole_minutes"] == 2
+        assert control.transaction_info() is None
+        assert record not in control_runner.records
+        with pytest.raises(NotThere):
+            control.get_keyed_property("migration_applied", control_key)
+
+        expected = child.record(record)
+        assert expected["properties"]["whole_minutes"] == 70
+        assert child_titles == ["overlay old source", "overlay old source"]
+        assert child.transaction_info() is not None
+        accepted = child.get_keyed_property("migration_applied", child_key).value
+        assert accepted != discarded
+        receipt = child.record(accepted)
+        assert receipt["properties"]["owner_uuid"] == child_id
+        assert receipt["properties"]["record_uuid"] == record
+        assert json.loads(receipt["properties"]["path"]) == [transition_id]
+
+        def dependency_title_evidence(owner, applied):
+            reads = json.loads(owner.get_instance(applied).get_property("read_set").value)
+            row, = [
+                evidence for evidence in reads
+                if evidence["record"] == dependency and evidence["property"] == "title"
+                and evidence["kind"] == "slot" and evidence["side"] == "source"
+            ]
+            assert row["handle"] == owner.get_id()
+            assert row["step"] == transition_id
+            return row["digest"]
+
+        assert dependency_title_evidence(child, accepted) != dependency_title_evidence(root, parent_receipt)
+        child.commit()
+        assert root.get_version() == root_version
+        assert root.get_keyed_property("migration_applied", root_key).value == parent_receipt
+        configure_runner(ObjectHandle(child), None)
+
+        def assert_child(receiver):
+            assert receiver.record(record) == expected
+            assert receiver.get_keyed_property("migration_applied", child_key).value == accepted
+            assert receiver.record(accepted) == receipt
+            with pytest.raises(NotThere):
+                receiver.get_instance(discarded)
+            assert receiver.transaction_info() is None
+
+        assert_child(child)
+
+    def reopen_child(storage):
+        return next(item for item in storage.get_handle().iterator() if item.get_id() == child_id)
+
+    with catalog.open(database_id=identity, read_only=True) as reopened:
+        assert_child(reopen_child(reopened))
+    files, working_root = _displace_working_set(path, _root_journal(path, catalog, identity), child_id)
+    assert not tuple(files.glob(working_root))
+    with catalog.open(database_id=identity) as rebuilt:
+        assert_child(reopen_child(rebuilt))
+        assert tuple(files.glob(working_root))
