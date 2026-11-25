@@ -212,6 +212,7 @@ const char *operation_name(f::IoFault operation) noexcept {
 }
 
 void translate() noexcept;
+void translate_migration_failure(const gyldan::core::MigrationFailure &error) noexcept;
 
 void expose_cleanup(PyObject *primary, const std::exception_ptr &failure) noexcept {
     if (!failure) {
@@ -335,6 +336,8 @@ void translate() noexcept {
         throw;
     } catch (const MigrationPythonException &error) {
         error.restore();
+    } catch (const gyldan::core::MigrationFailure &error) {
+        translate_migration_failure(error);
     } catch (const s::JournalError &error) {
         translate_journal(error);
     } catch (const gyldan::core::CommitOutcomeUnknown &error) {

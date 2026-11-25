@@ -62,3 +62,6 @@
     Advance native cursors as their Python iterators consume rows. Suspend
     connection locking at Python runner entry and reacquire it before native
     work resumes, after any concurrent storage close has withdrawn its writer.
+    Report conversion failures as Core Py `MigrationFailed` with their
+    migration, receiving handle, record, phase, and affected property and key
+    when available. Preserve the original Python exception as the cause.

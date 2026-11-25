@@ -410,26 +410,26 @@ struct MigrationAssignmentFailure {
 
 using MigrationAssignmentFailures = std::vector<MigrationAssignmentFailure>;
 
-std::exception_ptr escaping_assignment(PyObject *error,
-                                      const MigrationAssignmentFailures &assignments) {
-    const auto find = [&](PyObject *identity) -> std::exception_ptr {
+const MigrationAssignmentFailure *escaping_assignment(
+    PyObject *error, const MigrationAssignmentFailures &assignments) {
+    const auto find = [&](PyObject *identity) -> const MigrationAssignmentFailure * {
         for (const auto &assignment : assignments) {
             if (assignment.python.get() == identity) {
-                return assignment.native;
+                return &assignment;
             }
         }
-        return {};
+        return nullptr;
     };
     if (auto original = find(error)) {
         return original;
     }
     if (assignments.empty()) {
-        return {};
+        return nullptr;
     }
     PyOwner cause(PyException_GetCause(error));
     auto original = find(cause.get());
     if (!original) {
-        return {};
+        return nullptr;
     }
     // The stored-source runner wraps its escaping error explicitly. An
     // implicit __context__ or a new ordinary error is a different failure.
@@ -439,10 +439,10 @@ std::exception_ptr escaping_assignment(PyObject *error,
                              : nullptr);
     if (!failure_type.get()) {
         PyErr_Clear();
-        return {};
+        return nullptr;
     }
     return reinterpret_cast<PyObject *>(Py_TYPE(error)) == failure_type.get()
-               ? original : std::exception_ptr{};
+               ? original : nullptr;
 }
 
 [[noreturn]] void migration_runner_exception(const MigrationAssignmentFailures &assignments = {}) {
@@ -453,7 +453,13 @@ std::exception_ptr escaping_assignment(PyObject *error,
         throw MigrationPythonException{std::move(error)};
     }
     if (const auto original = escaping_assignment(error.get(), assignments)) {
-        std::rethrow_exception(original);
+        try {
+            std::rethrow_exception(original->native);
+        } catch (const c::MigrationAssignmentError &assignment) {
+            throw c::MigrationAssignmentError(
+                assignment, assignment.slot(), assignment.definition(), assignment.report_reason(),
+                std::make_exception_ptr(MigrationPythonException{original->python}));
+        }
     }
     PyOwner reason(PyObject_GetAttrString(error.get(), "reason"));
     const char *name = reason.get() && PyUnicode_Check(reason.get()) ?
@@ -496,6 +502,110 @@ std::exception_ptr escaping_assignment(PyObject *error,
         }
     }
     throw MigrationRunnerException<c::ValueError>(Value::migration_failed, std::move(error));
+}
+
+const char *migration_failure_phase(c::MigrationFailurePhase phase) {
+    switch (phase) {
+    case c::MigrationFailurePhase::load:
+        return "load";
+    case c::MigrationFailurePhase::copy:
+        return "copy";
+    case c::MigrationFailurePhase::execute:
+        return "execute";
+    case c::MigrationFailurePhase::validate:
+        return "validate";
+    case c::MigrationFailurePhase::attach:
+        return "attach";
+    }
+    throw c::ValueError(c::ValueFault::invalid_migration);
+}
+
+PyObject *migration_failure_cause(const std::exception_ptr &cause) {
+    if (!cause) {
+        return nullptr;
+    }
+    try {
+        std::rethrow_exception(cause);
+    } catch (...) {
+        translate();
+        return PyErr_GetRaisedException();
+    }
+}
+
+bool migration_failure_coordinate(PyObject *error, const char *name, PyObject *coordinate) {
+    PyOwner existing(PyObject_GetAttrString(error, name));
+    if (!existing.get()) {
+        throw PythonFailure{};
+    }
+    const auto same = PyObject_RichCompareBool(existing.get(), coordinate, Py_EQ);
+    if (same < 0) {
+        throw PythonFailure{};
+    }
+    return same != 0;
+}
+
+void translate_migration_failure(const c::MigrationFailure &error) noexcept {
+    try {
+        const auto &detail = error.detail();
+        PyOwner package(PyImport_ImportModule("gyldan_core"));
+        if (!package.get()) {
+            throw PythonFailure{};
+        }
+        PyOwner kind(PyObject_GetAttrString(package.get(), "MigrationFailed"));
+        PyOwner migration(model_text(detail.migration.text()));
+        PyOwner handle(model_text(detail.handle.text()));
+        PyOwner record(migration_uuid(detail.record));
+        if (!kind.get() || !migration.get() || !handle.get() || !record.get()) {
+            throw PythonFailure{};
+        }
+        PyOwner cause(migration_failure_cause(error.cause()));
+        if (cause.get() && reinterpret_cast<PyObject *>(Py_TYPE(cause.get())) == kind.get()) {
+            // Stored Python already knows the load/execute distinction and
+            // owns the original Python cause. Keep that exact exception when
+            // Engine has no more specific failure location.
+            if (detail.phase == c::MigrationFailurePhase::execute && detail.property.empty() &&
+                !detail.key &&
+                migration_failure_coordinate(cause.get(), "migration_uuid", migration.get()) &&
+                migration_failure_coordinate(cause.get(), "handle_uuid", handle.get()) &&
+                migration_failure_coordinate(cause.get(), "record_uuid", record.get())) {
+                PyErr_SetRaisedException(cause.release());
+                return;
+            }
+            if (auto *original = PyException_GetCause(cause.get())) {
+                cause = PyOwner(original);
+            }
+        }
+        PyOwner args(PyTuple_Pack(3, migration.get(), handle.get(), record.get()));
+        PyOwner kwargs(PyDict_New());
+        if (!args.get() || !kwargs.get()) {
+            throw PythonFailure{};
+        }
+        core_field(kwargs.get(), "phase", PyUnicode_FromString(migration_failure_phase(detail.phase)));
+        core_field(kwargs.get(), "reason", model_text(detail.reason));
+        if (!detail.property.empty()) {
+            core_field(kwargs.get(), "property", model_text(detail.property));
+        }
+        if (detail.key) {
+            PyOwner key_type(PyObject_GetAttrString(package.get(), "QueryKey"));
+            PyOwner key(model_key(*detail.key));
+            if (!key_type.get() || !key.get()) {
+                throw PythonFailure{};
+            }
+            core_field(kwargs.get(), "key", PyObject_CallOneArg(key_type.get(), key.get()));
+        }
+        PyOwner failure(PyObject_Call(kind.get(), args.get(), kwargs.get()));
+        if (!failure.get()) {
+            throw PythonFailure{};
+        }
+        if (cause.get()) {
+            PyException_SetCause(failure.get(), cause.release());
+        }
+        PyErr_SetRaisedException(failure.release());
+    } catch (const PythonFailure &) {
+        // The C API left the allocation or construction error active.
+    } catch (...) {
+        translate();
+    }
 }
 
 struct MigrationProxyScope {

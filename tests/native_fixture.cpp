@@ -58,16 +58,27 @@ struct MigrationFixtureAccess {
         std::erase_if(target.properties, [](const auto &property) {
             return property.name == "duration_seconds";
         });
-        for (const auto *name : {"whole_minutes", "remaining_seconds"}) {
-            target.properties.push_back({session->next(), name, c::PropertyType::number,
-                                         c::Required::required, {}, {}});
-        }
+        c::PropertyDefinition minutes{
+            session->next(), "whole_minutes", c::PropertyType::number,
+            c::Required::required, {}, {}};
+        minutes.validator =
+            R"({"op":"ge","left":{"kind":"$self"},"right":{"kind":"literal","type":"integer","data":"0"}})";
+        target.properties.push_back(std::move(minutes));
+        target.properties.push_back({session->next(), "remaining_seconds", c::PropertyType::number,
+                                     c::Required::required, {}, {}});
         const std::string source =
             "class SplitDuration:\n"
             "    def migrator(self, old, new):\n"
-            "        if old.duration_seconds < 0:\n"
+            "        duration = old.duration_seconds\n"
+            "        if duration == -2:\n"
+            "            new.whole_minutes = 1\n"
+            "            return\n"
+            "        if duration == -3:\n"
+            "            new.whole_minutes = -1\n"
+            "            return\n"
+            "        if duration < 0:\n"
             "            raise ValueError('duration must be nonnegative')\n"
-            "        new.whole_minutes, new.remaining_seconds = divmod(old.duration_seconds, 60)\n";
+            "        new.whole_minutes, new.remaining_seconds = divmod(duration, 60)\n";
         const auto prepared = root.prepare_schema_change({
             subject, "fixture_split_duration", {target},
             c::PythonMigrationScript{source, "SplitDuration", std::move(manifest),
@@ -81,18 +92,40 @@ struct MigrationFixtureAccess {
         if (pin == capture.views.end() || !pin->source || !pin->target || !pin->issues.empty()) {
             throw std::invalid_argument("incomplete split fixture schema");
         }
-        auto after = *pin->target;
-        auto layers = pin->source->anchor.layers();
-        layers.front().change = layers.front().change.next();
-        after.anchor = c::Version(std::move(layers));
-        const migration::StoredBinding binding{
-            session->next(), unit->id, *pin->source, after, pin->source->anchor,
-            migration::BindingRole::publisher, false, capture.topology_digest(),
-            c::migration_encoding::digest("fixture scan")};
+        const auto next_change = pin->source->anchor.layers().front().change.next();
+        const auto target_at_publication = [&](const auto &selected) {
+            auto target_schema = *selected.target;
+            if (selected.affected) {
+                auto layers = selected.source->anchor.layers();
+                const auto publisher = std::ranges::find(layers, unit->id, &c::LayerChange::handle);
+                if (publisher == layers.end()) {
+                    throw std::invalid_argument("split fixture binding lacks publisher ancestry");
+                }
+                publisher->change = next_change;
+                target_schema.anchor = c::Version(std::move(layers));
+            }
+            return target_schema;
+        };
+        std::vector<migration::StoredBinding> bindings;
+        for (const auto &selected : capture.views) {
+            if (!selected.source || !selected.target || !selected.issues.empty()) {
+                throw std::invalid_argument("incomplete split fixture binding");
+            }
+            const auto role = selected.topology.handle == unit->id
+                                  ? migration::BindingRole::publisher
+                                  : selected.affected ? migration::BindingRole::overlay
+                                                      : migration::BindingRole::cow_retained;
+            bindings.push_back({
+                session->next(), selected.topology.handle, *selected.source,
+                target_at_publication(selected), selected.source->anchor, role,
+                selected.topology.closed, capture.topology_digest(),
+                c::migration_encoding::digest("fixture scan")});
+        }
         const migration::StoredTransition step{
-            capture.migration, subject, capture.proposal().name, *pin->source, after,
+            capture.migration, subject, capture.proposal().name, *pin->source,
+            target_at_publication(*pin),
             capture.proposal().script, {}, {}, {}, capture.proposal().validator_policy,
-            {binding}, c::migration_encoding::digest("fixture assessment")};
+            std::move(bindings), c::migration_encoding::digest("fixture assessment")};
         auto batch = migration::transition_batch(view, step);
         for (const auto definition : capture.effects.definitions) {
             batch.instances.push_back({definition, c::builtins::property_id});
