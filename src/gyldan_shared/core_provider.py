@@ -261,6 +261,10 @@ class CoreHandle(NativeHandle, Handle):
         reject_migration_reentry()
         return self._core("ensure_migrated", _uuid(instance_id))
 
+    def run_migrations(self, concept_id):
+        reject_migration_reentry()
+        return self._core("run_migrations", _uuid(concept_id))
+
     def set_migration_runner(self, runner):
         reject_migration_reentry()
         from ._migration import NativeMigrationRunner

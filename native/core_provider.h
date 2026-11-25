@@ -680,6 +680,7 @@ bool core_mutates_handle(std::string_view operation) {
         "begin", "commit", "rollback", "close_handle", "create_instance", "set", "remove",
         "define_property", "use_property", "set_store", "create_handle", "merge_to_parent",
         "set_migration_runner", "install_migrations", "ensure_migrated", "stage_schema_change",
+        "run_migrations",
     };
     return std::find(std::begin(mutations), std::end(mutations), operation) != std::end(mutations);
 }
@@ -758,6 +759,11 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
             const auto instance = id(0);
             return PyBool_FromLong(run_callback_handle(
                 [&](auto &pinned) { return pinned.ensure_migrated(instance); }));
+        }
+        if (op == "run_migrations") {
+            const auto concept_id = id(0);
+            return PyLong_FromSize_t(run_callback_handle(
+                [&](auto &pinned) { return pinned.run_migrations(concept_id); }));
         }
         if (op == "set_migration_runner") {
             std::shared_ptr<c::MigrationRunner> runner;
