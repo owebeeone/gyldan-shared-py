@@ -43,7 +43,21 @@ class OptionalConverter:
 """
 
 
-def _approve_merge(handle, backend, subject, definition, class_name, source, outputs):
+@concept(name="MigrationRun")
+class FlattenedMap:
+    title: str
+    duration_seconds: int
+    total: int = concept_property(required=True)
+
+
+FLATTEN_MAP_SOURCE = """\
+class FlattenParts:
+    def migrator(self, old, new):
+        new.total = int(sum(old.parts.values()))
+"""
+
+
+def _approve_merge(handle, backend, subject, definition, class_name, source, outputs, *, input_name="duration_seconds"):
     draft = prepare_schema_change(handle, {
         "name": "merge_duration",
         "definition": definition,
@@ -52,7 +66,7 @@ def _approve_merge(handle, backend, subject, definition, class_name, source, out
     old_graph = backend.schema(subject)[subject]
     prepared = prepare_schema_change(handle, replace(
         draft.proposal,
-        input_definitions=tuple(prop.identity for prop in old_graph.properties if prop.name == "duration_seconds"),
+        input_definitions=tuple(prop.identity for prop in old_graph.properties if prop.name == input_name),
         output_definitions=tuple(
             prop.identity for prop in draft.proposal.target_graph[0].properties
             if prop.name in outputs
@@ -393,3 +407,147 @@ def test_same_edge_merge_uses_lazy_overlay_outputs_and_owned_legacy_input(native
     with catalog.open(database_id=identity) as rebuilt:
         assert_recovered(rebuilt)
         assert tuple(files.glob(working_root))
+
+
+def test_merge_all_carries_a_current_derived_class_and_record_in_one_hop(native_catalog):
+    path, identity, _, _ = native_catalog
+    catalog = Catalog(path)
+    derived_name = "ChildDerivedRun"
+
+    with catalog.open(database_id=identity) as storage:
+        root, objects, _, _ = _run_records(storage, 125)
+        subject = root.get_concept("MigrationRun").get_instance_id()
+        head, target = _approve_split(objects, root, subject)
+        child = root.create_handle(HandleEnum.COW)
+        child_id = child.get_id()
+        with child.transaction():
+            derived = child.define_concept(derived_name, {"memo": "string"}, extends=("MigrationRun",))
+        child_objects = ObjectHandle(child)
+        with child_objects.transaction():
+            record = instance_id(child_objects.create(
+                derived_name, title="current in child", whole_minutes=7, remaining_seconds=2, memo="child definition",
+            ))
+        child_version = child.get_version()
+        child_memo = child.get_concept(derived_name).get_property_definition("memo").get_instance_id()
+        child_receipt = _receipt(child, record, target)
+        child_payload = child.record(child_receipt)
+        assert child_payload["properties"]["kind"] == "created"
+        source_record = child.record(record)
+        before = root.get_version()
+        with pytest.raises(NotThere):
+            root.get_concept(derived_name)
+        with pytest.raises(NotThere):
+            root.get_instance(record)
+
+        assert child.merge() == before.layers[0].change_number + 1
+        committed = root.get_version()
+        assert committed.layers[0].change_number == before.layers[0].change_number + 1
+        assert child.get_version() == child_version and child.transaction_info() is None
+        assert child.record(child_receipt) == child_payload
+        receipt = _receipt(root, record, target)
+        payload = root.record(receipt)
+        assert receipt != child_receipt and payload["properties"]["kind"] == "created"
+        assert payload["properties"]["owner_uuid"] == root.get_id()
+        assert payload["properties"]["record_uuid"] == record
+        assert root.get_instance(receipt).get_property("concept").value == derived
+
+    def check(root, child):
+        assert root.get_version() == committed and child.get_version() == child_version
+        assert _head(root) == head and _head(child) == head
+        definition = root.get_concept(derived_name)
+        assert definition.get_instance_id() == derived and root.concept_is_a(derived, subject)
+        assert definition.get_property_definition("memo").get_instance_id() == child_memo
+        assert root.get_instance(record).get_concept_id() == derived
+        assert root.record(record) == child.record(record) == source_record
+        assert root.reading(record, "whole_minutes").value.value == 7
+        assert root.reading(record, "remaining_seconds").value.value == 2
+        assert root.reading(record, "memo").value.value == "child definition"
+        assert _receipt(root, record, target) == receipt and root.record(receipt) == payload
+        assert _receipt(child, record, target) == child_receipt and child.record(child_receipt) == child_payload
+        assert root.transaction_info() is child.transaction_info() is None
+
+    def check_reopened(storage):
+        root = storage.get_handle("root")
+        child = next(item for item in root.iterator() if item.get_id() == child_id)
+        check(root, child)
+
+    with catalog.open(database_id=identity, read_only=True) as reopened:
+        check_reopened(reopened)
+    files, working_root = _displace_working_set(path, _root_journal(path, catalog, identity), identity)
+    assert not tuple(files.glob(working_root))
+    with catalog.open(database_id=identity) as reconstructed:
+        check_reopened(reconstructed)
+        assert tuple(files.glob(working_root))
+
+
+def test_merge_maps_last_key_tombstones_and_requires_the_remaining_map_entries(native_catalog):
+    path, identity, _, _ = native_catalog
+    catalog = Catalog(path)
+    key = "only"
+    with catalog.open(database_id=identity) as storage:
+        root, objects, _, records = _run_records(storage, 125, 185, 245)
+        named_record, all_record, partial_record = map(instance_id, records)
+        subject = root.get_concept("MigrationRun")
+        with root.transaction():
+            parts = subject.define_property("parts", PropertyType.NUMBER, False)
+            root.get_instance(parts).set_property("shape", PropertyValue("map", PropertyType.STRING))
+            for record in (named_record, all_record, partial_record):
+                root.get_instance(record).set_keyed_property("parts", key, PropertyValue(50, PropertyType.NUMBER))
+            root.get_instance(partial_record).set_keyed_property("parts", "kept", PropertyValue(7, PropertyType.NUMBER))
+        named = root.create_handle(HandleEnum.COW)
+        whole = root.create_handle(HandleEnum.COW)
+        with named.transaction():
+            for record in (named_record, partial_record):
+                named.get_instance(record).remove_keyed_property("parts", key)
+        with whole.transaction():
+            whole.get_instance(all_record).remove_keyed_property("parts", key)
+        named_id, whole_id = named.get_id(), whole.get_id()
+        named_version, whole_version = named.get_version(), whole.get_version()
+        _, target = _approve_merge(
+            objects, root, subject.get_instance_id(), FlattenedMap, "FlattenParts", FLATTEN_MAP_SOURCE,
+            {"total"}, input_name="parts",
+        )
+
+        before = root.get_version()
+        with pytest.raises(NotAcceptable, match="migration_dependency_missing"):
+            named.merge_to_parent({PropertyKey(named_record, "parts", "never_selected")})
+        assert root.get_version() == before
+        with pytest.raises(NotThere):
+            _receipt(root, named_record, target)
+        with pytest.raises(NotAcceptable, match="migration_dependency_missing"):
+            named.merge_to_parent({PropertyKey(partial_record, "parts", key)})
+        assert root.get_version() == before
+        with pytest.raises(NotThere):
+            _receipt(root, partial_record, target)
+
+        assert named.merge_to_parent({PropertyKey(named_record, "parts", key)}) == before.layers[0].change_number + 1
+        assert whole.merge() == before.layers[0].change_number + 2
+        assert named.merge_to_parent({
+            PropertyKey(partial_record, "parts", key),
+            PropertyKey(partial_record, "parts", "kept"),
+        }) == before.layers[0].change_number + 3
+        committed = root.get_version()
+        expected = {named_record: 0, all_record: 0, partial_record: 7}
+        receipts = {record: root.record(_receipt(root, record, target)) for record in expected}
+        assert all(row["properties"]["kind"] == "converted" for row in receipts.values())
+        assert named.get_version() == named_version and whole.get_version() == whole_version
+        assert root.transaction_info() is named.transaction_info() is whole.transaction_info() is None
+
+    with catalog.open(database_id=identity, read_only=True) as reopened:
+        root = reopened.get_handle("root")
+        children = {child.get_id(): child for child in root.iterator()}
+        assert root.get_version() == committed
+        for record, total in expected.items():
+            assert root.reading(record, "total").value.value == total
+            assert root.record(_receipt(root, record, target)) == receipts[record]
+        for child_id, version, records in (
+            (named_id, named_version, (named_record, partial_record)),
+            (whole_id, whole_version, (all_record,)),
+        ):
+            child = children[child_id]
+            assert child.get_version() == version and child.transaction_info() is None
+            for record in records:
+                with pytest.raises(NotThere):
+                    child.get_instance(record).get_keyed_property("parts", key)
+                with pytest.raises(NotThere):
+                    _receipt(child, record, target)
