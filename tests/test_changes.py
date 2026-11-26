@@ -306,7 +306,9 @@ def test_activity_and_rescan_wake_every_monitor():
 
 def test_activity_wakes_again_on_the_follow_up_backoff():
     # The event comes before the publication it announces, so one activity
-    # wakes the monitors now and once per follow-up, then stays quiet.
+    # wakes the monitors now and again on the follow-up backoff, then stays
+    # quiet. Follow-ups that are overdue together are delivered as one wake,
+    # so a delayed waker thread gives fewer wakes than there are follow-ups.
     monitor = _Monitor()
     gate = threading.Event()
 
@@ -319,12 +321,17 @@ def test_activity_wakes_again_on_the_follow_up_backoff():
         "unused", _Backend(Gated(["activity"])), identity_period=30)
     waker.add(monitor)
     try:
+        last_follow_up = changes_module.FOLLOW_UP[-1]
         started = time.monotonic()
         gate.set()
-        for _ in range(1 + len(changes_module.FOLLOW_UP)):
-            assert monitor.woken()
-        assert time.monotonic() - started >= changes_module.FOLLOW_UP[-1]
-        assert not monitor.woken(timeout=0.3)
+        assert monitor.woken()
+        wakes, last_wake = 1, time.monotonic()
+        # Each later wake is a follow-up. The loop ends on the first quiet
+        # stretch longer than the gap before the last follow-up.
+        while monitor.woken(timeout=last_follow_up + 0.5):
+            wakes, last_wake = wakes + 1, time.monotonic()
+        assert 2 <= wakes <= 1 + len(changes_module.FOLLOW_UP)
+        assert last_wake - started >= last_follow_up
     finally:
         waker.stop()
 
