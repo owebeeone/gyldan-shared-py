@@ -8,7 +8,7 @@ from stat import S_IWRITE
 from threading import Event
 
 import pytest
-from gyldan import ObjectHandle, query
+from gyldan import ObjectHandle, instance_id, query
 from gyldan.migrations import PythonMigrationRunner, configure_runner
 from gyldan_core import (
     Condition, HandleEnum, MigrationFailed, NotAcceptable, NotAllowed, NotThere,
@@ -134,6 +134,34 @@ def _publish_native_transition(native_catalog, subject, runner, command):
 def _root_journal(root, catalog, identity):
     journal = next(item.root_journal for item in catalog.databases() if item.database_id == identity)
     return root / ".gyldan" / journal
+
+
+def test_ordered_query_materializes_all_keys_in_callers_transaction(native_catalog):
+    root, identity, _, _ = native_catalog
+    with Catalog(root).open(database_id=identity) as storage:
+        backend = storage.get_handle()
+        objects, fixed, runner, records, _ = _publish_split(
+            native_catalog, backend, (125, 115, 185)
+        )
+        historical = query(fixed.get_class("NativeSplitRun"))
+        current = query(objects.get_class("NativeSplitRun"))
+        backend.start_transaction()
+        attempt = backend.transaction_info().attempt
+        first = current.order_by(current.remaining_seconds.desc()).first()
+        assert instance_id(first) == records[1]
+        assert set(runner.records) == set(records)
+        assert backend.transaction_info().attempt == attempt
+        backend.rollback()
+        subject = backend.get_concept("NativeSplitRun")
+        transition = backend.get_instance(subject.get_property("migration_head").value)
+        target = transition.get_property("target_schema").value
+        for record in records:
+            with pytest.raises(NotThere):
+                backend.get_keyed_property("migration_applied", f"{record}/{target}")
+        assert [instance_id(record) for record in
+                historical.order_by(historical.duration_seconds.asc())] == [
+                    records[1], records[0], records[2],
+                ]
 
 
 def _displace_working_set(root, journal, unit):

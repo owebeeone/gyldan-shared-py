@@ -15,6 +15,7 @@ from gyldan_core import (
     QueryCursor, QueryKey, QueryMetadata, QueryView, Version,
 )
 from gyldan_core.migrations import in_migration_callback, reject_migration_reentry
+from gyldan_core.query import _query_order
 from gyldan_core.values import _text, _uuid, _validate_tree_layout
 
 from .model import NativeHandle
@@ -361,8 +362,12 @@ class CoreHandle(NativeHandle, Handle):
     def instances_of(self, concept_id):
         return NativeQueryCursor(self, self._core("instances_of", _uuid(concept_id)))
 
-    def find(self, concept_id, condition):
-        return NativeQueryCursor(self, self._core("find", _uuid(concept_id), _condition(condition)))
+    def find(self, concept_id, condition, *, order=()):
+        terms = tuple((term.property_name, term.descending, term.missing == "first")
+                      for term in _query_order(order))
+        return NativeQueryCursor(
+            self, self._core("find", _uuid(concept_id), _condition(condition), terms)
+        )
 
     def _evaluate_graph(self, selection, params):
         """Evaluate a gyldan_core.graph selection natively in one captured view.

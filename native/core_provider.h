@@ -1047,9 +1047,30 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
                     database);
             }
             const auto condition = core_condition(item(1));
+            c::QueryOrder order;
+            auto *terms = item(2);
+            if (!PyTuple_Check(terms)) {
+                throw c::ValueError(c::ValueFault::invalid_query_order);
+            }
+            order.reserve(static_cast<std::size_t>(PyTuple_Size(terms)));
+            for (Py_ssize_t index = 0; index < PyTuple_Size(terms); ++index) {
+                auto *term = core_item(terms, index);
+                auto *descending = core_item(term, 1);
+                auto *missing_first = core_item(term, 2);
+                if (!PyBool_Check(descending) || !PyBool_Check(missing_first)) {
+                    throw c::ValueError(c::ValueFault::invalid_query_order);
+                }
+                order.push_back({model_text(core_item(term, 0)),
+                                 descending == Py_True ? c::SortDirection::descending
+                                                       : c::SortDirection::ascending,
+                                 missing_first == Py_True ? c::MissingPlacement::first
+                                                          : c::MissingPlacement::last});
+            }
             return core_wrap_cursor(
                 *owner, run_callback_handle(
-                            [&](const auto &pinned) { return pinned.find(concept_id, condition); }),
+                            [&](const auto &pinned) {
+                                return pinned.find(concept_id, condition, std::move(order));
+                            }),
                 database);
         }
         if (op == "graph_track" || op == "graph_advance") {
