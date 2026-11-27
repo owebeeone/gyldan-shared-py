@@ -1251,12 +1251,18 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
             if (mode != "overlay" && mode != "cow") {
                 throw std::invalid_argument("unknown child handle mode");
             }
+            const gyldan::base::TreeLayout layout{PyLong_AsUnsignedLongLong(item(2)),
+                                                   PyLong_AsUnsignedLongLong(item(3))};
+            if (PyErr_Occurred()) {
+                throw PythonFailure{};
+            }
             return wrap_handle(*owner,
                                model_run(*owner,
                                          [&] {
                                              return handle().create_handle(
                                                  mode == "overlay" ? c::HandleMode::overlay
-                                                                   : c::HandleMode::cow);
+                                                                   : c::HandleMode::cow,
+                                                 layout);
                                          }),
                                database);
         }

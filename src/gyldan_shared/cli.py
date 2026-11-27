@@ -24,6 +24,8 @@ def parser():
     commands = result.add_subparsers(dest="command", required=True)
     create = commands.add_parser("create", help="create a database and its builtin schema")
     create.add_argument("name")
+    create.add_argument("--bplus-node-size", type=int, choices=(8, 64), default=8)
+    create.add_argument("--radix-node-size", type=int, choices=(8, 64), default=64)
     create.add_argument("--allow-best-effort-directory-creation", action="store_true",
                         help="allow creation on local ReFS without confirmed directory durability")
     create.add_argument("--quiet-warnings", action="store_true",
@@ -91,7 +93,9 @@ def execute(args):
         return [asdict(info) for info in catalog.databases()]
     if args.command == "create":
         policy = ("allow_best_effort" if args.allow_best_effort_directory_creation else "required")
-        with catalog.create(args.name, log_level=args.log_level, directory_durability=policy) as database:
+        with catalog.create(args.name, log_level=args.log_level, directory_durability=policy,
+                            bplus_node_size=args.bplus_node_size,
+                            radix_node_size=args.radix_node_size) as database:
             if not args.quiet_warnings:
                 for warning in database.creation_warnings:
                     print(f"gyldan-shared: warning: {warning.message} ({warning.path})", file=sys.stderr)

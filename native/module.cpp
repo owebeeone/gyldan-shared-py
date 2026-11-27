@@ -468,6 +468,10 @@ void translate() noexcept {
             reason = "invalid_segment_size";
             break;
         }
+        case gyldan::core::ValueFault::invalid_tree_layout: {
+            reason = "invalid_tree_layout";
+            break;
+        }
         case gyldan::core::ValueFault::invalid_version: {
             reason = "invalid_version";
             break;
@@ -761,9 +765,11 @@ PyObject *create_database(PyObject *, PyObject *args) {
     const char *level = nullptr;
     const char *directory = nullptr;
     unsigned long long capacity = 0;
+    unsigned long long bplus_node_size = 0;
+    unsigned long long radix_node_size = 0;
     int best_effort = 0;
-    if (!PyArg_ParseTuple(args, "sszzKp", &path, &stem, &level, &directory, &capacity,
-                          &best_effort)) {
+    if (!PyArg_ParseTuple(args, "sszzKpKK", &path, &stem, &level, &directory, &capacity,
+                          &best_effort, &bplus_node_size, &radix_node_size)) {
         return nullptr;
     }
     try {
@@ -779,6 +785,7 @@ PyObject *create_database(PyObject *, PyObject *args) {
                 }
             }
             s::Options options{};
+            options.tree_layout = {bplus_node_size, radix_node_size};
             if (best_effort) {
                 options.directory_durability = s::DirectoryCreationPolicy::allow_best_effort;
             }

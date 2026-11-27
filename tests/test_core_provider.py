@@ -19,6 +19,81 @@ from gyldan_core.conformance.query_cases import QueryCases
 import gyldan_shared as shared
 
 
+def test_per_handle_tree_layout_survives_reopen_and_journal_rebuild(tmp_path, filesystem_at):
+    if filesystem_at(tmp_path) not in (None, "NTFS"):
+        pytest.skip("Fresh native database creation requires a supported filesystem")
+
+    class LayoutRecord:
+        number: int
+
+    def header_layout(path, offset):
+        with path.open("rb") as stream:
+            common_size = int.from_bytes(stream.read(32)[24:28], "big")
+            stream.seek(common_size + offset)
+            return tuple(int.from_bytes(stream.read(2), "big") for _ in range(2))
+
+    path = tmp_path / "catalog"
+    catalog = shared.Catalog(path)
+    with pytest.raises(NotAcceptable, match="invalid_tree_layout"):
+        catalog.create("layout", radix_node_size=16)
+    assert not path.exists()
+    with catalog.create("layout", bplus_node_size=64, radix_node_size=8) as database:
+        root = database.get_handle()
+        root_id = root.get_id()
+        with pytest.raises(NotAcceptable, match="invalid_tree_layout"):
+            root.create_handle(HandleEnum.OVERLAY, bplus_node_size=True)
+        assert len(tuple(root.iterator())) == 1
+        parent = ObjectHandle(root)
+        with parent.transaction():
+            parent.define(LayoutRecord)
+        with parent.transaction():
+            parent_ids = [instance_id(parent.create("LayoutRecord", number=i)) for i in range(80)]
+        child = root.create_handle(HandleEnum.COW)
+        child_id = child.get_id()
+        child_objects = ObjectHandle(child)
+        with child_objects.transaction():
+            child_objects.get(parent_ids[0]).number = -1
+            child_record = child_objects.create("LayoutRecord", number=100)
+            child_record_id = instance_id(child_record)
+        sibling = parent.create_handle(HandleEnum.OVERLAY, bplus_node_size=64, radix_node_size=64)
+        sibling_id = sibling.get_version().layers[0].handle_uuid
+
+    files = path / ".gyldan"
+
+    def working_root(handle_id):
+        return next(files.glob(f"*.u{handle_id.replace('-', '')}.*.root.gyldan"))
+
+    assert header_layout(working_root(root_id), 20) == (64, 8)
+    assert header_layout(working_root(child_id), 20) == (8, 64)
+    assert header_layout(working_root(sibling_id), 20) == (64, 64)
+    assert header_layout(files / "layout.jrnl", 40) == (64, 8)
+    child_journal = next(files.glob(f"*.u{child_id.replace('-', '')}.jrnl"))
+    assert header_layout(child_journal, 40) == (8, 64)
+
+    def verify(database):
+        root = database.get_handle()
+        handles = {handle.get_id(): handle for handle in root.iterator()}
+        parent = ObjectHandle(root)
+        child = ObjectHandle(handles[child_id])
+        sibling = ObjectHandle(handles[sibling_id])
+        assert [parent.get(identity).number for identity in parent_ids] == list(range(80))
+        assert child.get(parent_ids[0]).number == -1
+        assert child.get(child_record_id).number == 100
+        assert sibling.get(parent_ids[0]).number == 0
+
+    with catalog.open(name="layout", read_only=True) as database:
+        verify(database)
+    displaced = tmp_path / "working-copies"
+    displaced.mkdir()
+    for file in files.glob("*.gyldan"):
+        file.replace(displaced / file.name)
+    with catalog.open(name="layout") as database:
+        verify(database)
+    assert header_layout(working_root(root_id), 20) == (64, 8)
+    assert header_layout(working_root(child_id), 20) == (8, 64)
+    assert header_layout(working_root(sibling_id), 20) == (64, 64)
+
+
 class TestNativeModel(ModelCases):
     pass
 

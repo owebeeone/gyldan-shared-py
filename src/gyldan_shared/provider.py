@@ -11,7 +11,7 @@ from gyldan_core import (
     TransactionOutcome, TransactionStatus,
 )
 from gyldan_core.migrations import in_migration_callback, reject_migration_reentry
-from gyldan_core.values import _text, _uuid
+from gyldan_core.values import _text, _uuid, _validate_tree_layout
 
 from . import _logging
 
@@ -228,12 +228,14 @@ def open_database(path, *, database_id=None, name=None, root_journal=None,
 
 
 def create_database(path, name, *, log_level=None, log_directory=None, segment_size=None,
+                    bplus_node_size=8, radix_node_size=64,
                     directory_durability="required"):
     """Create with required directory sync or explicitly allow best effort on local ReFS."""
     from gyldan_core import validate_database_name
 
     reject_migration_reentry()
     validate_database_name(name)
+    _validate_tree_layout(bplus_node_size, radix_node_size)
     path = os.fspath(path)
     if not isinstance(path, str) or not path or "\0" in path:
         raise ValueError("database path must be a nonempty text path without NUL")
@@ -249,7 +251,8 @@ def create_database(path, name, *, log_level=None, log_directory=None, segment_s
         raise ValueError("directory_durability must be 'required' or 'allow_best_effort'")
     extension = importlib.import_module("gyldan_shared._native")
     capsule = extension.create_database(path, name, level, directory, segment_size or 0,
-                                        directory_durability == "allow_best_effort")
+                                        directory_durability == "allow_best_effort",
+                                        bplus_node_size, radix_node_size)
     try:
         database = NativeDatabaseSession(extension, capsule)
         if level is not None:

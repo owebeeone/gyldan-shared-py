@@ -23,7 +23,7 @@ Help does not open storage or load the native extension.
 
 | Command | Arguments and options | Result |
 | --- | --- | --- |
-| `create` | `NAME [--allow-best-effort-directory-creation] [--quiet-warnings]` | Create a database, initialize its root and return `database_id`, `name`, `version`. |
+| `create` | `NAME [--bplus-node-size N] [--radix-node-size N] [--allow-best-effort-directory-creation] [--quiet-warnings]` | Create a database, initialize its root and return `database_id`, `name`, `version`. |
 | `databases` | None | Inventory array: `name`, `root_journal`, `database_id`, `problems`. |
 | `info` | None | Selected database's `database_id` and current handle `version`. |
 | `versions` | None | Receiver-local committed change numbers, newest first. |
@@ -43,6 +43,10 @@ Notation: `[]` means optional; `|` selects one alternative. For `add` and `set`,
 exactly one of `--values` or `--file` is required. `define` defaults to an empty
 property-definition object and accepts at most one definition input option.
 All file inputs are UTF-8 JSON objects.
+
+For `create`, each node size accepts `8` or `64`. B+ defaults to `8` and
+radix defaults to `64`. The root retains these settings across reopen and
+journal rebuild.
 
 ### Listing and history options
 

@@ -15,7 +15,7 @@ from gyldan_core import (
     QueryCursor, QueryKey, QueryMetadata, QueryView, Version,
 )
 from gyldan_core.migrations import in_migration_callback, reject_migration_reentry
-from gyldan_core.values import _text, _uuid
+from gyldan_core.values import _text, _uuid, _validate_tree_layout
 
 from .model import NativeHandle
 
@@ -482,8 +482,9 @@ class CoreHandle(NativeHandle, Handle):
         visit(self)
         return iter(result)
 
-    def create_handle(self, mode, *, parents=()):
+    def create_handle(self, mode, *, parents=(), bplus_node_size=8, radix_node_size=64):
         reject_migration_reentry()
+        _validate_tree_layout(bplus_node_size, radix_node_size)
         if not isinstance(mode, HandleEnum):
             raise NotAcceptable("invalid_mode")
         if not isinstance(parents, (tuple, list)) or any(not isinstance(p, CoreHandle) for p in parents):
@@ -491,7 +492,10 @@ class CoreHandle(NativeHandle, Handle):
         for parent in parents:
             if parent.database_identity() is not self.database_identity():
                 raise NotAcceptable("foreign_parent")
-        return self._wrap(self._core("create_handle", mode.value, [p._capsule for p in parents]))
+        return self._wrap(self._core(
+            "create_handle", mode.value, [p._capsule for p in parents],
+            bplus_node_size, radix_node_size,
+        ))
 
     def _parent(self, parent):
         if parent is None:

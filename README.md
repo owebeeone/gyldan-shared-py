@@ -23,6 +23,24 @@ with catalog.open(name="example", log_level="debug") as database:
     pass
 ```
 
+### Handle tree sizes
+
+Each handle chooses its B+ node capacity and radix node width when created.
+Both settings accept `8` or `64`. The defaults are B+ capacity `8` and
+radix width `64`. A child chooses its own sizes independently of its parent.
+
+```python
+from gyldan_core import HandleEnum
+
+with catalog.create("custom-layout", bplus_node_size=64, radix_node_size=8) as database:
+    root = database.get_handle("main")
+    child = root.create_handle(HandleEnum.COW, bplus_node_size=8, radix_node_size=8)
+```
+
+The layout is immutable for the lifetime of a handle. Native reopen and
+working-copy rebuild recover it from the handle headers. The CLI accepts
+`create --bplus-node-size 64 --radix-node-size 8 <name>`.
+
 Creation inherits Files' platform capabilities. Local Windows NTFS supports
 fresh durable recursive-directory creation with ordinary directory write
 permissions. ReFS and unqualified Windows routes still refuse it, exposing
