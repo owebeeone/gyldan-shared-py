@@ -46,7 +46,8 @@ def prepare(root, build, environment, python, env, compiler, generator,
     for wheel in wheels.glob("*.whl"):
         wheel.unlink()
     run(python, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", wheels,
-        root.parent / "gyldan-core-py", root.parent / "gyldan-python", environment=build_env)
+        root.parent / "gyldan-core-py", root.parent / "gyldan-python",
+        root.parent / "gyldan-test-py", environment=build_env)
     run(python, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", wheels,
         *options, root.parent / "gyldan-validator", environment=build_env)
     run(python, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", wheels,
@@ -69,7 +70,10 @@ def test(root, build, python, env, fixture):
         "assert 'gyldan_shared._native' not in sys.modules; "
         "assert len(threading.enumerate())==1", environment=env)
     run(python, root.parent / "gyldan-python" / "tools" / "compile_generator.py", "--check", environment=env)
-    run(python, "-m", "pytest", "-q", "--import-mode=importlib", "-p", "no:cacheprovider",
+    # The default prepend import mode puts only the tests directory on the
+    # path, so migration tests share their sibling helper modules, each loaded
+    # once under its own name. The installed wheels still provide every package.
+    run(python, "-m", "pytest", "-q", "-p", "no:cacheprovider",
         "--junitxml=" + str(junit), root / "tests", cwd=build, environment=env)
 
 

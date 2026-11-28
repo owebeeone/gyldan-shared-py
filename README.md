@@ -207,15 +207,18 @@ the measured live-history resource demand and the tested worker settings.
 
 Source builds use sibling C++ repositories or an installed `gyldan-shared`
 CMake package. Set `GYLDAN_DEPENDENCY_ROOT` / `CMAKE_PREFIX_PATH` as needed.
-Tests build real wheels, install them with `gyldan-python` into an isolated
-environment, and use public UnitFiles APIs to seed an existing native database
-on every platform. Provider-neutral model, query and single-parent history
-cases run against actual Shared, alongside generated-object, folder, typed-key,
-reading-cache, close/reopen and CLI regression tests. The fixtures do not invent
-database bytes or bypass the production creation contract. Separate fresh-path
-tests call `Catalog.create` and run the books example with absent ancestors;
-local NTFS requires success and ReFS requires the precise unsupported refusal.
-See [validation](dev-docs/VALIDATION.md).
+Tests build real wheels, install them with `gyldan-python` and the
+`gyldan-test-py` reference provider into an isolated environment, and use
+public UnitFiles APIs to seed an existing native database on every platform.
+Migration tests compare Shared against the reference provider; importing
+`gyldan_shared` itself must still leave `gyldan_testing` unloaded.
+Provider-neutral model, query and single-parent history cases run against
+actual Shared, alongside generated-object, folder, typed-key, reading-cache,
+close/reopen and CLI regression tests. The fixtures do not invent database
+bytes or bypass the production creation contract. Separate fresh-path tests
+call `Catalog.create` and run the books example with absent ancestors; local
+NTFS requires success and ReFS requires the precise unsupported refusal. See
+[validation](dev-docs/VALIDATION.md).
 
 ### Opt-in performance measurement
 

@@ -1,5 +1,18 @@
 # Validation
 
+## Installed suite collection — 29 November 2026
+
+The `installed-shared-python` CTest launcher again collects the whole suite.
+It now installs the `gyldan-test-py` reference provider, which the migration
+bridge and preflight tests compare against. It also runs pytest in its default
+import mode, so migration tests can import their sibling helper modules.
+Before this fix, six migration files failed to collect. On Windows 11 (MSVC
+Release, CPython 3.13, NTFS temp volume), `ctest -C Release` in
+`build/bpw` passed: **198 collected, 190 passed, 8 skipped**. Of the skips,
+6 are opt-in performance cases, 1 is the local-ReFS fallback warning, and 1
+needs POSIX `resource`. This checks the launcher only and does not requalify
+other profiles.
+
 ## Current Windows creation status — 18 November 2026
 
 The separate Files fix now supports fresh production `Catalog.create` on local
