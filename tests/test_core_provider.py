@@ -19,20 +19,61 @@ from gyldan_core.conformance.query_cases import QueryCases
 import gyldan_shared as shared
 
 
+def header_layout(path):
+    """The B+ and radix node sizes recorded in a working copy's root file."""
+    with path.open("rb") as stream:
+        prefix = stream.read(32)
+        assert prefix[16:20] == b"\x00\x04\x00\x00"
+        common_size = int.from_bytes(prefix[24:28], "big")
+        stream.seek(common_size + 144)
+        return tuple(int.from_bytes(stream.read(8), "big") for _ in range(2))
+
+
+def test_default_tree_layout_is_one_value_everywhere(tmp_path, filesystem_at):
+    """Python repeats the default sizes; the native library holds its own copy."""
+    if filesystem_at(tmp_path) not in (None, "NTFS"):
+        pytest.skip("Fresh native database creation requires a supported filesystem")
+    from gyldan_shared.cli import parser
+
+    default = shared.TreeLayout()
+    expected = (default.bplus_node_size, default.radix_node_size)
+    assert expected == (14, 32)
+    arguments = parser().parse_args(["create", "defaults"])
+    assert (arguments.bplus_node_size, arguments.radix_node_size) == expected
+
+    path = tmp_path / "catalog"
+    catalog = shared.Catalog(path)
+    with catalog.create("defaults") as database:
+        root = database.get_handle()
+        root_id = root.get_id()
+        child_id = root.create_handle(HandleEnum.COW).get_id()
+        sibling = ObjectHandle(root).create_handle(HandleEnum.OVERLAY)
+        sibling_id = sibling.get_version().layers[0].handle_uuid
+    files = path / ".gyldan"
+
+    def recorded():
+        return [
+            header_layout(next(files.glob(f"*.u{handle.replace('-', '')}.*.root.gyldan")))
+            for handle in (root_id, child_id, sibling_id)
+        ]
+
+    assert recorded() == [expected] * 3
+    # A rebuild with no layout options falls back to the native default.
+    displaced = tmp_path / "working-copies"
+    displaced.mkdir()
+    for file in files.glob("*.gyldan"):
+        file.replace(displaced / file.name)
+    with catalog.open(name="defaults") as database:
+        assert len(tuple(database.get_handle().iterator())) == 3
+    assert recorded() == [expected] * 3
+
+
 def test_per_handle_tree_layout_can_change_on_journal_rebuild(tmp_path, filesystem_at):
     if filesystem_at(tmp_path) not in (None, "NTFS"):
         pytest.skip("Fresh native database creation requires a supported filesystem")
 
     class LayoutRecord:
         number: int
-
-    def header_layout(path):
-        with path.open("rb") as stream:
-            prefix = stream.read(32)
-            assert prefix[16:20] == b"\x00\x04\x00\x00"
-            common_size = int.from_bytes(prefix[24:28], "big")
-            stream.seek(common_size + 144)
-            return tuple(int.from_bytes(stream.read(8), "big") for _ in range(2))
 
     path = tmp_path / "catalog"
     catalog = shared.Catalog(path)

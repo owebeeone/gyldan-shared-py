@@ -74,8 +74,8 @@ class CreationWarning:
 class TreeLayout:
     """Physical tree sizes for a rebuilt handle."""
 
-    bplus_node_size: int = 8
-    radix_node_size: int = 64
+    bplus_node_size: int = 14
+    radix_node_size: int = 32
 
     def __post_init__(self):
         _validate_tree_layout(self.bplus_node_size, self.radix_node_size)
@@ -257,7 +257,7 @@ def open_database(path, *, database_id=None, name=None, root_journal=None,
 
 
 def create_database(path, name, *, log_level=None, log_directory=None, segment_size=None,
-                    bplus_node_size=8, radix_node_size=64,
+                    bplus_node_size=14, radix_node_size=32,
                     directory_durability="required"):
     """Create with required directory sync or explicitly allow best effort on local ReFS."""
     from gyldan_core import validate_database_name

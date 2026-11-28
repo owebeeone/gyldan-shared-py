@@ -24,9 +24,9 @@ def parser():
     commands = result.add_subparsers(dest="command", required=True)
     create = commands.add_parser("create", help="create a database and its builtin schema")
     create.add_argument("name")
-    create.add_argument("--bplus-node-size", type=int, default=8,
+    create.add_argument("--bplus-node-size", type=int, default=14,
                         help="B+ node capacity, at least 2 (default: %(default)s)")
-    create.add_argument("--radix-node-size", type=int, default=64,
+    create.add_argument("--radix-node-size", type=int, default=32,
                         help="radix node width, at least 2 (default: %(default)s)")
     create.add_argument("--allow-best-effort-directory-creation", action="store_true",
                         help="allow creation on local ReFS without confirmed directory durability")

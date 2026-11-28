@@ -44,8 +44,8 @@ exactly one of `--values` or `--file` is required. `define` defaults to an empty
 property-definition object and accepts at most one definition input option.
 All file inputs are UTF-8 JSON objects.
 
-For `create`, each node size accepts `8` or `64`. B+ defaults to `8` and
-radix defaults to `64`. The root retains these settings across reopen and
+For `create`, each node size is an integer of at least `2`. B+ defaults to `14` and
+radix defaults to `32`. The root retains these settings across reopen and
 journal rebuild.
 
 ### Listing and history options

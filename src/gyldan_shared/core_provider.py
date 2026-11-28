@@ -487,7 +487,7 @@ class CoreHandle(NativeHandle, Handle):
         visit(self)
         return iter(result)
 
-    def create_handle(self, mode, *, parents=(), bplus_node_size=8, radix_node_size=64):
+    def create_handle(self, mode, *, parents=(), bplus_node_size=14, radix_node_size=32):
         reject_migration_reentry()
         _validate_tree_layout(bplus_node_size, radix_node_size)
         if not isinstance(mode, HandleEnum):

@@ -29,7 +29,7 @@ Each handle chooses its B+ node capacity and radix node width when created.
 Both settings accept integers of at least `2`, subject to the working copy's
 segment capacity and the storage format's arithmetic limits. Radix widths
 may be odd or otherwise differ from powers of two. The defaults are B+
-capacity `8` and radix width `64`. A child chooses its own sizes independently
+capacity `14` and radix width `32`. A child chooses its own sizes independently
 of its parent.
 
 ```python
