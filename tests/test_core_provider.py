@@ -19,43 +19,53 @@ from gyldan_core.conformance.query_cases import QueryCases
 import gyldan_shared as shared
 
 
-def test_per_handle_tree_layout_survives_reopen_and_journal_rebuild(tmp_path, filesystem_at):
+def test_per_handle_tree_layout_can_change_on_journal_rebuild(tmp_path, filesystem_at):
     if filesystem_at(tmp_path) not in (None, "NTFS"):
         pytest.skip("Fresh native database creation requires a supported filesystem")
 
     class LayoutRecord:
         number: int
 
-    def header_layout(path, offset):
+    def header_layout(path):
         with path.open("rb") as stream:
-            common_size = int.from_bytes(stream.read(32)[24:28], "big")
-            stream.seek(common_size + offset)
-            return tuple(int.from_bytes(stream.read(2), "big") for _ in range(2))
+            prefix = stream.read(32)
+            assert prefix[16:20] == b"\x00\x04\x00\x00"
+            common_size = int.from_bytes(prefix[24:28], "big")
+            stream.seek(common_size + 144)
+            return tuple(int.from_bytes(stream.read(8), "big") for _ in range(2))
 
     path = tmp_path / "catalog"
     catalog = shared.Catalog(path)
     with pytest.raises(NotAcceptable, match="invalid_tree_layout"):
-        catalog.create("layout", radix_node_size=16)
+        catalog.create("layout", radix_node_size=1)
     assert not path.exists()
-    with catalog.create("layout", bplus_node_size=64, radix_node_size=8) as database:
+    with pytest.raises(NotAcceptable, match="invalid_tree_layout"):
+        catalog.create("layout", radix_node_size=2**28)
+    assert not path.exists()
+    with pytest.raises(NotAcceptable, match="invalid_tree_layout"):
+        catalog.create("layout", bplus_node_size=2**63 - 3)
+    assert not path.exists()
+    with catalog.create("layout", bplus_node_size=33, radix_node_size=5) as database:
         root = database.get_handle()
         root_id = root.get_id()
         with pytest.raises(NotAcceptable, match="invalid_tree_layout"):
             root.create_handle(HandleEnum.OVERLAY, bplus_node_size=True)
+        with pytest.raises(NotAcceptable, match="invalid_tree_layout"):
+            root.create_handle(HandleEnum.OVERLAY, radix_node_size=2**28)
         assert len(tuple(root.iterator())) == 1
         parent = ObjectHandle(root)
         with parent.transaction():
             parent.define(LayoutRecord)
         with parent.transaction():
             parent_ids = [instance_id(parent.create("LayoutRecord", number=i)) for i in range(80)]
-        child = root.create_handle(HandleEnum.COW)
+        child = root.create_handle(HandleEnum.COW, bplus_node_size=2, radix_node_size=3)
         child_id = child.get_id()
         child_objects = ObjectHandle(child)
         with child_objects.transaction():
             child_objects.get(parent_ids[0]).number = -1
             child_record = child_objects.create("LayoutRecord", number=100)
             child_record_id = instance_id(child_record)
-        sibling = parent.create_handle(HandleEnum.OVERLAY, bplus_node_size=64, radix_node_size=64)
+        sibling = parent.create_handle(HandleEnum.OVERLAY, bplus_node_size=732, radix_node_size=33)
         sibling_id = sibling.get_version().layers[0].handle_uuid
 
     files = path / ".gyldan"
@@ -63,12 +73,25 @@ def test_per_handle_tree_layout_survives_reopen_and_journal_rebuild(tmp_path, fi
     def working_root(handle_id):
         return next(files.glob(f"*.u{handle_id.replace('-', '')}.*.root.gyldan"))
 
-    assert header_layout(working_root(root_id), 20) == (64, 8)
-    assert header_layout(working_root(child_id), 20) == (8, 64)
-    assert header_layout(working_root(sibling_id), 20) == (64, 64)
-    assert header_layout(files / "layout.jrnl", 40) == (64, 8)
-    child_journal = next(files.glob(f"*.u{child_id.replace('-', '')}.jrnl"))
-    assert header_layout(child_journal, 40) == (8, 64)
+    assert header_layout(working_root(root_id)) == (33, 5)
+    assert header_layout(working_root(child_id)) == (2, 3)
+    assert header_layout(working_root(sibling_id)) == (732, 33)
+
+    def journal_headers():
+        headers = {}
+        for journal in files.glob("*.jrnl"):
+            with journal.open("rb") as stream:
+                prefix = stream.read(32)
+                assert prefix[16:20] == b"\x00\x01\x00\x00"
+                common_size = int.from_bytes(prefix[24:28], "big")
+                stream.seek(common_size)
+                kind = stream.read(64)
+                assert kind[40:60] == bytes(20)
+                headers[journal.name] = prefix, kind
+        return headers
+
+    before = journal_headers()
+    assert len(before) == 3
 
     def verify(database):
         root = database.get_handle()
@@ -83,15 +106,51 @@ def test_per_handle_tree_layout_survives_reopen_and_journal_rebuild(tmp_path, fi
 
     with catalog.open(name="layout", read_only=True) as database:
         verify(database)
+    with pytest.raises(NotAcceptable, match="invalid_tree_layout"):
+        shared.TreeLayout(bplus_node_size=1)
+    with pytest.raises(NotAcceptable, match="invalid_tree_layout"):
+        shared.TreeLayout(radix_node_size=True)
+    with pytest.raises(TypeError, match="TreeLayout"):
+        catalog.open(name="layout", replay_tree_layouts={root_id: (8, 64)})
+    with pytest.raises(TypeError, match="TreeLayout"):
+        catalog.open(name="layout", default_tree_layout=(8, 64))
+    default_layout = shared.TreeLayout(bplus_node_size=5, radix_node_size=732)
+    with pytest.raises(NotAcceptable, match="invalid_tree_layout"):
+        catalog.open(name="layout", read_only=True, default_tree_layout=default_layout)
+    with catalog.open(name="layout", default_tree_layout=default_layout) as database:
+        verify(database)
+    assert header_layout(working_root(root_id)) == (33, 5)
+    assert header_layout(working_root(child_id)) == (2, 3)
     displaced = tmp_path / "working-copies"
     displaced.mkdir()
     for file in files.glob("*.gyldan"):
         file.replace(displaced / file.name)
-    with catalog.open(name="layout") as database:
+    whole_journals = {journal: journal.read_bytes() for journal in files.glob("*.jrnl")}
+    with pytest.raises(NotAcceptable, match="invalid_tree_layout"):
+        catalog.open(name="layout", default_tree_layout=shared.TreeLayout(radix_node_size=2**28))
+    assert not list(files.glob("*.gyldan"))
+    assert all(journal.read_bytes() == content for journal, content in whole_journals.items())
+    with catalog.open(name="layout", default_tree_layout=default_layout) as database:
         verify(database)
-    assert header_layout(working_root(root_id), 20) == (64, 8)
-    assert header_layout(working_root(child_id), 20) == (8, 64)
-    assert header_layout(working_root(sibling_id), 20) == (64, 64)
+    assert header_layout(working_root(root_id)) == (5, 732)
+    assert header_layout(working_root(child_id)) == (5, 732)
+    assert header_layout(working_root(sibling_id)) == (5, 732)
+    assert journal_headers() == before
+    with catalog.open(name="layout", read_only=True) as database:
+        verify(database)
+
+    displaced_child = tmp_path / "child-working-copy"
+    displaced_child.mkdir()
+    for file in files.glob(f"*.u{child_id.replace('-', '')}.*.gyldan"):
+        file.replace(displaced_child / file.name)
+    override = shared.TreeLayout(bplus_node_size=3, radix_node_size=2)
+    with catalog.open(name="layout", default_tree_layout=default_layout,
+                      replay_tree_layouts={child_id: override}) as database:
+        verify(database)
+    assert header_layout(working_root(root_id)) == (5, 732)
+    assert header_layout(working_root(child_id)) == (3, 2)
+    assert header_layout(working_root(sibling_id)) == (5, 732)
+    assert journal_headers() == before
 
 
 class TestNativeModel(ModelCases):

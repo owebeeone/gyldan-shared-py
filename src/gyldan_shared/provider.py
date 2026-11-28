@@ -2,6 +2,7 @@
 
 import importlib
 import os
+from collections.abc import Mapping
 from dataclasses import dataclass
 from threading import RLock
 from weakref import WeakValueDictionary
@@ -67,6 +68,17 @@ class CreationWarning:
     filesystem: str
     path: str
     message: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TreeLayout:
+    """Physical tree sizes for a rebuilt handle."""
+
+    bplus_node_size: int = 8
+    radix_node_size: int = 64
+
+    def __post_init__(self):
+        _validate_tree_layout(self.bplus_node_size, self.radix_node_size)
 
 
 class NativeDatabaseSession(StorageIf):
@@ -190,11 +202,17 @@ class NativeDatabaseSession(StorageIf):
 
 
 def open_database(path, *, database_id=None, name=None, root_journal=None,
-                  read_only=False, log_level=None, log_directory=None):
+                  read_only=False, log_level=None, log_directory=None,
+                  default_tree_layout=None, replay_tree_layouts=None):
     """Open real Shared storage; environment logging is applied before recovery.
 
     GYLDAN_ENABLE_LOGS accepts a severity, a true value (warning), or a false
     value (disabled). An explicit log_level overrides the environment.
+
+    For a fresh journal rebuild, default_tree_layout supplies a TreeLayout
+    for all handles. The optional replay_tree_layouts mapping overrides it for
+    individual handle UUIDs. Ordinary open and activation of a prepared
+    working copy use the sizes recorded in its root header.
     """
     if sum(x is not None for x in (database_id, name, root_journal)) > 1:
         raise ValueError("specify only one database selector")
@@ -215,8 +233,19 @@ def open_database(path, *, database_id=None, name=None, root_journal=None,
         raise TypeError("read_only must be bool")
     if not read_only:
         reject_migration_reentry()
+    if default_tree_layout is not None and type(default_tree_layout) is not TreeLayout:
+        raise TypeError("default_tree_layout must be a TreeLayout instance")
+    layouts = {}
+    if replay_tree_layouts is not None:
+        if not isinstance(replay_tree_layouts, Mapping):
+            raise TypeError("replay_tree_layouts must map handle UUIDs to TreeLayout values")
+        for handle, layout in replay_tree_layouts.items():
+            if type(layout) is not TreeLayout:
+                raise TypeError("replay_tree_layouts values must be TreeLayout instances")
+            layouts[_uuid(handle)] = layout
     capsule = extension.open_database(path, database_id, name, root_journal,
-                                      read_only, level, directory, in_migration_callback())
+                                      read_only, level, directory, in_migration_callback(),
+                                      default_tree_layout, layouts)
     try:
         database = NativeDatabaseSession(extension, capsule)
         if level is not None:
@@ -302,4 +331,5 @@ class Catalog:
                             include_initial=include_initial, interval=interval, notify=notify)
 
 
-__all__ = ["Catalog", "CreationWarning", "NativeDatabaseSession", "create_database", "open_database"]
+__all__ = ["Catalog", "CreationWarning", "NativeDatabaseSession", "TreeLayout",
+           "create_database", "open_database"]

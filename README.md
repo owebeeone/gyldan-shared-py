@@ -26,20 +26,50 @@ with catalog.open(name="example", log_level="debug") as database:
 ### Handle tree sizes
 
 Each handle chooses its B+ node capacity and radix node width when created.
-Both settings accept `8` or `64`. The defaults are B+ capacity `8` and
-radix width `64`. A child chooses its own sizes independently of its parent.
+Both settings accept integers of at least `2`, subject to the working copy's
+segment capacity and the storage format's arithmetic limits. Radix widths
+may be odd or otherwise differ from powers of two. The defaults are B+
+capacity `8` and radix width `64`. A child chooses its own sizes independently
+of its parent.
 
 ```python
 from gyldan_core import HandleEnum
 
-with catalog.create("custom-layout", bplus_node_size=64, radix_node_size=8) as database:
+with catalog.create("custom-layout", bplus_node_size=33, radix_node_size=5) as database:
     root = database.get_handle("main")
-    child = root.create_handle(HandleEnum.COW, bplus_node_size=8, radix_node_size=8)
+    child = root.create_handle(HandleEnum.COW, bplus_node_size=2, radix_node_size=3)
+    child_id = child.get_id()
 ```
 
-The layout is immutable for the lifetime of a handle. Native reopen and
-working-copy rebuild recover it from the handle headers. The CLI accepts
-`create --bplus-node-size 64 --radix-node-size 8 <name>`.
+Every numbered segment in a working copy uses the layout recorded in that
+copy's version 4 root header. The CLI accepts
+`create --bplus-node-size 33 --radix-node-size 5 <name>`.
+
+When journal recovery builds a fresh working copy, a read-write open can
+choose a common layout for every rebuilt handle. Pass a `default_tree_layout`
+with named sizes. This requires no handle IDs. A read-write open detects
+incompatible root and numbered-segment headers and rebuilds from a supported
+journal when the affected handle opens. A read-only session holds the format region of the
+database's `-open.lock` file shared. If a client holds that region, open
+returns `busy`. Close that client and retry. Close clients from earlier
+alpha builds before the first upgrade to the advisory region protocol.
+
+```python
+from gyldan_shared import TreeLayout
+
+layout = TreeLayout(bplus_node_size=5, radix_node_size=732)
+with catalog.open(name="custom-layout", default_tree_layout=layout) as database:
+    pass
+```
+
+For a specific rebuilt handle, supply an override using its recorded UUID
+with `replay_tree_layouts={child_id: TreeLayout(bplus_node_size=3, radix_node_size=2)}`.
+The override takes priority over the common layout. When neither is supplied,
+fresh replay uses the readable predecessor's layout or, if there is no
+readable predecessor, the built-in sizes. Ordinary reopen, replay into an
+existing working copy, and resuming activation of a prepared copy use that
+copy's existing layout. Journal version 1.0 carries logical changes
+independently of the selected tree layout.
 
 Creation inherits Files' platform capabilities. Local Windows NTFS supports
 fresh durable recursive-directory creation with ordinary directory write

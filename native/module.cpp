@@ -60,6 +60,38 @@ class AcquiredGil {
     }
 };
 
+class PyOwner {
+    PyObject *value_;
+
+  public:
+    explicit PyOwner(PyObject *value) : value_(value) {}
+
+    ~PyOwner() {
+        Py_XDECREF(value_);
+    }
+
+    PyOwner(const PyOwner &) = delete;
+    PyOwner &operator=(const PyOwner &) = delete;
+
+    PyOwner(PyOwner &&other) noexcept : value_(other.release()) {}
+
+    PyOwner &operator=(PyOwner &&other) noexcept {
+        if (this != &other) {
+            Py_XDECREF(value_);
+            value_ = other.release();
+        }
+        return *this;
+    }
+
+    PyObject *get() const noexcept {
+        return value_;
+    }
+
+    PyObject *release() noexcept {
+        return std::exchange(value_, nullptr);
+    }
+};
+
 // Python errors need to cross a native call with the GIL dropped, retaining
 // their traceback and any original converter cause.
 struct MigrationPythonException {
@@ -697,6 +729,23 @@ void destroy_control(PyObject *capsule) {
     delete value;
 }
 
+std::optional<gyldan::base::TreeLayout> read_tree_layout(PyObject *object) {
+    const PyOwner bplus(PyObject_GetAttrString(object, "bplus_node_size"));
+    if (!bplus.get()) {
+        return {};
+    }
+    const PyOwner radix(PyObject_GetAttrString(object, "radix_node_size"));
+    if (!radix.get()) {
+        return {};
+    }
+    const auto bplus_size = PyLong_AsUnsignedLongLong(bplus.get());
+    const auto radix_size = PyLong_AsUnsignedLongLong(radix.get());
+    if (PyErr_Occurred()) {
+        return {};
+    }
+    return gyldan::base::TreeLayout{.bplus_node_size = bplus_size, .radix_node_size = radix_size};
+}
+
 PyObject *open_database(PyObject *, PyObject *args) {
     const char *path = nullptr;
     const char *database_id = nullptr;
@@ -706,8 +755,11 @@ PyObject *open_database(PyObject *, PyObject *args) {
     const char *directory = nullptr;
     int read_only = 0;
     int in_callback = 0;
-    if (!PyArg_ParseTuple(args, "szzzpzzp", &path, &database_id, &name, &journal, &read_only, &level,
-                          &directory, &in_callback)) {
+    PyObject *default_layout = nullptr;
+    PyObject *layouts = nullptr;
+    if (!PyArg_ParseTuple(args, "szzzpzzpOO!", &path, &database_id, &name, &journal, &read_only,
+                          &level, &directory, &in_callback, &default_layout, &PyDict_Type,
+                          &layouts)) {
         return nullptr;
     }
     try {
@@ -717,6 +769,27 @@ PyObject *open_database(PyObject *, PyObject *args) {
         }
         if (!read_only) {
             gyldan::core::require_outside_migration_callback();
+        }
+        s::Options options{};
+        if (default_layout != Py_None) {
+            options.default_tree_layout = read_tree_layout(default_layout);
+            if (!options.default_tree_layout) {
+                return nullptr;
+            }
+        }
+        Py_ssize_t position = 0;
+        PyObject *key = nullptr;
+        PyObject *layout = nullptr;
+        while (PyDict_Next(layouts, &position, &key, &layout)) {
+            const auto *unit = PyUnicode_AsUTF8(key);
+            if (!unit) {
+                return nullptr;
+            }
+            const auto value = read_tree_layout(layout);
+            if (!value) {
+                return nullptr;
+            }
+            options.replay_tree_layouts.emplace(s::UnitId::from_uuid(s::Uuid::parse(unit)), *value);
         }
         std::unique_ptr<Connection> result;
         {
@@ -744,7 +817,8 @@ PyObject *open_database(PyObject *, PyObject *args) {
             result = std::make_unique<Connection>(
                 s::Database<>::open(folders, f::FolderPath::from_native(path_of(path)),
                                     std::move(selector),
-                                    read_only ? s::Access::read_only : s::Access::read_write, {},
+                                    read_only ? s::Access::read_only : s::Access::read_write,
+                                    std::move(options),
                                     std::move(sources)),
                 read_only != 0);
         }
@@ -861,38 +935,6 @@ const char *problem_name(gyldan::catalog::ProblemKind kind) noexcept {
     }
     return "unknown_catalog_problem";
 }
-
-class PyOwner {
-    PyObject *value_;
-
-  public:
-    explicit PyOwner(PyObject *value) : value_(value) {}
-
-    ~PyOwner() {
-        Py_XDECREF(value_);
-    }
-
-    PyOwner(const PyOwner &) = delete;
-    PyOwner &operator=(const PyOwner &) = delete;
-
-    PyOwner(PyOwner &&other) noexcept : value_(other.release()) {}
-
-    PyOwner &operator=(PyOwner &&other) noexcept {
-        if (this != &other) {
-            Py_XDECREF(value_);
-            value_ = other.release();
-        }
-        return *this;
-    }
-
-    PyObject *get() const noexcept {
-        return value_;
-    }
-
-    PyObject *release() noexcept {
-        return std::exchange(value_, nullptr);
-    }
-};
 
 PyObject *databases(PyObject *, PyObject *path_arg) {
     const char *path = PyUnicode_AsUTF8(path_arg);
