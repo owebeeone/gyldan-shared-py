@@ -38,8 +38,13 @@ def _catalog_bytes(source):
 
 
 def _source_entries(source):
-    return {path.relative_to(source): sha256(path.read_bytes()).hexdigest() if path.is_file() else None
-            for path in source.rglob("*")}
+    # Opening and closing a POSIX lock file here can release the live catalog's lock.
+    return {
+        path.relative_to(source): (
+            sha256(path.read_bytes()).hexdigest() if path.suffix != ".lock" and path.is_file() else None
+        )
+        for path in source.rglob("*")
+    }
 
 
 def _values(handle, record):
