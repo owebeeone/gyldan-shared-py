@@ -169,6 +169,10 @@ every database in that directory by default. Use `--database NAME` to select
 one database. The destination becomes available after every selected database's
 journals have been written.
 
+The upgrader attempts to sync destination directories on every filesystem.
+When directory sync is unavailable, it uses best-effort publication and still
+flushes the journal files. Keep the source until you verify the new catalog.
+
 ```text
 gyldan-journal-upgrade ./old-data ./upgraded-data --database library
 ```

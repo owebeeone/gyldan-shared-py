@@ -577,17 +577,21 @@ std::vector<ConvertedDatabase> upgrade(const fs::path &requested_source,
         throw std::runtime_error("Destination already exists. Choose a new catalog path.");
     }
     const auto staging = destination / ".journal-upgrade";
+    constexpr auto directory_policy = files::DirectoryCreationPolicy::best_effort_all_filesystems;
     {
-        auto out = folders.make(files::FolderPath::from_native(staging));
+        auto out = folders.prepare(files::FolderPath::from_native(staging), directory_policy);
         for (const auto &entry : input) {
             for (const auto &[unit, history] : entry.histories) {
                 (void)unit;
                 if (entry.database.encoding == SourceEncoding::legacy) {
-                    write_history(out, history, entry.database.stem);
+                    write_history(out.folder, history, entry.database.stem);
                 } else {
-                    copy_journal(folder, out, history.file);
+                    copy_journal(folder, out.folder, history.file);
                 }
             }
+        }
+        if (out.finish_best_effort) {
+            out.finish_best_effort();
         }
     }
     const auto published = destination / ".gyldan";
@@ -595,7 +599,10 @@ std::vector<ConvertedDatabase> upgrade(const fs::path &requested_source,
     try {
         // prepare() makes the new directory entry durable on supported
         // filesystems even when the named directory already exists.
-        (void)folders.make(files::FolderPath::from_native(published));
+        auto ready = folders.prepare(files::FolderPath::from_native(published), directory_policy);
+        if (ready.finish_best_effort) {
+            ready.finish_best_effort();
+        }
     } catch (...) {
         std::throw_with_nested(std::runtime_error(
             "Converted journals are visible, but the final directory flush failed. "
