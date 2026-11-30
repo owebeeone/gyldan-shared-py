@@ -54,10 +54,15 @@ inline Watch *get(PyObject *capsule) {
     return static_cast<Watch *>(PyCapsule_GetPointer(capsule, watch_tag));
 }
 
+inline void dispose(Watch *value) noexcept {
+    ReleasedGil released;
+    value->close();
+    delete value;
+}
+
 inline void destroy(PyObject *capsule) {
     if (auto *value = get(capsule)) {
-        value->close();
-        delete value;
+        dispose(value);
     }
 }
 
@@ -116,8 +121,7 @@ inline PyObject *open(PyObject *, PyObject *args) {
     }
     PyObject *capsule = PyCapsule_New(value, watch_tag, destroy);
     if (!capsule) {
-        value->close();
-        delete value;
+        dispose(value);
     }
     return capsule;
 }

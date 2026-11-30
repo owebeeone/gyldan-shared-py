@@ -12,10 +12,26 @@ import pytest
 
 from gyldan import ObjectHandle
 from gyldan_core import DatabaseRefused, TransactionStatus
-from gyldan_shared import Catalog, TreeLayout
+from gyldan_shared import Catalog, TreeLayout, journal_upgrade
 from gyldan_shared.cli import main as shared_main
 from gyldan_shared.journal_upgrade import main
 from test_core_provider import header_layout
+
+
+@pytest.mark.parametrize("hex_path", ["f", "aZ", " 1", "+f", "-1", "0x"])
+def test_native_upgrade_rejects_malformed_hex_path(tmp_path, hex_path):
+    suffix = ".exe" if os.name == "nt" else ""
+    native = Path(journal_upgrade.__file__).with_name(f"gyldan-journal-upgrade-native{suffix}")
+    destination = tmp_path / "destination"
+    layout = TreeLayout()
+    result = subprocess.run(
+        [str(native), hex_path, destination.as_posix().encode("utf-8").hex(), "-", "-",
+         str(layout.bplus_node_size), str(layout.radix_node_size), "0"],
+        check=False, capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 1
+    assert "Invalid path passed to journal converter." in result.stderr
+    assert not destination.exists()
 
 
 @pytest.fixture

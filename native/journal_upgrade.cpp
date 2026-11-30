@@ -630,7 +630,14 @@ std::u8string decode(std::string_view hex) {
     std::u8string result;
     result.reserve(hex.size() / 2);
     for (std::size_t i = 0; i != hex.size(); i += 2) {
-        result.push_back(static_cast<char8_t>(std::stoul(std::string(hex.substr(i, 2)), nullptr, 16)));
+        const auto first = hex.data() + i;
+        const auto last = first + 2;
+        unsigned value{};
+        const auto [end, error] = std::from_chars(first, last, value, 16);
+        if (error != std::errc{} || end != last) {
+            throw std::invalid_argument("Invalid path passed to journal converter.");
+        }
+        result.push_back(static_cast<char8_t>(value));
     }
     return result;
 }
