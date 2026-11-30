@@ -615,6 +615,47 @@ def test_typed_bigint_null_reference_and_heterogeneous_keys(library):
         assert list(q.where(q.ratings[key] == index)) == [dune]
 
 
+def test_map_reinsertion_order_survives_warm_reopen_and_journal_replay(library):
+    root, database, backend, objects, _, dune, _, _, _ = library
+    record = instance_id(dune)
+    keys = tuple(map(QueryKey, ("z", True, 1, 1.0, "a")))
+    with objects.transaction():
+        dune.ratings = KeyMap(zip(keys, range(len(keys))))
+    captured = objects.get_version()
+    with objects.transaction():
+        value = dune.ratings[True]
+        del dune.ratings[True]
+        dune.ratings[True] = value
+    expected = (keys[0], *keys[2:], keys[1])
+    assert tuple(dune.ratings) == expected
+    assert objects.get_version() != captured
+    assert backend.get_instance(record).get_property_keys("ratings") == tuple(sorted(keys))
+    identity = database.database_id()
+    database.close()
+    catalog = shared.Catalog(root)
+    with catalog.open(database_id=identity, read_only=True) as warm:
+        objects = ObjectHandle(warm.get_handle("main"))
+        assert tuple(objects.get(record).ratings) == expected
+        assert tuple(objects.at(captured).get(record).ratings) == keys
+
+    journal = next(item.root_journal for item in catalog.databases() if item.database_id == identity)
+    location = (root / ".gyldan" / journal).resolve(strict=True)
+    pattern = f"{location.stem}.u{identity.replace('-', '')}.w*.gyldan"
+    derived = tuple(location.parent.glob(pattern))
+    assert any(item.name.endswith(".root.gyldan") for item in derived)
+    displaced = root / "before-map-replay"
+    displaced.mkdir()
+    for item in derived:
+        item.resolve(strict=True).relative_to(root.resolve(strict=True))
+        item.rename(displaced / item.name).chmod(0o600)
+    assert not tuple(location.parent.glob(pattern))
+    with catalog.open(database_id=identity) as replayed:
+        objects = ObjectHandle(replayed.get_handle("main"))
+        assert tuple(objects.get(record).ratings) == expected
+        assert tuple(objects.at(captured).get(record).ratings) == keys
+    assert tuple(location.parent.glob(pattern))
+
+
 def test_native_queries_derived_classes_and_folder_graph(library):
     _, _, backend, objects, book, dune, blank, frank, shelf = library
     with objects.transaction():

@@ -175,6 +175,9 @@ class _MigrationRecord:
     def keys(self, property):
         return tuple(QueryKey(key) for key in self._call("keys", property))
 
+    def ordered_map_keys(self, property):
+        return tuple(QueryKey(key) for key in self._call("ordered_map_keys", property))
+
     def reference(self, target_uuid):
         return _MigrationRecord(self._extension, self._call("reference", target_uuid))
 
@@ -187,6 +190,9 @@ class _MigrationTarget(_MigrationRecord):
 
     def remove(self, property, key=None):
         self._call("remove", property, _key(key))
+
+    def set_map_replacement_member(self, property, value, key):
+        self._call("set_map_replacement_member", property, _key(key), _value(value))
 
 
 class NativeMigrationRunner:

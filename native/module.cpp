@@ -126,7 +126,7 @@ l::Level level_of(const char *name) {
     throw std::invalid_argument("unknown logging level");
 }
 
-void reason_error(const char *kind, const char *reason) noexcept {
+void reason_error(const char *kind, const char *reason, const char *message = nullptr) noexcept {
     PyObject *package = PyImport_ImportModule("gyldan_core");
     if (!package) {
         return;
@@ -136,7 +136,14 @@ void reason_error(const char *kind, const char *reason) noexcept {
     if (!type) {
         return;
     }
-    PyErr_SetString(type, reason);
+    if (message) {
+        PyOwner error(PyObject_CallFunction(type, "ss", reason, message));
+        if (error.get()) {
+            PyErr_SetObject(type, error.get());
+        }
+    } else {
+        PyErr_SetString(type, reason);
+    }
     Py_DECREF(type);
 }
 
@@ -172,6 +179,10 @@ const char *refusal_name(s::Refusal reason) noexcept {
         return "lineage_mismatch";
     case s::Refusal::lineage_cycle:
         return "lineage_cycle";
+    case s::Refusal::journal_upgrade_required:
+        return "journal_upgrade_required";
+    case s::Refusal::journal_decode_limit:
+        return "journal_decode_limit";
     case s::Refusal::unsupported_format:
         return "unsupported_format";
     case s::Refusal::boot_unknown:
@@ -558,7 +569,9 @@ void translate() noexcept {
         }
         reason_error("NotAcceptable", reason.c_str());
     } catch (const s::DatabaseRefused &error) {
-        reason_error("DatabaseRefused", refusal_name(error.reason()));
+        const bool explain = error.reason() == s::Refusal::journal_upgrade_required ||
+                             error.reason() == s::Refusal::journal_decode_limit;
+        reason_error("DatabaseRefused", refusal_name(error.reason()), explain ? error.what() : nullptr);
     } catch (const std::invalid_argument &error) {
         PyErr_SetString(PyExc_ValueError, error.what());
     } catch (const std::bad_alloc &) {
@@ -757,9 +770,11 @@ PyObject *open_database(PyObject *, PyObject *args) {
     int in_callback = 0;
     PyObject *default_layout = nullptr;
     PyObject *layouts = nullptr;
-    if (!PyArg_ParseTuple(args, "szzzpzzpOO!", &path, &database_id, &name, &journal, &read_only,
+    PyObject *decode_items = Py_None;
+    PyObject *segment_size = Py_None;
+    if (!PyArg_ParseTuple(args, "szzzpzzpOO!|OO", &path, &database_id, &name, &journal, &read_only,
                           &level, &directory, &in_callback, &default_layout, &PyDict_Type,
-                          &layouts)) {
+                          &layouts, &decode_items, &segment_size)) {
         return nullptr;
     }
     try {
@@ -771,6 +786,36 @@ PyObject *open_database(PyObject *, PyObject *args) {
             gyldan::core::require_outside_migration_callback();
         }
         s::Options options{};
+        if (segment_size != Py_None) {
+            if (!PyLong_Check(segment_size) || PyBool_Check(segment_size)) {
+                PyErr_SetString(PyExc_ValueError, "segment_size must be a positive byte count");
+                return nullptr;
+            }
+            const auto count = PyLong_AsUnsignedLongLong(segment_size);
+            if (PyErr_Occurred()) {
+                return nullptr;
+            }
+            if (!count || read_only) {
+                throw gyldan::core::ValueError(gyldan::core::ValueFault::invalid_segment_size);
+            }
+            options.segment_size = s::ByteCount::bytes(count);
+        }
+        if (decode_items != Py_None) {
+            if (!PyLong_Check(decode_items) || PyBool_Check(decode_items)) {
+                PyErr_SetString(PyExc_TypeError, "max_decode_items must be a positive integer");
+                return nullptr;
+            }
+            const auto count = PyLong_AsUnsignedLongLong(decode_items);
+            if (PyErr_Occurred()) {
+                return nullptr;
+            }
+            if (!count) {
+                PyErr_SetString(PyExc_ValueError, "max_decode_items must be a positive integer");
+                return nullptr;
+            }
+            using namespace gyldan::core;
+            options.replay_decode_limits.elements = NumericCodec::from_external<ElementLimit>(count);
+        }
         if (default_layout != Py_None) {
             options.default_tree_layout = read_tree_layout(default_layout);
             if (!options.default_tree_layout) {

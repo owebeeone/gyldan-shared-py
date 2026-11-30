@@ -6,6 +6,7 @@ from pathlib import Path
 import sys
 
 from . import Catalog
+from .provider import _validate_decode_items
 
 
 def _nonnegative(text):
@@ -15,12 +16,21 @@ def _nonnegative(text):
     return value
 
 
+def _decode_items_argument(text):
+    try:
+        return _validate_decode_items(int(text))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
 def parser():
     result = argparse.ArgumentParser(prog="gyldan-shared", description=__doc__)
     result.add_argument("--catalog", default=".", help="directory containing native database files")
     result.add_argument("--database", help="database name (required when the catalog has several databases)")
     result.add_argument("--handle", default="main", help="logical root label, or an existing child UUID")
     result.add_argument("--log-level", choices=("off", "trace", "debug", "info", "warning", "error", "critical"))
+    result.add_argument("--max-decode-items", type=_decode_items_argument,
+                        help="journal reader item budget per document (default: 500,000)")
     commands = result.add_subparsers(dest="command", required=True)
     create = commands.add_parser("create", help="create a database and its builtin schema")
     create.add_argument("name")
@@ -112,7 +122,8 @@ def execute(args):
     if args.command == "define":
         values = _object(args.properties, args.properties_file)
     key = json.loads(args.key) if args.command == "remove-property" and args.key is not None else None
-    with catalog.open(name=args.database, read_only=not write, log_level=args.log_level) as database:
+    with catalog.open(name=args.database, read_only=not write, log_level=args.log_level,
+                      max_decode_items=args.max_decode_items) as database:
         handle = database.get_handle(args.handle)
         at = getattr(args, "at", None)
         if at is not None:

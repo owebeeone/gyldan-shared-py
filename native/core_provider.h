@@ -911,7 +911,7 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
                 return handle().create_instance(concept_id, name, initial).text();
             }));
         }
-        if (op == "try_get" || op == "set" || op == "remove") {
+        if (op == "try_get" || op == "set" || op == "move_map_entry" || op == "remove") {
             const auto instance = id(0);
             const auto property = text(1);
             const auto key = model_key(item(2));
@@ -923,6 +923,10 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
                 const auto value = core_value(item(3));
                 run_callback_handle(
                     [&](auto &pinned) { pinned.set(instance, property, key, value); });
+            } else if (op == "move_map_entry") {
+                const auto value = core_value(item(3));
+                run_callback_handle(
+                    [&](auto &pinned) { pinned.move_map_entry(instance, property, key, value); });
             } else {
                 run_callback_handle(
                     [&](auto &pinned) { pinned.remove(instance, property, key); });
@@ -1148,6 +1152,7 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
             const auto entries = item(4) == Py_True;
             const auto state =
                 item(5) == Py_True ? c::SnapshotState::committed : c::SnapshotState::visible;
+            const auto ordered = item(6) == Py_True;
             struct Capture {
                 c::Handle snapshot;
                 c::ViewIdentity identity;
@@ -1207,7 +1212,9 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
                         result.reference = describe_reference(*definition->default_value);
                     }
                     if (entries) {
-                        for (const auto &entry_key : snapshot.keys(instance, property)) {
+                        const auto keys = ordered ? snapshot.ordered_map_keys(instance, property)
+                                                  : snapshot.keys(instance, property);
+                        for (const auto &entry_key : keys) {
                             if (entry_key.is_none()) {
                                 continue;
                             }

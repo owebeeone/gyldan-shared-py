@@ -13,6 +13,7 @@ dependencies = ["gyldan-core-py>=0.1.0,<0.2"]
 
 [project.scripts]
 gyldan-shared = "gyldan_shared.cli:main"
+gyldan-journal-upgrade = "gyldan_shared.journal_upgrade:main"
 
 [project.optional-dependencies]
 objects = ["gyldan-python>=0.1.0,<0.2"]

@@ -414,22 +414,27 @@ class CoreHandle(NativeHandle, Handle):
         return _descriptors(result, self.get_version())
 
     def reading(self, instance_id, property_name, key=None, *, cached=None,
-                entries=False, committed=False):
-        if type(entries) is not bool or type(committed) is not bool:
+                entries=False, entry_order="canonical", committed=False):
+        selector = QueryKey(key)
+        if (
+            type(entries) is not bool or type(committed) is not bool
+            or entry_order not in ("canonical", "insertion")
+            or (entry_order == "insertion" and (not entries or selector.value is not None))
+        ):
             raise NotAcceptable("invalid_read_options")
         _uuid(instance_id)
         _text(property_name)
-        selector = QueryKey(key)
         scope = self.database_identity()
         cache_token = None
         if isinstance(cached, _NativePropertyReading) and (
             cached.database_identity is scope and cached.instance_id == instance_id
             and cached.property_name == property_name and cached.key == selector
             and (cached.entries is not None) == entries
+            and cached.entry_order == entry_order
         ):
             cache_token = cached._cache_token
         result = self._core("reading", instance_id, property_name, selector.value,
-                            cache_token, entries, committed)
+                            cache_token, entries, committed, entry_order == "insertion")
         if result is None and cache_token is not None:
             return cached
         reference = result.get("reference")
@@ -450,6 +455,7 @@ class CoreHandle(NativeHandle, Handle):
             None if reference is None else _metadata(reference, graph),
             None if pairs is None else tuple((QueryKey(k), _unvalue(v)) for k, v in pairs),
             MappingProxyType({QueryKey(k): _metadata(v, graph) for k, v in references}),
+            entry_order,
             result["token"],
         )
 
@@ -710,6 +716,14 @@ class NativeInstance(ConceptInstance):
         self._writable()
         _text(property_name)
         self._handle._core("set", self._identity, property_name, _key(property_instance_id), _value(value))
+
+    def move_map_entry_to_end(self, property_name, key, value):
+        self._writable()
+        _text(property_name)
+        key = _key(key)
+        if key is None:
+            raise NotAcceptable("no_entry_key")
+        self._handle._core("move_map_entry", self._identity, property_name, key, _value(value))
 
     def remove_property(self, property_name):
         self._writable()

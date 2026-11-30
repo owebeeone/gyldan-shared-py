@@ -1,0 +1,30 @@
+{
+  "empty_id": "4288187c-8a4c-4478-a1f9-de0e5f08c619",
+  "root_id": "8ca5a3a7-6bb0-4737-a9db-a20733c706bb",
+  "record": "2dc5499e-e693-4894-9ba8-f566eb7dc9d5",
+  "adopted": [
+    "4a3aa612-a822-4944-901a-0e8ac99ebf95"
+  ],
+  "closed": {
+    "before": {
+      "id": "4204f442-8122-4b29-a6fa-81cab257ebdb",
+      "attempt": "bfdfdb77-bd48-4839-8bd9-704110c5fdd1",
+      "root_change": 7
+    },
+    "after": {
+      "id": "9509d60a-e0a6-456f-907e-61499032cba1",
+      "attempt": "02852675-9f85-4502-bd09-f492c3b4d025",
+      "root_change": 11
+    }
+  },
+  "orphan_journal": "lifecycle.u0c1ae5874ea141728083a267d24c8d94.jrnl",
+  "sequence": 6,
+  "journals": {
+    "empty-v1.jrnl": "46b94edb13c1a213ab563f091802b51f1ee24feb257c83ec8e2546cd9a63588f",
+    "lifecycle.jrnl": "2ae253bb985449a1df8d48255c9956d5bde15e0b7cc42f1d4db5e1fe3ab92724",
+    "lifecycle.u0c1ae5874ea141728083a267d24c8d94.jrnl": "b70767cf4cb4088c9b496beae6be871aec7dc5890ad69af56ebaef3a2f430459",
+    "lifecycle.u4204f44281224b29a6fa81cab257ebdb.jrnl": "8828e49f0216c861c603c2dc377d75a1b4a6be9274d22361da355dfb0250631f",
+    "lifecycle.u4a3aa612a8224944901a0e8ac99ebf95.jrnl": "a8a9be9631e2973764d3796b1e45daef0112680e55f86acc3652b64740720ef8",
+    "lifecycle.u9509d60ae0a6456f907e61499032cba1.jrnl": "29042f86dae210a5402c1b5245a954246417749cce4514252dcf1219fa8bab47"
+  }
+}

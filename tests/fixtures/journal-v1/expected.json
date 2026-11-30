@@ -1,0 +1,134 @@
+{
+  "database_id": "913e9b7e-98ff-4737-abb7-32c034e1783c",
+  "record_id": "8e756e04-60d4-4eda-b926-6aad6f8673da",
+  "older_version": [
+    [
+      "913e9b7e-98ff-4737-abb7-32c034e1783c",
+      3
+    ]
+  ],
+  "older_values": {
+    "label": "root",
+    "list": [
+      8,
+      3
+    ],
+    "map": [
+      [
+        "a",
+        8
+      ],
+      [
+        "z",
+        3
+      ]
+    ]
+  },
+  "views": {
+    "913e9b7e-98ff-4737-abb7-32c034e1783c": {
+      "version": [
+        [
+          "913e9b7e-98ff-4737-abb7-32c034e1783c",
+          5
+        ]
+      ],
+      "values": {
+        "label": "selected merge",
+        "list": [
+          8,
+          3
+        ],
+        "map": [
+          [
+            "a",
+            8
+          ],
+          [
+            "b",
+            5
+          ],
+          [
+            "z",
+            3
+          ]
+        ]
+      }
+    },
+    "5f4395bf-e989-4d1a-ae94-f15834e0dd4e": {
+      "version": [
+        [
+          "5f4395bf-e989-4d1a-ae94-f15834e0dd4e",
+          1
+        ],
+        [
+          "913e9b7e-98ff-4737-abb7-32c034e1783c",
+          5
+        ]
+      ],
+      "values": {
+        "label": "selected merge",
+        "list": [
+          8,
+          3,
+          21
+        ],
+        "map": [
+          [
+            "a",
+            8
+          ],
+          [
+            "b",
+            5
+          ],
+          [
+            "c",
+            13
+          ],
+          [
+            "z",
+            3
+          ]
+        ]
+      }
+    },
+    "c94ec5a4-3f09-4d53-abc3-90e3bdad2bac": {
+      "version": [
+        [
+          "c94ec5a4-3f09-4d53-abc3-90e3bdad2bac",
+          1
+        ],
+        [
+          "913e9b7e-98ff-4737-abb7-32c034e1783c",
+          4
+        ]
+      ],
+      "values": {
+        "label": "selected merge",
+        "list": [
+          8,
+          3
+        ],
+        "map": [
+          [
+            "a",
+            8
+          ],
+          [
+            "b",
+            5
+          ],
+          [
+            "z",
+            3
+          ]
+        ]
+      }
+    }
+  },
+  "journal_files": {
+    ".gyldan/legacy.jrnl": "1121cfc9d578b5485a39e2bceb03858946449d4580730e1698b4dac5f8b53ed8",
+    ".gyldan/legacy.u5f4395bfe9894d1aae94f15834e0dd4e.jrnl": "d017b52b92b1274e5ce95b06ff8a5711cc85db34be17404994b9033f2bf1a911",
+    ".gyldan/legacy.uc94ec5a43f094d53abc390e3bdad2bac.jrnl": "a4b2f994b9c3f3fec738689c601a37a9948e0893c66523a990492451545746fc"
+  }
+}

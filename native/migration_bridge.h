@@ -701,6 +701,15 @@ PyObject *migration_record_call(PyObject *, PyObject *arguments) {
                 return model_key(key);
             });
         }
+        if (op == "ordered_map_keys") {
+            return core_list(proxy->reader.ordered_map_keys(property), [](const auto &key) {
+                return model_key(key);
+            });
+        }
+        if (op == "set_map_replacement_member" && proxy->target) {
+            proxy->target->set_map_replacement_member(property, model_key(item(1)), core_value(item(2)));
+            Py_RETURN_NONE;
+        }
         if ((op == "set" || op == "remove") && proxy->target) {
             const auto key = model_key(item(1));
             if (op == "set") {

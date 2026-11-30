@@ -17,6 +17,7 @@ Help does not open storage or load the native extension.
 | `--database NAME` | Unset | Select a database by name; omission requires an unambiguous catalog. Not used by `create` or `databases`. |
 | `--handle NAME_OR_UUID` | `main` | Root label or existing child UUID for model operations. |
 | `--log-level LEVEL` | Environment policy | `off`, `trace`, `debug`, `info`, `warning`, `error` or `critical`. Explicit settings override `GYLDAN_ENABLE_LOGS`. |
+| `--max-decode-items N` | 500,000 | Journal reader budget per logical record or commit, including recovery in writable sessions. |
 | `-h`, `--help` | — | Display help and exit. |
 
 ## Commands
@@ -150,3 +151,90 @@ creation/merge commands and destructive version restoration are not exposed.
 
 See [worked examples](cli-examples.md), the [CLI guide](cli.md), and
 [folder semantics](folders.md).
+
+## Upgrade a journal format
+
+```text
+gyldan-journal-upgrade SOURCE DESTINATION [--database NAME] [--rebuild-segments] [--offline-copy]
+    [--max-decode-items N] [--segment-size BYTES] [--bplus-node-size N] [--radix-node-size N]
+```
+
+Run this command when opening a catalog reports `journal_upgrade_required`
+or prints “Journal record format 1 requires an upgrade. Run
+gyldan-journal-upgrade.” Close the source database before running the command.
+Pass the catalog directory that contains `.gyldan` as `SOURCE`, and choose a
+new directory outside the source catalog under an existing parent for
+`DESTINATION`. The command processes
+every database in that directory by default. Use `--database NAME` to select
+one database. The destination becomes available after every selected database's
+journals have been written.
+
+```text
+gyldan-journal-upgrade ./old-data ./upgraded-data --database library
+```
+
+The converter uses an exclusive database-open lock for each ordinary source.
+Use `--offline-copy` for a complete journal copy that stays unchanged
+throughout conversion and may lack lock files. The converter still checks
+existing locks in this mode and creates no source lock files. It writes
+converted journals into the separate destination. The source
+catalog remains available to its original Gyldan release. For each database,
+the first writable open of the new catalog rebuilds the root handle from the
+converted journals. Child handles rebuild when first accessed in a writable
+session. Pass `--rebuild-segments` to rebuild every handle in every selected
+database before the command returns. A database that has never had a handle
+keeps its empty journal until the first handle access. If eager recovery
+fails, the destination still has the converted journals.
+Retry recovery by opening the destination for writing. If journal conversion
+itself is interrupted, use a new destination when retrying conversion.
+
+The converter and journal recovery use a default budget of 500,000 decoded
+items per logical record or commit. If conversion reports the item limit,
+retry with `--max-decode-items N`. Eager recovery uses the same value. For
+later recovery, pass that value to `gyldan-shared --max-decode-items N` or
+`Catalog.open(max_decode_items=N)`. This option changes the reader's item
+budget. Publication checks use the native default, and the byte and nesting
+budgets still apply.
+
+`--segment-size`, `--bplus-node-size`, and `--radix-node-size` set the
+converter's temporary model layout and the layout of every handle rebuilt
+with `--rebuild-segments`. They default to 4 MiB, 14, and 32. Segment size
+is a supported multiple of 65,536 bytes. Both node sizes must be integers
+of at least 2 and fit the segment. A journals-only destination can use those
+settings again when you recover it.
+
+```python
+from gyldan_shared import Catalog
+
+with Catalog("./upgraded-data").open(name="library") as database:
+    for handle in database.get_handle().iterator():
+        print(handle.get_id())
+```
+
+To select the layout for a later writable recovery, pass the capacity and
+default layout on open.
+
+```python
+from gyldan_shared import Catalog, TreeLayout
+
+with Catalog("./upgraded-data").open(
+    name="library",
+    segment_size=524288,
+    default_tree_layout=TreeLayout(bplus_node_size=9, radix_node_size=48),
+) as database:
+    for handle in database.get_handle().iterator():
+        print(handle.get_id())
+```
+
+| Source journal framing | Source logical records | Result |
+| --- | --- | --- |
+| 1 | 1 | Converted to framing 1, records 2. |
+| 1 | 2 | Current format. Copied unchanged during a catalog upgrade. |
+| Unrecognized framing or records | Any unrecognized version | The converter reports the unsupported format. |
+
+Conversion preserves committed history and identities, including retained
+versions, handles, selected merges, list positions, and map keys and values.
+Format 1 did not store map insertion positions. The converter assigns a stable
+position to each legacy key using the order in which it first encounters that
+key while scanning the source journals in handle ID order. The upgraded maps
+then follow the current insertion-order rules for subsequent edits.

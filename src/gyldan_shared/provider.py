@@ -201,9 +201,23 @@ class NativeDatabaseSession(StorageIf):
                 pass
 
 
+def _validate_decode_items(count):
+    if type(count) is not int:
+        raise TypeError("max_decode_items must be a positive integer")
+    if not 0 < count <= 2**64 - 1:
+        raise ValueError("max_decode_items must be between 1 and 2**64 - 1")
+    return count
+
+
+def _validate_segment_size(size):
+    if size is not None and (type(size) is not int or not 0 < size < (1 << 64)):
+        raise ValueError("segment_size must be a positive byte count")
+
+
 def open_database(path, *, database_id=None, name=None, root_journal=None,
                   read_only=False, log_level=None, log_directory=None,
-                  default_tree_layout=None, replay_tree_layouts=None):
+                  default_tree_layout=None, replay_tree_layouts=None, max_decode_items=None,
+                  segment_size=None):
     """Open real Shared storage; environment logging is applied before recovery.
 
     GYLDAN_ENABLE_LOGS accepts a severity, a true value (warning), or a false
@@ -211,9 +225,16 @@ def open_database(path, *, database_id=None, name=None, root_journal=None,
 
     For a fresh journal rebuild, default_tree_layout supplies a TreeLayout
     for all handles. The optional replay_tree_layouts mapping overrides it for
-    individual handle UUIDs. Ordinary open and activation of a prepared
-    working copy use the sizes recorded in its root header.
+    individual handle UUIDs. segment_size supplies the capacity in bytes for
+    a rebuild from journals alone. Working copies retain their recorded sizes.
+
+    max_decode_items overrides the journal reader's per-document CBOR item
+    budget during open and recovery. The native journal writer uses its
+    normal default budget.
     """
+    if max_decode_items is not None:
+        _validate_decode_items(max_decode_items)
+    _validate_segment_size(segment_size)
     if sum(x is not None for x in (database_id, name, root_journal)) > 1:
         raise ValueError("specify only one database selector")
     level = _logging._environment_level() if log_level is None else _logging._level(log_level)
@@ -245,7 +266,7 @@ def open_database(path, *, database_id=None, name=None, root_journal=None,
             layouts[_uuid(handle)] = layout
     capsule = extension.open_database(path, database_id, name, root_journal,
                                       read_only, level, directory, in_migration_callback(),
-                                      default_tree_layout, layouts)
+                                      default_tree_layout, layouts, max_decode_items, segment_size)
     try:
         database = NativeDatabaseSession(extension, capsule)
         if level is not None:
@@ -274,8 +295,7 @@ def create_database(path, name, *, log_level=None, log_directory=None, segment_s
     directory = None if log_directory is None else os.fspath(log_directory)
     if directory is not None and (not isinstance(directory, str) or not directory or "\0" in directory):
         raise ValueError("logging directory must be a nonempty text path without NUL")
-    if segment_size is not None and (type(segment_size) is not int or not 0 < segment_size < (1 << 64)):
-        raise ValueError("segment_size must be a positive byte count")
+    _validate_segment_size(segment_size)
     if directory_durability not in ("required", "allow_best_effort"):
         raise ValueError("directory_durability must be 'required' or 'allow_best_effort'")
     extension = importlib.import_module("gyldan_shared._native")

@@ -1,0 +1,721 @@
+#include <charconv>
+#include <exception>
+#include <filesystem>
+#include <iostream>
+#include <limits>
+#include <map>
+#include <set>
+#include <string>
+#include <tuple>
+#include <vector>
+#include <gyldan/engine/database.h>
+#include <gyldan/shared/native_replay.h>
+#include <gyldan/shared/unit_files.h>
+
+namespace {
+using namespace gyldan;
+namespace fs = std::filesystem;
+using Reader = journal::JournalReader<files::DiskFile>;
+using LegacyRanks = std::map<std::tuple<core::Uuid, std::string, core::Key>, std::uint64_t>;
+using SourceLease = shared::Authority<files::DiskFolder>::Lease;
+
+// Both versions use the same envelope and field IDs. V1 Set omits fields 5-7
+// and V1 CommitBody omits field 5. Reproduce that exact source encoding before
+// applying the v2 semantic validators to the translated owning documents.
+base::Bytes legacy_set_bytes(const taut::Record &record) {
+    taut::Buf out;
+    out.map(10);
+    out.uint(1);
+    out.integer(static_cast<long long>(record.kind));
+    for (unsigned field = 2; field <= 10; ++field) {
+        out.uint(field);
+        if (field == 7) {
+            const auto &set = *record.set;
+            out.map(4);
+            out.uint(1);
+            out.bytes(set.instance);
+            out.uint(2);
+            out.bytes(set.property);
+            out.uint(3);
+            set.key.to_cbor(out);
+            out.uint(4);
+            set.value.to_cbor(out);
+        } else {
+            out.null_();
+        }
+    }
+    return out.encoded_bytes();
+}
+
+core::Record convert_record(const base::Bytes &bytes, core::Uuid origin, LegacyRanks &ranks,
+                            const core::DecodeLimits &limits) {
+    core::record_detail::Preflight(bytes, limits).run();
+    const auto wire = taut::Record::try_decode(
+        std::string_view(reinterpret_cast<const char *>(bytes.data()), bytes.size()));
+    if (!wire) {
+        core::record_detail::fail(wire.error);
+    }
+    if (wire.value.kind != core::RecordKind::Set) {
+        return core::Record::decode(bytes, limits);
+    }
+    if (!wire.value.set || legacy_set_bytes(wire.value) != bytes) {
+        throw base::Damaged(base::Damage::not_canonical);
+    }
+    const auto &set = *wire.value.set;
+    const core::PropertyRef address{core::RecordFields::uuid(set.instance),
+                                    std::string(set.property), core::RecordFields::key(set.key)};
+    std::optional<core::KeyedPlacement> placement;
+    if (set.key.kind != taut::KeyKind::None) {
+        if (ranks.size() == std::numeric_limits<std::uint64_t>::max()) {
+            throw std::runtime_error("Legacy map key placement exceeds the target range.");
+        }
+        const auto [rank, inserted] = ranks.try_emplace(
+            std::tuple{address.instance, address.property, address.key},
+            static_cast<std::uint64_t>(ranks.size()) + 1);
+        (void)inserted;
+        const core::PlacementToken token{rank->second, origin};
+        placement = core::KeyedPlacement{token, core::MapPlacement{token, {}}};
+    }
+    const auto converted = core::Records::set(address, core::RecordFields::value(set.value),
+                                              placement);
+    return core::Record::decode(converted.encoded(), limits);
+}
+
+core::CommitBody convert_commit(base::Bytes bytes, const core::DecodeLimits &limits) {
+    constexpr std::uint8_t map_of_four = 0xa4;
+    constexpr std::uint8_t map_of_five = 0xa5;
+    constexpr std::uint8_t empty_array = 0x80;
+    if (bytes.empty() || bytes.front() != map_of_four) {
+        throw base::Damaged(base::Damage::not_canonical);
+    }
+    bytes.front() = map_of_five;
+    bytes.push_back(5);
+    bytes.push_back(empty_array);
+    return core::CommitBody::decode(bytes, limits);
+}
+
+struct History {
+    catalog::KnownFile file;
+    std::vector<engine::ValidatedChange<shared::NativeReplayTraits>> commits;
+    std::vector<core::CommitBody> converted_bodies;
+    bool header_only = false;
+};
+
+enum class SourceEncoding { legacy, current };
+
+SourceEncoding supported_encoding(const journal::JournalHeader &format) {
+    const auto current = shared::application_journal_header();
+    if (format.frames == current.frames && format.records == current.records) {
+        return SourceEncoding::current;
+    }
+    if (shared::is_previous_journal_encoding(format)) {
+        return SourceEncoding::legacy;
+    }
+    throw shared::DatabaseRefused(shared::Refusal::unsupported_format);
+}
+
+journal::JournalHeader source_format(files::DiskFolder &folder, const catalog::KnownFile &known) {
+    auto file = folder.open(known.name, {files::FileAccess::read_only});
+    if (file.physical() != known.physical) {
+        throw shared::DatabaseRefused(shared::Refusal::files_replaced, known.header.unit,
+                                      known.header.file);
+    }
+    const auto [common, format] = journal::inspect_header(file);
+    if (common != known.header) {
+        throw shared::DatabaseRefused(shared::Refusal::journal_mismatch, known.header.unit,
+                                      known.header.file);
+    }
+    return format;
+}
+
+History read_history(files::DiskFolder &folder, catalog::KnownFile known, SourceEncoding encoding,
+                     LegacyRanks &ranks, const core::DecodeLimits &limits) {
+    if (supported_encoding(source_format(folder, known)) != encoding) {
+        throw std::runtime_error("Source database mixes journal record formats across its handles.");
+    }
+    const auto owner = known.header.unit;
+    const auto origin = known.header.database.uuid();
+    auto reader = Reader::open(folder.open(known.name, {files::FileAccess::read_only}));
+    History result{std::move(known), {}, {}};
+    const auto beginning = reader.beginning_position();
+    shared::JournalPublication mark{beginning, {}};
+    const auto ended = reader.for_each_committed(
+        [&](const journal::CommittedTransaction &transaction) {
+            const auto decoded = [&] {
+                if (encoding == SourceEncoding::current) {
+                    return shared::decode_change(transaction, owner, mark, limits);
+                }
+                std::vector<core::Record> records;
+                records.reserve(transaction.records.size());
+                bool decoding_commit = false;
+                try {
+                    for (const auto &bytes : transaction.records) {
+                        records.push_back(convert_record(bytes, origin, ranks, limits));
+                    }
+                    decoding_commit = true;
+                    return shared::NativeChangeRecords{
+                        owner.uuid(), transaction.id.uuid(), mark, std::move(records),
+                        convert_commit(transaction.commit_body, limits)};
+                } catch (const core::DecodeBudgetExceeded &error) {
+                    throw shared::JournalDecodeRefused(error, decoding_commit, owner,
+                                                       transaction.id.uuid(), transaction.end);
+                }
+            }();
+            result.commits.push_back(engine::validate_change(decoded));
+            mark = {transaction.end, transaction.id};
+        },
+        journal::OutcomeRetention::discard);
+    if (ended.end == journal::JournalEnd::damaged) {
+        throw journal::JournalDamaged(ended.found, ended.good_end);
+    }
+    result.header_only = ended.end == journal::JournalEnd::clean && ended.good_end == beginning;
+    return result;
+}
+
+struct MemoryStorage {
+    using Storage = engine::UnitStorage<generations::GenerationStore<>>;
+    generations::SegmentSize capacity;
+    base::TreeLayout layout;
+
+    Storage make(core::Uuid) const {
+        return Storage(std::make_shared<generations::GenerationStore<>>(capacity), layout);
+    }
+};
+
+using Engine = engine::BasicDatabase<MemoryStorage>;
+
+class ReplayConversion {
+    using Receiver = Engine::BasicReplayReceiver<shared::NativeMarkEncoding>;
+    Receiver receiver_;
+    SourceEncoding encoding_;
+    core::DecodeLimits limits_;
+    std::optional<core::CommitBody> converted_;
+
+    // Existing legacy keys have the same deterministic authored placement
+    // in every snapshot. A binding activation records these placements in
+    // the v2 evidence expected by ordinary replay.
+    static std::vector<core::MapActivation> activations(const Receiver::Candidate &candidate) {
+        std::vector<core::MapActivation> result;
+        if (!candidate.base || !candidate.header.change) {
+            return result;
+        }
+        const auto &before = *candidate.base;
+        const auto change = *candidate.header.change;
+        const auto after = before.prospective_publication(change, candidate.creations,
+                                                          candidate.writes, candidate.stores);
+        for (const auto &[instance, property] : after.keyed_collections()) {
+            const auto binding = after.activation_binding(before, instance, property);
+            if (!binding || !after.needs_map_activation_rows(before, instance, property)) {
+                continue;
+            }
+            const auto owner = candidate.header.handle;
+            core::MapActivation activation{{owner, change}, owner, before.version(), instance,
+                                           *binding, property, {}};
+            for (const auto &key : after.keys(instance, property)) {
+                const auto slot = after.resolve_slot(instance, property, key);
+                if (!slot.placement || !slot.placement->authored) {
+                    throw base::Damaged(base::Damage::missing, "legacy key placement");
+                }
+                activation.entries.push_back({key, slot.placement->incarnation,
+                                              *slot.placement->authored});
+            }
+            std::ranges::sort(activation.entries, {}, [](const auto &row) {
+                return row.placement.token;
+            });
+            result.push_back(std::move(activation));
+        }
+        std::ranges::sort(result, [](const auto &left, const auto &right) {
+            return std::tie(left.scope, left.instance, left.binding.definition, left.property) <
+                   std::tie(right.scope, right.instance, right.binding.definition, right.property);
+        });
+        return result;
+    }
+
+  public:
+    ReplayConversion(core::Uuid database, SourceEncoding encoding, const shared::Options &options)
+        : receiver_(Engine(database, MemoryStorage{shared::segment_size(options),
+                                                   shared::tree_layout(options)}),
+                    shared::NativeMarkEncoding{},
+                    Engine::ReplayMode::fresh, Engine::ChildReplayPolicy::full),
+          encoding_(encoding), limits_(options.replay_decode_limits) {}
+
+    auto prepare(const engine::BasicReplayHeader<shared::JournalPublication> &header) {
+        return receiver_.prepare(header);
+    }
+
+    void apply(Receiver::Candidate &candidate, const core::Record &record,
+               std::optional<core::OperationNumber> operation) {
+        receiver_.apply(candidate, record, operation);
+    }
+
+    void publish(Receiver::Candidate &candidate) {
+        const auto evidence = encoding_ == SourceEncoding::legacy
+            ? activations(candidate) : std::vector<core::MapActivation>{};
+        if (!evidence.empty()) {
+            candidate.header.commit = core::Commits::with_activations(candidate.header.commit,
+                                                                     evidence);
+        }
+        const auto checked = [&] {
+            try {
+                return core::decode_commit(candidate.header.commit.encoded(), limits_);
+            } catch (const core::DecodeBudgetExceeded &error) {
+                throw shared::JournalDecodeRefused(
+                    error, true, catalog::UnitId::from_uuid(candidate.header.handle),
+                    candidate.header.transaction);
+            }
+        }();
+        receiver_.publish(candidate);
+        converted_ = checked;
+    }
+
+    void abort(Receiver::Candidate &candidate) noexcept {
+        receiver_.abort(candidate);
+    }
+
+    void convert(std::map<core::Uuid, History> &units, core::Uuid root) {
+        if (units.size() == 1 && units.at(root).commits.empty()) {
+            return;
+        }
+        std::map<core::Uuid, std::size_t> pending_merges;
+        for (const auto &[id, history] : units) {
+            (void)id;
+            for (const auto &commit : history.commits) {
+                if (const auto &source = commit.header().source) {
+                    ++pending_merges[source->layers().front().handle];
+                }
+            }
+        }
+        std::set<std::pair<core::Uuid, core::ChangeNumber>> published;
+        while (true) {
+            bool advanced = false;
+            bool waiting = false;
+            for (auto &[id, history] : units) {
+                if (history.converted_bodies.size() == history.commits.size()) {
+                    continue;
+                }
+                waiting = true;
+                const auto &commit = history.commits[history.converted_bodies.size()];
+                const auto &header = commit.header();
+                // A source's last numbered coordinate remains visible after
+                // Close, but every recorded merge used the source before Close.
+                if (header.kind == engine::ReplayKind::close && pending_merges[header.handle]) {
+                    continue;
+                }
+                if (!std::ranges::all_of(receiver_.required_dependencies(header),
+                                         [&](auto dependency) {
+                                             return published.contains({dependency.handle,
+                                                                        dependency.change});
+                                         })) {
+                    continue;
+                }
+                if (header.kind == engine::ReplayKind::root && header.handle != root) {
+                    throw base::Damaged(base::Damage::inconsistent, "legacy root journal");
+                }
+                engine::apply_change(*this, commit);
+                if (header.source) {
+                    --pending_merges.at(header.source->layers().front().handle);
+                }
+                history.converted_bodies.push_back(std::move(*converted_));
+                converted_.reset();
+                if (header.kind == engine::ReplayKind::root ||
+                    header.kind == engine::ReplayKind::child) {
+                    published.insert({header.handle, core::ChangeNumber::before_first()});
+                } else if (header.change) {
+                    published.insert({header.handle, *header.change});
+                }
+                advanced = true;
+            }
+            if (!waiting) {
+                break;
+            }
+            if (!advanced) {
+                throw base::Damaged(base::Damage::missing, "legacy journal dependencies");
+            }
+        }
+        (void)receiver_.finish();
+    }
+};
+
+void write_history(files::DiskFolder &folder, const History &history,
+                   catalog::DatabaseStem stem) {
+    const auto &header = history.file.header;
+    const catalog::NamingContext name{std::move(stem),
+                                      {header.database, header.unit, header.parents}};
+    catalog::Catalog<catalog::CatalogTraits<files::DiskFolder>> catalog(
+        folder, shared::discovery_kind_readers());
+    auto created = journal::create_journal(catalog, name, header,
+                                           shared::application_journal_header());
+    if (created.outcome != files::Creation::created) {
+        throw std::runtime_error("Destination journal name already exists.");
+    }
+    auto authority = shared::Authority(folder).unit(header.database, header.unit);
+    auto proof = authority.proof();
+    const files::SystemProcess process;
+    const auto reopen = [&folder, &created] {
+        return folder.open(created.name, {files::FileAccess::read_write});
+    };
+    using Traits = journal::JournalTraits<files::DiskFile, decltype(proof),
+                                         files::SystemProcess, decltype(reopen)>;
+    auto writer = journal::JournalWriter<Traits>::open(reopen(), proof, process, reopen);
+    for (std::size_t index = 0; index != history.commits.size(); ++index) {
+        const auto &commit = history.commits[index].recorded_change();
+        auto attempt = writer.begin(journal::TransactionId::from_uuid(commit.transaction));
+        for (const auto &record : commit.records) {
+            attempt.add(record.encoded());
+        }
+        (void)attempt.commit(history.converted_bodies[index].encoded());
+    }
+}
+
+void copy_journal(files::DiskFolder &source, files::DiskFolder &destination,
+                  const catalog::KnownFile &known) {
+    auto input = source.open(known.name, {files::FileAccess::read_only});
+    if (input.physical() != known.physical) {
+        throw shared::DatabaseRefused(shared::Refusal::files_replaced, known.header.unit,
+                                      known.header.file);
+    }
+    const auto copied = destination.create(known.name, [&](auto &output) {
+        const auto size = base::NumberAccess::raw(input.length());
+        constexpr std::uint64_t block_size = 1U << 20;
+        for (std::uint64_t offset = 0; offset != size;) {
+            const auto count = std::min(size - offset, block_size);
+            const auto bytes = input.read(base::ByteOffset::at(offset), base::ByteCount::bytes(count));
+            if (bytes.size() != count) {
+                throw base::Damaged(base::Damage::cut_short, "source journal copy");
+            }
+            output.append(bytes);
+            offset += count;
+        }
+    });
+    if (copied != files::Creation::created) {
+        throw std::runtime_error("Destination journal name already exists.");
+    }
+}
+
+std::optional<SourceLease> lock_source(files::DiskFolder &folder, catalog::DatabaseId id,
+                                       const fs::path &storage, bool offline_copy) {
+    const auto lock = catalog::open_lock_file_of(id);
+    const auto lock_path = storage / fs::path(lock.text());
+    const auto status = fs::symlink_status(lock_path);
+    if (!fs::exists(status)) {
+        if (offline_copy) {
+            return std::nullopt;
+        }
+        throw std::runtime_error("Source database lock is missing. Use --offline-copy for a "
+                                 "complete, offline journal set.");
+    }
+    if (!fs::is_regular_file(status)) {
+        throw std::runtime_error("Source database lock is not a regular file.");
+    }
+    return shared::Authority(folder).open(id, files::LockHold::alone);
+}
+
+using Discovery = shared::Discovery<files::DiskFolder>;
+
+std::vector<catalog::DatabaseId> databases(const Discovery &discovery,
+                                          const std::optional<catalog::DatabaseStem> &stem) {
+    if (stem) {
+        return {discovery.select(shared::DatabaseSelector::by_stem(*stem)).database().database()};
+    }
+    const auto inventory = discovery.scan();
+    if (!inventory.unassigned().empty()) {
+        throw shared::DatabaseRefused(shared::Refusal::journal_invalid);
+    }
+    std::vector<catalog::DatabaseId> ids;
+    for (const auto &database : inventory.databases()) {
+        ids.push_back(database.database());
+    }
+    if (ids.empty()) {
+        throw shared::DatabaseRefused(shared::Refusal::no_database);
+    }
+    std::ranges::sort(ids);
+    return ids;
+}
+
+struct ConvertedDatabase {
+    catalog::DatabaseStem stem;
+    std::optional<std::string> root_label;
+    SourceEncoding encoding;
+};
+
+struct DatabaseHistory {
+    ConvertedDatabase database;
+    std::map<core::Uuid, History> histories;
+};
+
+void retain_adopted_histories(
+    const shared::DiscoverySelection<files::DiskFolder> &selected, core::Uuid root,
+    std::map<core::Uuid, History> &histories) {
+    std::set<core::Uuid> adopted{root};
+    std::vector pending{root};
+    while (!pending.empty()) {
+        const auto id = pending.back();
+        pending.pop_back();
+        const auto unit = catalog::UnitId::from_uuid(id);
+        const auto &history = histories.at(id);
+        if (id != root) {
+            (void)selected.journal_chain(unit);
+        }
+        for (const auto &commit : history.commits) {
+            const auto &header = commit.header();
+            if (header.kind != engine::ReplayKind::child) {
+                continue;
+            }
+            const auto child = histories.find(header.handle);
+            if (child == histories.end()) {
+                throw shared::DatabaseRefused(shared::Refusal::journal_missing,
+                                              catalog::UnitId::from_uuid(header.handle));
+            }
+            if (child->second.file.header.parents != std::vector{unit} ||
+                !adopted.insert(header.handle).second) {
+                throw base::Damaged(base::Damage::inconsistent, "committed child adoption");
+            }
+            pending.push_back(header.handle);
+        }
+    }
+    std::erase_if(histories, [&](const auto &entry) {
+        if (adopted.contains(entry.first)) {
+            return false;
+        }
+        if (!entry.second.header_only) {
+            throw base::Damaged(base::Damage::missing, "adoption for child journal history");
+        }
+        return true;
+    });
+}
+
+DatabaseHistory read_database(files::DiskFolder &folder, const Discovery &discovery,
+                              catalog::DatabaseId id, const shared::Options &options) {
+    const auto selected = discovery.select(shared::DatabaseSelector::by_id(id));
+    const auto root = selected.root_journal();
+    const auto encoding = supported_encoding(source_format(folder, root));
+    std::set<catalog::UnitId> units;
+    for (const auto &file : selected.database().files()) {
+        if (file.header.role == catalog::FileRole::root_journal ||
+            file.header.role == catalog::FileRole::unit_journal) {
+            units.insert(file.header.unit);
+        }
+    }
+    LegacyRanks ranks;
+    std::map<core::Uuid, History> histories;
+    for (const auto unit : units) {
+        const auto journals = selected.journals(unit);
+        if (journals.size() != 1) {
+            throw shared::DatabaseRefused(shared::Refusal::role_conflict, unit);
+        }
+        histories.emplace(unit.uuid(), read_history(folder, journals.front(), encoding, ranks,
+                                                    options.replay_decode_limits));
+    }
+    retain_adopted_histories(selected, root.header.unit.uuid(), histories);
+    ReplayConversion(id.uuid(), encoding, options).convert(histories, root.header.unit.uuid());
+    const auto &commits = histories.at(root.header.unit.uuid()).commits;
+    const auto label = commits.empty() ? std::nullopt : commits.front().header().root_name;
+    return {{selected.naming_stem(), label, encoding}, std::move(histories)};
+}
+
+class UpgradeStopped : public std::runtime_error {
+  public:
+    using std::runtime_error::runtime_error;
+};
+
+fs::path distinct_destination(const fs::path &source, const fs::path &storage,
+                              const fs::path &requested) {
+    const auto parent = fs::canonical(requested.parent_path());
+    for (auto ancestor = parent;; ancestor = ancestor.parent_path()) {
+        if (fs::equivalent(ancestor, source) || fs::equivalent(ancestor, storage)) {
+            throw UpgradeStopped("Choose a destination outside the source catalog.");
+        }
+        if (ancestor == ancestor.parent_path()) {
+            break;
+        }
+    }
+    return parent / requested.filename();
+}
+
+std::vector<ConvertedDatabase> upgrade(const fs::path &requested_source,
+                                      const fs::path &requested_destination,
+                                      const std::optional<catalog::DatabaseStem> &stem,
+                                      const shared::Options &options, bool offline_copy) {
+    (void)shared::tree_layout(options);
+    const auto source = fs::canonical(requested_source);
+    const auto storage = fs::canonical(source / ".gyldan");
+    const auto destination = distinct_destination(source, storage, requested_destination);
+    files::DiskFolders folders;
+    auto folder = folders.open(files::FolderPath::from_native(storage));
+    const Discovery discovery(folder);
+    const auto ids = databases(discovery, stem);
+    std::vector<SourceLease> leases;
+    for (const auto id : ids) {
+        // Classify the selected root before requesting potentially missing
+        // lock files in an unknown or damaged database.
+        const auto selected = discovery.select(shared::DatabaseSelector::by_id(id));
+        (void)supported_encoding(source_format(folder, selected.root_journal()));
+        if (auto lease = lock_source(folder, id, storage, offline_copy)) {
+            leases.push_back(std::move(*lease));
+        }
+    }
+    std::vector<DatabaseHistory> input;
+    for (const auto id : ids) {
+        try {
+            input.push_back(read_database(folder, discovery, id, options));
+        } catch (const shared::JournalDecodeRefused &error) {
+            throw UpgradeStopped(
+                "A " + std::string(error.in_commit() ? "commit" : "record") + " exceeds the " +
+                shared::decode_budget_name(error.budget()) + " in database " + id.uuid().text() +
+                ", transaction " + error.transaction().text() +
+                ". The source is unchanged and no destination was published. " +
+                (error.budget().budget() == core::DecodeBudget::items
+                     ? "Retry with --max-decode-items N, and use the same limit when opening "
+                       "the upgraded catalog for recovery."
+                     : "The --max-decode-items option changes only the item limit."));
+        }
+    }
+    if (databases(discovery, stem) != ids) {
+        throw std::runtime_error("The source database inventory changed. Retry with a closed catalog.");
+    }
+    if (!fs::create_directory(destination)) {
+        throw std::runtime_error("Destination already exists. Choose a new catalog path.");
+    }
+    const auto staging = destination / ".journal-upgrade";
+    {
+        auto out = folders.make(files::FolderPath::from_native(staging));
+        for (const auto &entry : input) {
+            for (const auto &[unit, history] : entry.histories) {
+                (void)unit;
+                if (entry.database.encoding == SourceEncoding::legacy) {
+                    write_history(out, history, entry.database.stem);
+                } else {
+                    copy_journal(folder, out, history.file);
+                }
+            }
+        }
+    }
+    const auto published = destination / ".gyldan";
+    fs::rename(staging, published);
+    try {
+        // prepare() makes the new directory entry durable on supported
+        // filesystems even when the named directory already exists.
+        (void)folders.make(files::FolderPath::from_native(published));
+    } catch (...) {
+        std::throw_with_nested(std::runtime_error(
+            "Converted journals are visible, but the final directory flush failed. "
+            "Check the destination before retrying."));
+    }
+    std::vector<ConvertedDatabase> converted;
+    for (auto &entry : input) {
+        converted.push_back(std::move(entry.database));
+    }
+    return converted;
+}
+
+void write_hex(std::string_view value) {
+    constexpr std::string_view digits = "0123456789abcdef";
+    for (const auto byte : value) {
+        const auto index = static_cast<unsigned char>(byte);
+        std::cout << digits[index >> 4] << digits[index & 15];
+    }
+}
+
+std::u8string decode(std::string_view hex) {
+    if (hex.size() % 2 != 0) {
+        throw std::invalid_argument("Invalid path passed to journal converter.");
+    }
+    std::u8string result;
+    result.reserve(hex.size() / 2);
+    for (std::size_t i = 0; i != hex.size(); i += 2) {
+        result.push_back(static_cast<char8_t>(std::stoul(std::string(hex.substr(i, 2)), nullptr, 16)));
+    }
+    return result;
+}
+
+std::uint64_t positive_number(std::string_view input, std::string_view option) {
+    std::uint64_t count{};
+    const auto [end, error] = std::from_chars(input.data(), input.data() + input.size(), count);
+    if (error != std::errc{} || end != input.data() + input.size() || !count) {
+        throw std::invalid_argument(std::string(option) + " must be a positive integer.");
+    }
+    return count;
+}
+} // namespace
+
+int main(int argc, const char **argv) {
+    if (argc != 8 && argc != 9) {
+        std::cerr << "Run gyldan-journal-upgrade --help for usage.\n";
+        return 2;
+    }
+    try {
+        shared::Options options;
+        const std::string_view items = argv[3];
+        if (items != "-") {
+            options.replay_decode_limits.elements = core::NumericCodec::from_external<core::ElementLimit>(
+                positive_number(items, "--max-decode-items"));
+        }
+        const std::string_view capacity = argv[4];
+        if (capacity != "-") {
+            options.segment_size = base::ByteCount::bytes(positive_number(capacity, "--segment-size"));
+        }
+        options.tree_layout = {positive_number(argv[5], "--bplus-node-size"),
+                               positive_number(argv[6], "--radix-node-size")};
+        const auto offline_copy = std::string_view(argv[7]) == "1";
+        const auto name = argc == 9 ? decode(argv[8]) : std::u8string{};
+        const auto stem = argc == 9
+            ? std::optional(catalog::DatabaseStem::from_text(
+                  std::string_view(reinterpret_cast<const char *>(name.data()), name.size())))
+            : std::nullopt;
+        const auto converted = upgrade(fs::path(decode(argv[1])), fs::path(decode(argv[2])), stem,
+                                       options, offline_copy);
+        for (const auto &database : converted) {
+            std::cout << (database.encoding == SourceEncoding::legacy ? "1" : "2") << '\t';
+            write_hex(database.stem.text());
+            std::cout << '\t';
+            if (database.root_label) {
+                write_hex(*database.root_label);
+            }
+            std::cout << '\n';
+        }
+    } catch (const UpgradeStopped &error) {
+        std::cerr << "Journal upgrade stopped: " << error.what() << '\n';
+        return 1;
+    } catch (const base::Damaged &error) {
+        std::cerr << "Damaged source journal: " << error.what() << '\n';
+        return 1;
+    } catch (const journal::JournalDamaged &error) {
+        std::cerr << "Damaged source journal: " << error.what() << '\n';
+        return 1;
+    } catch (const core::ValueError &error) {
+        if (error.reason() == core::ValueFault::invalid_segment_size) {
+            std::cerr << "Journal upgrade stopped: --segment-size must be a supported multiple "
+                         "of 65,536 bytes.\n";
+        } else if (error.reason() == core::ValueFault::invalid_tree_layout) {
+            std::cerr << "Journal upgrade stopped: the B+ and radix node sizes must be at least "
+                         "2 and fit the configured segment size.\n";
+        } else {
+            std::cerr << "Journal upgrade failed: " << error.what() << '\n';
+        }
+        return 1;
+    } catch (const shared::DatabaseRefused &error) {
+        switch (error.reason()) {
+        case shared::Refusal::journal_damaged:
+        case shared::Refusal::journal_invalid:
+            std::cerr << "Damaged source journal.\n";
+            break;
+        case shared::Refusal::unsupported_format:
+            std::cerr << "Unrecognized source journal format.\n";
+            break;
+        case shared::Refusal::busy:
+            std::cerr << "Source catalog is in use. Close it before upgrading.\n";
+            break;
+        case shared::Refusal::journal_missing:
+            std::cerr << "The source journal set is missing a committed child journal.\n";
+            break;
+        default:
+            std::cerr << "Cannot select the source journal set. Check the catalog and "
+                         "the --database selector.\n";
+            break;
+        }
+        return 1;
+    } catch (const std::exception &error) {
+        std::cerr << "Journal upgrade failed: " << error.what() << '\n';
+        return 1;
+    }
+}

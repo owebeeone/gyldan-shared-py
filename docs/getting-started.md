@@ -26,6 +26,10 @@ Use only one selector per open; a root-journal filename is another supported
 selector. Closing the session invalidates its model handles. Open a new session
 when needed; do not reuse handles belonging to a closed session.
 
+If open reports `journal_upgrade_required`, use the separate
+[journal upgrade command](cli-reference.md#upgrade-a-journal-format) to
+create a current-format catalog.
+
 ## Generated classes and objects
 
 `gyldan-python` supplies the object layer. The native session and its handles
