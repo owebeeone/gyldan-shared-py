@@ -35,11 +35,15 @@ c::BigInt model_integer(PyObject *object) {
     if (!bytes.get()) {
         throw PythonFailure{};
     }
-    const auto *data = reinterpret_cast<const std::uint8_t *>(PyBytes_AS_STRING(bytes.get()));
+    char *data = nullptr;
+    Py_ssize_t size = 0;
+    if (PyBytes_AsStringAndSize(bytes.get(), &data, &size) < 0) {
+        throw PythonFailure{};
+    }
     return c::BigInt::from_stored_magnitude(
         negative ? gyldan::bigint::Sign::negative : gyldan::bigint::Sign::non_negative,
-        std::span<const std::uint8_t>(data,
-                                      static_cast<std::size_t>(PyBytes_GET_SIZE(bytes.get()))));
+        std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t *>(data),
+                                      static_cast<std::size_t>(size)));
 }
 
 PyObject *model_integer(const c::BigInt &value) {

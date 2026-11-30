@@ -831,7 +831,7 @@ PyObject *open_database(PyObject *, PyObject *args) {
         PyObject *key = nullptr;
         PyObject *layout = nullptr;
         while (PyDict_Next(layouts, &position, &key, &layout)) {
-            const auto *unit = PyUnicode_AsUTF8(key);
+            const auto *unit = PyUnicode_AsUTF8AndSize(key, nullptr);
             if (!unit) {
                 return nullptr;
             }
@@ -987,7 +987,7 @@ const char *problem_name(gyldan::catalog::ProblemKind kind) noexcept {
 }
 
 PyObject *databases(PyObject *, PyObject *path_arg) {
-    const char *path = PyUnicode_AsUTF8(path_arg);
+    const char *path = PyUnicode_AsUTF8AndSize(path_arg, nullptr);
     if (!path) {
         return nullptr;
     }
@@ -1097,7 +1097,10 @@ PyObject *creation_warnings(PyObject *, PyObject *capsule) {
             Py_DECREF(result);
             return nullptr;
         }
-        PyTuple_SET_ITEM(result, static_cast<Py_ssize_t>(i), entry);
+        if (PyTuple_SetItem(result, static_cast<Py_ssize_t>(i), entry) < 0) {
+            Py_DECREF(result);
+            return nullptr;
+        }
     }
     return result;
 }

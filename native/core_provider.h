@@ -33,8 +33,8 @@ c::Version core_version(PyObject *object) {
         throw PythonFailure{};
     }
     std::vector<c::LayerChange> layers;
-    for (Py_ssize_t index = 0; index < PySequence_Fast_GET_SIZE(sequence.get()); ++index) {
-        layers.push_back(core_layer(PySequence_Fast_GET_ITEM(sequence.get(), index)));
+    for (Py_ssize_t index = 0; index < fast_sequence_size(sequence.get()); ++index) {
+        layers.push_back(core_layer(fast_sequence_item(sequence.get(), index)));
     }
     return c::Version(std::move(layers));
 }
@@ -74,7 +74,7 @@ c::Value core_value(PyObject *object) {
             return c::Value::integer(c::NumericCodec::integer(number));
         }
         if (PyFloat_Check(payload)) {
-            return c::Value::real(PyFloat_AS_DOUBLE(payload));
+            return c::Value::real(PyFloat_AsDouble(payload));
         }
         throw c::ValueError(c::ValueFault::wrong_value_kind);
     }
@@ -491,8 +491,8 @@ c::Condition core_condition(PyObject *object) {
             throw PythonFailure{};
         }
         std::vector<c::Condition> parts;
-        for (Py_ssize_t index = 0; index < PySequence_Fast_GET_SIZE(sequence.get()); ++index) {
-            parts.push_back(core_condition(PySequence_Fast_GET_ITEM(sequence.get(), index)));
+        for (Py_ssize_t index = 0; index < fast_sequence_size(sequence.get()); ++index) {
+            parts.push_back(core_condition(fast_sequence_item(sequence.get(), index)));
         }
         if (kind == "all_of") {
             return c::Conditions::all_of(std::move(parts));
@@ -530,8 +530,8 @@ c::Condition core_condition(PyObject *object) {
             throw PythonFailure{};
         }
         std::vector<c::Value> values;
-        for (Py_ssize_t index = 0; index < PySequence_Fast_GET_SIZE(sequence.get()); ++index) {
-            values.push_back(core_value(PySequence_Fast_GET_ITEM(sequence.get(), index)));
+        for (Py_ssize_t index = 0; index < fast_sequence_size(sequence.get()); ++index) {
+            values.push_back(core_value(fast_sequence_item(sequence.get(), index)));
         }
         return c::Conditions::leaf(property, std::move(look),
                                    c::Conditions::one_of(std::move(values)));
@@ -640,8 +640,8 @@ std::vector<c::PropertyRef> core_selection(PyObject *object) {
         throw PythonFailure{};
     }
     std::vector<c::PropertyRef> result;
-    for (Py_ssize_t index = 0; index < PySequence_Fast_GET_SIZE(sequence.get()); ++index) {
-        result.push_back(core_property_ref(PySequence_Fast_GET_ITEM(sequence.get(), index)));
+    for (Py_ssize_t index = 0; index < fast_sequence_size(sequence.get()); ++index) {
+        result.push_back(core_property_ref(fast_sequence_item(sequence.get(), index)));
     }
     return result;
 }
@@ -1081,8 +1081,8 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
                 throw PythonFailure{};
             }
             std::vector<c::InitialProperty> initial;
-            for (Py_ssize_t index = 0; index < PySequence_Fast_GET_SIZE(sequence.get()); ++index) {
-                auto *row = PySequence_Fast_GET_ITEM(sequence.get(), index);
+            for (Py_ssize_t index = 0; index < fast_sequence_size(sequence.get()); ++index) {
+                auto *row = fast_sequence_item(sequence.get(), index);
                 initial.push_back({model_text(core_item(row, 0)), model_key(core_item(row, 1)),
                                    core_value(core_item(row, 2))});
             }

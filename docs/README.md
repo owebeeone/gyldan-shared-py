@@ -13,7 +13,8 @@ database record containing references; it is different from a filesystem directo
 - [Generated Book classes, queries and persistent history](examples/books.py)
 - [Record-oriented scripting example](examples/books_scripting.py)
 
-Install the `gyldan-shared-py` wheel into Python 3.12 or newer:
+The `gyldan-shared-py` wheel uses the CPython 3.12 stable ABI. The same platform
+wheel works on standard CPython 3.12 and newer:
 
 ```sh
 python -m pip install gyldan-shared-py gyldan-python
@@ -29,7 +30,7 @@ python -m pip install ../gyldan-python
 python -m pip install .
 ```
 
-A source build needs CMake 3.25+, a C++23 compiler, Python development headers
+A source build needs CMake 3.26+, a C++23 compiler, CPython development headers
 and the sibling C++ repositories (or installed Shared CMake packages). Pass
 `-Ccmake.define.GYLDAN_DEPENDENCY_ROOT=/absolute/path/to/gyldan-wz` to pip when
 the dependencies live elsewhere. This package uses the real native backend.

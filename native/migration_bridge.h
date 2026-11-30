@@ -15,10 +15,10 @@ PyObject *migration_uuid(const std::optional<c::Uuid> &uuid) {
 c::MigrationDigest migration_digest(PyObject *object) {
     c::MigrationDigest digest;
     if (!PyBytes_Check(object) ||
-        PyBytes_GET_SIZE(object) != static_cast<Py_ssize_t>(digest.size())) {
+        PyBytes_Size(object) != static_cast<Py_ssize_t>(digest.size())) {
         throw c::ValueError(c::ValueFault::invalid_migration);
     }
-    std::memcpy(digest.data(), PyBytes_AS_STRING(object), digest.size());
+    std::memcpy(digest.data(), PyBytes_AsString(object), digest.size());
     return digest;
 }
 
@@ -32,11 +32,11 @@ template <class Convert> auto migration_vector(PyObject *object, Convert convert
     if (!sequence.get()) {
         throw PythonFailure{};
     }
-    const auto size = PySequence_Fast_GET_SIZE(sequence.get());
+    const auto size = fast_sequence_size(sequence.get());
     std::vector<decltype(convert(object))> result;
     result.reserve(static_cast<std::size_t>(size));
     for (Py_ssize_t index = 0; index < size; ++index) {
-        result.push_back(convert(PySequence_Fast_GET_ITEM(sequence.get(), index)));
+        result.push_back(convert(fast_sequence_item(sequence.get(), index)));
     }
     return result;
 }
@@ -466,7 +466,7 @@ const MigrationAssignmentFailure *escaping_assignment(
     }
     PyOwner reason(PyObject_GetAttrString(error.get(), "reason"));
     const char *name = reason.get() && PyUnicode_Check(reason.get()) ?
-                           PyUnicode_AsUTF8(reason.get()) : nullptr;
+                           PyUnicode_AsUTF8AndSize(reason.get(), nullptr) : nullptr;
     if (!name) {
         PyErr_Clear();
         throw MigrationRunnerException<c::ValueError>(c::ValueFault::migration_failed,
@@ -594,7 +594,9 @@ void translate_migration_failure(const c::MigrationFailure &error) noexcept {
             if (!key_type.get() || !key.get()) {
                 throw PythonFailure{};
             }
-            core_field(kwargs.get(), "key", PyObject_CallOneArg(key_type.get(), key.get()));
+            core_field(kwargs.get(), "key",
+                       PyObject_CallFunctionObjArgs(key_type.get(), key.get(),
+                                                    static_cast<PyObject *>(nullptr)));
         }
         PyOwner failure(PyObject_Call(kind.get(), args.get(), kwargs.get()));
         if (!failure.get()) {
@@ -811,7 +813,8 @@ bool deliver_migration_report(PyObject *sink, const c::MigrationReportRow &row) 
     const AcquiredGil gil;
     try {
         PyOwner record(migration_report(row));
-        PyOwner result(PyObject_CallOneArg(sink, record.get()));
+        PyOwner result(PyObject_CallFunctionObjArgs(sink, record.get(),
+                                                    static_cast<PyObject *>(nullptr)));
         if (!result.get()) {
             throw PythonFailure{};
         }

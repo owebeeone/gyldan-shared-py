@@ -51,7 +51,7 @@ c::Value model_value(PyObject *object) {
         return c::Value::integer(c::NumericCodec::integer(number));
     }
     if (PyFloat_Check(object)) {
-        return c::Value::real(PyFloat_AS_DOUBLE(object));
+        return c::Value::real(PyFloat_AsDouble(object));
     }
     if (PyDict_Check(object) && PyDict_Size(object) == 1) {
         if (auto *ref = PyDict_GetItemString(object, "$ref")) {
@@ -102,7 +102,7 @@ c::Key model_key(PyObject *object) {
         return c::Key::integer(model_integer(object));
     }
     if (PyFloat_Check(object)) {
-        return c::Key::real(PyFloat_AS_DOUBLE(object));
+        return c::Key::real(PyFloat_AsDouble(object));
     }
     throw std::invalid_argument("unsupported property key");
 }

@@ -21,6 +21,7 @@ validation = ["gyldan-core-py[validation]>=0.1.0,<0.2"]
 test = ["pytest>=8", "gyldan-python>=0.1.0,<0.2"]
 
 [tool.scikit-build]
-cmake.version = ">=3.25"
+cmake.version = ">=3.26"
+wheel.py-api = "cp312"
 wheel.packages = ["src/gyldan_shared"]
 sdist.include = ["CMakeLists.txt", "native/**", "src/gyldan_shared/**", "docs/**"]
