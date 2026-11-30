@@ -8,7 +8,8 @@ import pytest
 from gyldan import KeyMap, ObjectHandle, QueryKey, current, instance_id, query
 from gyldan import folders
 from gyldan_core import (
-    Handle, HandleEnum, NotAcceptable, NotAllowed, NotThere, PropertyKey, StorageIf,
+    Condition, Handle, HandleEnum, NotAcceptable, NotAllowed, NotThere, PropertyKey,
+    SortTerm, StorageIf, Test as Predicate,
 )
 from gyldan_core import PropertyType as T
 from gyldan_core import PropertyValue as V
@@ -17,6 +18,73 @@ from gyldan_core.conformance.layer_cases import LayerCases
 from gyldan_core.conformance.lens_cases import LensCases
 from gyldan_core.conformance.query_cases import QueryCases
 import gyldan_shared as shared
+
+
+def test_committed_page_preserves_snapshot_visibility_and_cursor_order(native_catalog):
+    root, identity, _, _ = native_catalog
+    with shared.Catalog(root).open(database_id=identity) as database:
+        handle = database.get_handle()
+        with handle.transaction():
+            handle.define_concept("PageEvent", {
+                "recorded_at": "string", "in_scope": "boolean", "note": "string",
+            })
+            concept_id = handle.get_concept("PageEvent").get_instance_id()
+
+            tied = [
+                handle.create_record("PageEvent", {"recorded_at": "2", "in_scope": True})
+                for _ in range(51)
+            ]
+            oldest = handle.create_record("PageEvent", {
+                "recorded_at": "1", "in_scope": True, "note": "oldest",
+            })
+            excluded = handle.create_record("PageEvent", {
+                "recorded_at": "3", "in_scope": False,
+            })
+
+        read_options = {
+            "order": (SortTerm("recorded_at", descending=True),),
+            "fields": ("recorded_at", "note"),
+        }
+        condition = Condition.leaf("in_scope", Predicate.equals(V(True, T.BOOLEAN)))
+        fixed = handle.snapshot(committed=True)
+
+        def read(view=fixed, **options):
+            return view.read_committed_page(concept_id, condition, **read_options, **options)
+
+        expected = sorted(tied, reverse=True)
+        first = read(descending_identity=True)
+        assert first == {
+            "rows": [(row, {"recorded_at": "2", "note": None}) for row in expected[:50]],
+            "next_after": expected[49],
+        }
+        assert read(after=first["next_after"], descending_identity=True) == {
+            "rows": [(expected[50], {"recorded_at": "2", "note": None}),
+                     (oldest, {"recorded_at": "1", "note": "oldest"})],
+            "next_after": None,
+        }
+        assert read(limit=1)["rows"][0][0] == expected[-1]
+        assert read(after=oldest, descending_identity=True) == {"rows": [], "next_after": None}
+        with pytest.raises(ValueError, match="cursor is no longer visible"):
+            read(after=excluded, descending_identity=True)
+        with pytest.raises(ValueError, match="fixed committed handle"):
+            read(handle)
+
+        with handle.transaction():
+            latest = handle.create_record("PageEvent", {"recorded_at": "4", "in_scope": True})
+            with pytest.raises(ValueError, match="fixed committed handle"):
+                read(handle.snapshot())
+            assert read(handle.snapshot(committed=True), descending_identity=True) == first
+        assert read(descending_identity=True) == first
+        assert read(handle.snapshot(committed=True), descending_identity=True)["rows"][0][0] == latest
+
+        with handle.transaction():
+            handle.install_migrations()
+        assert read(descending_identity=True) == first
+        with pytest.raises(NotAllowed, match="committed_read_requires_serialization"):
+            read(handle.snapshot(committed=True))
+
+    with pytest.raises(NotAllowed, match="storage_closed"):
+        read()
 
 
 def header_layout(path):

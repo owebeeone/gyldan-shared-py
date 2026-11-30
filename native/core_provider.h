@@ -91,7 +91,7 @@ c::Value core_value(PyObject *object) {
     throw c::ValueError(c::ValueFault::wrong_value_kind);
 }
 
-PyObject *core_value(const c::Value &value) {
+PyObject *core_value_payload(const c::Value &value) {
     PyOwner payload(nullptr);
     switch (value.kind()) {
     case c::ValueKind::null: {
@@ -127,6 +127,11 @@ PyObject *core_value(const c::Value &value) {
     if (!payload.get()) {
         throw PythonFailure{};
     }
+    return payload.release();
+}
+
+PyObject *core_value(const c::Value &value) {
+    PyOwner payload(core_value_payload(value));
     return Py_BuildValue("(sO)", std::string(c::type_name(value.type())).c_str(), payload.get());
 }
 
@@ -685,6 +690,180 @@ bool core_mutates_handle(std::string_view operation) {
     return std::find(std::begin(mutations), std::end(mutations), operation) != std::end(mutations);
 }
 
+c::QueryOrder core_query_order(PyObject *terms) {
+    if (!PyTuple_Check(terms)) {
+        throw c::ValueError(c::ValueFault::invalid_query_order);
+    }
+    c::QueryOrder order;
+    order.reserve(static_cast<std::size_t>(PyTuple_Size(terms)));
+    for (Py_ssize_t index = 0; index < PyTuple_Size(terms); ++index) {
+        auto *term = core_item(terms, index);
+        auto *descending = core_item(term, 1);
+        auto *missing_first = core_item(term, 2);
+        if (!PyBool_Check(descending) || !PyBool_Check(missing_first)) {
+            throw c::ValueError(c::ValueFault::invalid_query_order);
+        }
+        order.push_back({model_text(core_item(term, 0)),
+                         descending == Py_True ? c::SortDirection::descending
+                                               : c::SortDirection::ascending,
+                         missing_first == Py_True ? c::MissingPlacement::first
+                                                  : c::MissingPlacement::last});
+    }
+    return order;
+}
+
+struct CommittedReadRequiresSerialization {};
+
+class CommittedReadLease {
+    Connection &owner_;
+    std::optional<c::Handle> snapshot_;
+
+  public:
+    CommittedReadLease(Connection &owner, const BoundHandle &bound) : owner_(owner) {
+        std::lock_guard held(owner_.mutex);
+        if (!owner_.storage || owner_.releasing_storage) {
+            throw c::StateError(c::StateFault::closed_handle);
+        }
+        const auto &snapshot = bound.payload->get();
+        if (snapshot.pinning() != c::Pinning::fixed) {
+            throw std::invalid_argument("committed read requires a fixed committed handle");
+        }
+        const auto view = snapshot.view_identity();
+        if (view.pending_revision || view.transaction_uuid) {
+            throw std::invalid_argument("committed read requires a fixed committed handle");
+        }
+        snapshot_.emplace(snapshot);
+        ++owner_.committed_reads;
+    }
+
+    CommittedReadLease(const CommittedReadLease &) = delete;
+    CommittedReadLease &operator=(const CommittedReadLease &) = delete;
+
+    ~CommittedReadLease() {
+        snapshot_.reset();
+        std::lock_guard held(owner_.mutex);
+        if (--owner_.committed_reads == 0) {
+            owner_.committed_reads_drained.notify_all();
+        }
+    }
+
+    const c::Handle &snapshot() const { return *snapshot_; }
+};
+
+void core_require_callback_free(const c::Handle &snapshot) {
+    // The Engine may materialize any visible migration during a normal read.
+    // Inspect the vocabulary identity without materializing a record.
+    try {
+        (void)snapshot.concept_of(gyldan::engine::migration::migration_concept);
+    } catch (const c::KeyError &error) {
+        if (error.reason() == c::KeyFault::unknown_instance) {
+            return;
+        }
+        throw;
+    }
+    throw CommittedReadRequiresSerialization{};
+}
+
+struct CoreCommittedPage {
+    using Row = std::pair<c::Uuid, std::vector<std::optional<c::Value>>>;
+    std::vector<Row> rows;
+    std::optional<c::Uuid> next_after;
+};
+
+CoreCommittedPage core_read_committed_page(
+    const c::Handle &snapshot, const c::Uuid &concept_id, const c::Condition &condition,
+    c::QueryOrder order, const std::vector<std::string> &fields,
+    const std::optional<c::Uuid> &after, std::size_t limit, bool descending_identity) {
+    core_require_callback_free(snapshot);
+    // Engine breaks ties by ascending UUID. Inverting all terms (including
+    // missing placement) lets us reverse its scan order, including UUID ties.
+    if (descending_identity) {
+        for (auto &term : order) {
+            term.direction = term.direction == c::SortDirection::ascending
+                                 ? c::SortDirection::descending : c::SortDirection::ascending;
+            term.missing = term.missing == c::MissingPlacement::first
+                               ? c::MissingPlacement::last : c::MissingPlacement::first;
+        }
+    }
+    auto cursor = snapshot.find(concept_id, condition, std::move(order));
+    std::deque<c::Uuid> page;
+    bool anchor_found = !after;
+    while (const auto row = cursor.next()) {
+        const auto identity = row->instance_uuid();
+        if (after && identity == *after) {
+            anchor_found = true;
+            if (descending_identity) {
+                break;
+            }
+            continue;
+        }
+        if (descending_identity || anchor_found) {
+            page.push_back(identity);
+            if (page.size() == limit + 1 && !descending_identity) {
+                break;
+            }
+            if (page.size() > limit + 1) {
+                page.pop_front();
+            }
+        }
+    }
+    if (!anchor_found) {
+        throw std::invalid_argument("The committed read cursor is no longer visible");
+    }
+    if (descending_identity) {
+        std::reverse(page.begin(), page.end());
+    }
+    CoreCommittedPage result;
+    if (page.size() > limit) {
+        page.pop_back();
+        result.next_after = page.back();
+    }
+    result.rows.reserve(page.size());
+    for (const auto &identity : page) {
+        const auto actual = snapshot.concept_of(identity);
+        std::vector<std::optional<c::Value>> values;
+        values.reserve(fields.size());
+        for (const auto &field : fields) {
+            const auto definition = snapshot.property_definition(actual, field);
+            if (!definition) {
+                throw c::KeyError(c::KeyFault::unknown_property);
+            }
+            if (definition->shape && *definition->shape != "scalar") {
+                throw std::invalid_argument("committed read projection requires scalar fields");
+            }
+            auto value = snapshot.try_get(identity, field);
+            values.push_back(value ? std::move(value) : definition->default_value);
+        }
+        result.rows.emplace_back(identity, std::move(values));
+    }
+    return result;
+}
+
+PyObject *core_committed_page(const CoreCommittedPage &page, const std::vector<std::string> &fields) {
+    PyOwner result(PyDict_New());
+    if (!result.get()) {
+        throw PythonFailure{};
+    }
+    core_field(result.get(), "rows", core_list(page.rows, [&](const auto &row) {
+        const auto &[identity, values] = row;
+        PyOwner projected(PyDict_New());
+        if (!projected.get()) {
+            throw PythonFailure{};
+        }
+        for (std::size_t i = 0; i != fields.size(); ++i) {
+            PyOwner name(model_text(fields[i]));
+            PyOwner value(values[i] ? core_value_payload(*values[i]) : Py_NewRef(Py_None));
+            if (!name.get() || PyDict_SetItem(projected.get(), name.get(), value.get()) < 0) {
+                throw PythonFailure{};
+            }
+        }
+        return Py_BuildValue("(sO)", identity.text().c_str(), projected.get());
+    }));
+    core_field(result.get(), "next_after",
+               page.next_after ? model_text(page.next_after->text()) : Py_NewRef(Py_None));
+    return result.release();
+}
+
 PyObject *core_call(PyObject *, PyObject *arguments) {
     PyObject *database = nullptr;
     PyObject *capsule = nullptr;
@@ -1051,31 +1230,49 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
                     database);
             }
             const auto condition = core_condition(item(1));
-            c::QueryOrder order;
-            auto *terms = item(2);
-            if (!PyTuple_Check(terms)) {
-                throw c::ValueError(c::ValueFault::invalid_query_order);
-            }
-            order.reserve(static_cast<std::size_t>(PyTuple_Size(terms)));
-            for (Py_ssize_t index = 0; index < PyTuple_Size(terms); ++index) {
-                auto *term = core_item(terms, index);
-                auto *descending = core_item(term, 1);
-                auto *missing_first = core_item(term, 2);
-                if (!PyBool_Check(descending) || !PyBool_Check(missing_first)) {
-                    throw c::ValueError(c::ValueFault::invalid_query_order);
-                }
-                order.push_back({model_text(core_item(term, 0)),
-                                 descending == Py_True ? c::SortDirection::descending
-                                                       : c::SortDirection::ascending,
-                                 missing_first == Py_True ? c::MissingPlacement::first
-                                                          : c::MissingPlacement::last});
-            }
+            auto order = core_query_order(item(2));
             return core_wrap_cursor(
                 *owner, run_callback_handle(
                             [&](const auto &pinned) {
                                 return pinned.find(concept_id, condition, std::move(order));
                             }),
                 database);
+        }
+        if (op == "read_committed_page") {
+            c::require_outside_migration_callback();
+            const auto concept_id = id(0);
+            const auto condition = core_condition(item(1));
+            auto order = core_query_order(item(2));
+            auto *field_names = item(3);
+            if (!PyTuple_Check(field_names)) {
+                throw std::invalid_argument("committed read fields must be a tuple");
+            }
+            std::vector<std::string> fields;
+            fields.reserve(static_cast<std::size_t>(PyTuple_Size(field_names)));
+            for (Py_ssize_t index = 0; index < PyTuple_Size(field_names); ++index) {
+                fields.push_back(model_text(core_item(field_names, index)));
+                c::require_property_name(fields.back());
+            }
+            const auto after = item(4) == Py_None ? std::nullopt : std::optional(id(4));
+            const auto limit = PyLong_AsSize_t(item(5));
+            if (PyErr_Occurred()) {
+                throw PythonFailure{};
+            }
+            auto *descending = item(6);
+            const bool descending_identity = descending == Py_True;
+            if (limit == 0 || limit > 50 || !PyBool_Check(descending) ||
+                (descending_identity && order.empty())) {
+                throw std::invalid_argument("invalid committed read options");
+            }
+            CoreCommittedPage page;
+            {
+                ReleasedGil released;
+                const CommittedReadLease lease(*owner, *bound);
+                page = core_read_committed_page(lease.snapshot(), concept_id, condition,
+                                                std::move(order), fields, after, limit,
+                                                descending_identity);
+            }
+            return core_committed_page(page, fields);
         }
         if (op == "graph_track" || op == "graph_advance") {
             const auto selection = graph_selection(item(0));
@@ -1478,6 +1675,9 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
         }
         throw std::invalid_argument("unknown Core provider operation");
     } catch (const PythonFailure &) {
+        return nullptr;
+    } catch (const CommittedReadRequiresSerialization &) {
+        reason_error("NotAllowed", "committed_read_requires_serialization");
         return nullptr;
     } catch (...) {
         translate();

@@ -4,6 +4,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstring>
+#include <deque>
 #include <filesystem>
 #include <iterator>
 #include <memory>
@@ -19,6 +20,7 @@
 #include <vector>
 #include <gyldan/core/graph.h>
 #include <gyldan/core/migration.h>
+#include <gyldan/engine/migration.h>
 #include <gyldan/engine/schema.h>
 #include <gyldan/fsmon/directory_watch.h>
 #include <gyldan/shared/shared.h>
@@ -648,7 +650,9 @@ struct Connection {
     const std::uint64_t identity;
     std::mutex mutex;
     std::condition_variable storage_released;
+    std::condition_variable committed_reads_drained;
     bool releasing_storage = false;
+    std::size_t committed_reads = 0;
     std::vector<std::weak_ptr<NativeResource>> resources;
 
     explicit Connection(s::OpenedDatabase opened, bool read_only_access = false)
@@ -668,12 +672,13 @@ struct Connection {
         std::vector<std::weak_ptr<NativeResource>> retiring_resources;
         {
             std::unique_lock held(mutex);
-            if (!storage) {
+            if (!storage || releasing_storage) {
                 storage_released.wait(held, [&] { return !releasing_storage; });
                 return;
             }
             control->shutdown();
             releasing_storage = true;
+            committed_reads_drained.wait(held, [&] { return committed_reads == 0; });
             retiring_storage = std::move(storage);
             retiring_resources.swap(resources);
         }

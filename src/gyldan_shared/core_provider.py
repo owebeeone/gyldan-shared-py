@@ -28,6 +28,11 @@ def _value(value):
     return value.property_type.value, value.value
 
 
+def _order(order):
+    return tuple((term.property_name, term.descending, term.missing == "first")
+                 for term in _query_order(order))
+
+
 def _unvalue(value):
     if value is None:
         return None
@@ -363,10 +368,26 @@ class CoreHandle(NativeHandle, Handle):
         return NativeQueryCursor(self, self._core("instances_of", _uuid(concept_id)))
 
     def find(self, concept_id, condition, *, order=()):
-        terms = tuple((term.property_name, term.descending, term.missing == "first")
-                      for term in _query_order(order))
         return NativeQueryCursor(
-            self, self._core("find", _uuid(concept_id), _condition(condition), terms)
+            self, self._core("find", _uuid(concept_id), _condition(condition), _order(order))
+        )
+
+    def read_committed_page(self, concept_id, condition, *, order, fields, after=None,
+                            limit=50, descending_identity=False):
+        """Read a scalar page from an already-authorized fixed committed snapshot.
+
+        Returns rows as (record UUID, field values) pairs and next_after as
+        the last UUID when more rows remain. Catalogs with migration vocabulary
+        raise NotAllowed("committed_read_requires_serialization").
+        """
+        if type(limit) is not int or not 1 <= limit <= 50:
+            raise ValueError("committed read limit must be between 1 and 50")
+        if type(descending_identity) is not bool:
+            raise ValueError("descending_identity must be a bool")
+        return self._core(
+            "read_committed_page", _uuid(concept_id), _condition(condition), _order(order),
+            tuple(_text(name, nonempty=True) for name in fields),
+            None if after is None else _uuid(after), limit, descending_identity,
         )
 
     def _evaluate_graph(self, selection, params):
