@@ -1,6 +1,7 @@
 // Included after model_bridge.h. This boundary owns wire conversion; Engine owns the model.
 constexpr const char *core_cursor_tag = "gyldan.shared.core.cursor.v1";
 constexpr const char *core_history_tag = "gyldan.shared.core.history.v1";
+constexpr const char *core_typed_create_tag = "gyldan.shared.core.typed-create.v1";
 
 PyObject *core_item(PyObject *sequence, Py_ssize_t index) {
     if (!PyTuple_Check(sequence) || index >= PyTuple_Size(sequence)) {
@@ -15,6 +16,14 @@ c::ChangeNumber core_change(PyObject *object) {
         throw PythonFailure{};
     }
     return c::NumericCodec::from_external<c::ChangeNumber>(number);
+}
+
+c::RevisionNumber core_revision(PyObject *object) {
+    const auto number = PyLong_AsUnsignedLongLong(object);
+    if (PyErr_Occurred()) {
+        throw PythonFailure{};
+    }
+    return c::NumericCodec::from_external<c::RevisionNumber>(number);
 }
 
 c::LayerChange core_layer(PyObject *object) {
@@ -742,6 +751,7 @@ PyObject *core_get_handle(PyObject *, PyObject *arguments) {
 bool core_mutates_handle(std::string_view operation) {
     constexpr std::string_view mutations[] = {
         "begin", "commit", "rollback", "close_handle", "create_instance", "set", "remove",
+        "create_typed_instance",
         "define_property", "use_property", "set_store", "create_handle", "merge_to_parent",
         "set_migration_runner", "install_migrations", "ensure_migrated", "stage_schema_change",
         "run_migrations",
@@ -814,18 +824,142 @@ class CommittedReadLease {
     const c::Handle &snapshot() const { return *snapshot_; }
 };
 
-void core_require_callback_free(const c::Handle &snapshot) {
+bool core_callback_free(const c::Handle &snapshot) {
     // The Engine may materialize any visible migration during a normal read.
     // Inspect the vocabulary identity without materializing a record.
     try {
         (void)snapshot.concept_of(gyldan::engine::migration::migration_concept);
     } catch (const c::KeyError &error) {
         if (error.reason() == c::KeyFault::unknown_instance) {
-            return;
+            return true;
         }
         throw;
     }
-    throw CommittedReadRequiresSerialization{};
+    return false;
+}
+
+void core_require_callback_free(const c::Handle &snapshot) {
+    if (!core_callback_free(snapshot)) {
+        throw CommittedReadRequiresSerialization{};
+    }
+}
+
+struct CoreTypedCreateProof {
+    std::weak_ptr<NativePayload<c::Handle>> handle;
+    c::Uuid concept_id;
+    c::TransactionInfo expected;
+    bool usable = true;
+};
+
+struct CoreTypedCreatePlan {
+    std::unique_ptr<CoreTypedCreateProof> proof;
+    std::vector<c::ConceptDescriptor> descriptors;
+};
+
+void core_destroy_typed_create(PyObject *capsule) {
+    auto *proof =
+        static_cast<CoreTypedCreateProof *>(PyCapsule_GetPointer(capsule, core_typed_create_tag));
+    delete proof;
+}
+
+std::optional<CoreTypedCreatePlan> core_prepare_typed_create(BoundHandle &bound,
+                                                            const c::Uuid &concept_id,
+                                                            const c::Uuid &attempt) {
+    const auto &handle = bound.payload->get();
+    auto info = handle.transaction_info();
+    if (!info || info->attempt != attempt || info->rollback_only ||
+        info->origin != c::TransactionOrigin::explicit_user ||
+        info->logical_revision != c::RevisionNumber::initial() ||
+        concept_id == c::builtins::concept_id || concept_id == c::builtins::property_id ||
+        !core_callback_free(handle)) {
+        return std::nullopt;
+    }
+    const auto schema = c::detail::ReadCapture::schema(handle, concept_id);
+    const auto schema_view = schema.view_identity();
+    if (schema_view.version != info->base || schema_view.transaction_uuid ||
+        schema_view.pending_revision) {
+        return std::nullopt;
+    }
+    try {
+        if (schema.concept_of(concept_id) != c::builtins::concept_id) {
+            return std::nullopt;
+        }
+    } catch (const c::KeyError &error) {
+        if (error.reason() == c::KeyFault::unknown_instance ||
+            error.reason() == c::KeyFault::unknown_concept) {
+            return std::nullopt;
+        }
+        throw;
+    }
+    auto descriptors = core_schema(schema, concept_id);
+    return CoreTypedCreatePlan{
+        std::make_unique<CoreTypedCreateProof>(
+            CoreTypedCreateProof{bound.payload, concept_id, std::move(*info)}),
+        std::move(descriptors)};
+}
+
+std::vector<c::InitialProperty> core_initial_properties(PyObject *object) {
+    PyOwner sequence(PySequence_Fast(object, "initial properties must be a sequence"));
+    if (!sequence.get()) {
+        throw PythonFailure{};
+    }
+    std::vector<c::InitialProperty> initial;
+    const auto count = fast_sequence_size(sequence.get());
+    initial.reserve(static_cast<std::size_t>(count));
+    for (Py_ssize_t index = 0; index < count; ++index) {
+        auto *row = fast_sequence_item(sequence.get(), index);
+        initial.push_back({model_text(core_item(row, 0)), model_key(core_item(row, 1)),
+                           core_value(core_item(row, 2))});
+    }
+    return initial;
+}
+
+bool core_matches_typed_attempt(const c::TransactionInfo &expected,
+                                const std::optional<c::TransactionInfo> &found) {
+    return found && !found->rollback_only && found->origin == expected.origin &&
+           found->attempt == expected.attempt && found->base == expected.base;
+}
+
+struct CoreCreatedInstance {
+    c::Uuid identity;
+    std::optional<c::RevisionNumber> revision;
+};
+
+std::optional<CoreCreatedInstance> core_create_typed_instance(
+    BoundHandle &bound, CoreTypedCreateProof &proof, c::RevisionNumber revision,
+    const std::vector<c::InitialProperty> &initial) {
+    if (proof.handle.lock() != bound.payload || !proof.usable ||
+        proof.expected.logical_revision != revision ||
+        !std::ranges::all_of(initial, [](const c::InitialProperty &property) {
+            return property.key.is_none() && !property.value.is_reference();
+        })) {
+        return std::nullopt;
+    }
+    auto &handle = bound.payload->get();
+    const auto before = handle.transaction_info();
+    if (!core_matches_typed_attempt(proof.expected, before) ||
+        before->logical_revision != revision) {
+        proof.usable = false;
+        return std::nullopt;
+    }
+
+    // The proof starts at the empty attempt with migration vocabulary absent.
+    // Each accepted continuation adds one ordinary scalar record. Other
+    // logical mutations, including through an alias, invalidate the revision.
+    // Validation and create run together under the connection mutex.
+    proof.usable = false;
+    const auto identity = handle.create_instance(proof.concept_id, "", initial);
+    const auto after = handle.transaction_info();
+    using Number = c::NumericCodec;
+    if (!core_matches_typed_attempt(proof.expected, after) || after->logical_revision < revision ||
+        Number::to_external(after->logical_revision) - Number::to_external(revision) !=
+            1 + initial.size()) {
+        // A missing wrapper receipt does not undo the already staged record.
+        return CoreCreatedInstance{identity, std::nullopt};
+    }
+    proof.expected.logical_revision = after->logical_revision;
+    proof.usable = true;
+    return CoreCreatedInstance{identity, after->logical_revision};
 }
 
 struct CoreCommittedPage {
@@ -1137,19 +1271,59 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
             return PyBool_FromLong(
                 model_run(*owner, [&] { return handle().concept_is_a(concept_id, ancestor); }));
         }
+        if (op == "prepare_typed_create") {
+            if (c::in_migration_callback()) {
+                Py_RETURN_NONE;
+            }
+            const auto concept_id = id(0);
+            const auto attempt = id(1);
+            auto plan = model_run(*owner, [&] {
+                return core_prepare_typed_create(*bound, concept_id, attempt);
+            });
+            if (!plan) {
+                Py_RETURN_NONE;
+            }
+            PyOwner token(PyCapsule_New(plan->proof.get(), core_typed_create_tag,
+                                        core_destroy_typed_create));
+            if (!token.get()) {
+                return nullptr;
+            }
+            const auto *proof = plan->proof.release();
+            PyOwner version(core_version(proof->expected.base));
+            PyOwner descriptors(core_descriptors(plan->descriptors));
+            if (!version.get() || !descriptors.get()) {
+                return nullptr;
+            }
+            return Py_BuildValue("(OOO)", token.get(), version.get(), descriptors.get());
+        }
+        if (op == "create_typed_instance") {
+            auto *proof = static_cast<CoreTypedCreateProof *>(
+                PyCapsule_GetPointer(item(0), core_typed_create_tag));
+            if (!proof) {
+                return nullptr;
+            }
+            const auto revision = core_revision(item(1));
+            const auto initial = core_initial_properties(item(2));
+            const auto result = model_run(*owner, [&] {
+                return core_create_typed_instance(*bound, *proof, revision, initial);
+            });
+            if (!result) {
+                Py_RETURN_NONE;
+            }
+            PyOwner identity(model_text(result->identity.text()));
+            PyOwner written_revision(result->revision
+                                         ? PyLong_FromUnsignedLongLong(
+                                               c::NumericCodec::to_external(*result->revision))
+                                         : Py_NewRef(Py_None));
+            if (!identity.get() || !written_revision.get()) {
+                return nullptr;
+            }
+            return Py_BuildValue("(OO)", identity.get(), written_revision.get());
+        }
         if (op == "create_instance") {
             const auto concept_id = id(0);
             const auto name = text(1);
-            PyOwner sequence(PySequence_Fast(item(2), "initial properties must be a sequence"));
-            if (!sequence.get()) {
-                throw PythonFailure{};
-            }
-            std::vector<c::InitialProperty> initial;
-            for (Py_ssize_t index = 0; index < fast_sequence_size(sequence.get()); ++index) {
-                auto *row = fast_sequence_item(sequence.get(), index);
-                initial.push_back({model_text(core_item(row, 0)), model_key(core_item(row, 1)),
-                                   core_value(core_item(row, 2))});
-            }
+            const auto initial = core_initial_properties(item(2));
             return model_text(model_run(*owner, [&] {
                 return handle().create_instance(concept_id, name, initial).text();
             }));

@@ -244,6 +244,32 @@ class _FixedReadScope:
         return cached
 
 
+@dataclass(frozen=True, slots=True)
+class _TypedCreatePlan:
+    owner: "CoreHandle"
+    token: object
+    concept_id: str
+    attempt: str
+    version: Version
+    descriptors: MappingProxyType
+
+    def stage(self, revision, encoded):
+        created = self.owner._core(
+            "create_typed_instance", self.token, revision,
+            [(name, key, _value(value)) for name, key, value in encoded],
+        )
+        if created is None:
+            return None
+        identity, written_revision = created
+        metadata = (
+            None if written_revision is None else QueryMetadata(
+                identity, self.concept_id, QueryView(self.version, self.attempt, written_revision),
+                self.version, self.descriptors, True,
+            )
+        )
+        return identity, metadata
+
+
 class CoreHandle(NativeHandle, Handle):
     """An owning Core Py handle with the existing scripting conveniences."""
 
@@ -520,6 +546,18 @@ class CoreHandle(NativeHandle, Handle):
         if isinstance(result, dict):
             return _descriptors(result["descriptors"], result["version"])
         return _descriptors(result, self.get_version())
+
+    def _prepare_typed_create(self, concept_id, attempt):
+        captured = self._core("prepare_typed_create", concept_id, attempt)
+        if captured is None:
+            return None
+        token, version, descriptors = captured
+        if not _reusable_schema(descriptors, version):
+            return None
+        version = _version(version)
+        return _TypedCreatePlan(
+            self, token, concept_id, attempt, version, _descriptors(descriptors, version),
+        )
 
     def reading(self, instance_id, property_name, key=None, *, cached=None,
                 entries=False, entry_order="canonical", committed=False):
