@@ -257,3 +257,30 @@ def test_provider_without_private_proof_keeps_typed_create():
         assert transaction.created == [first]
         assert owner.get(instance_id(first)) is first
     assert first.number == 1
+
+
+def test_list_subclass_does_not_compare_its_class_during_create(storage_factory, monkeypatch):
+    class ItemsMeta(type):
+        def __eq__(cls, other):
+            raise RuntimeError("compared input class")
+
+    class Items(list, metaclass=ItemsMeta):
+        pass
+
+    backend = storage_factory().get_handle("root")
+    owner = ObjectHandle(backend)
+    with owner.transaction():
+        target = owner.create("concept", name="Target")
+        target.properties["items"] = owner.create(
+            "property", name="items", property_type="bigint", required=False, shape="list",
+        )
+
+    trace = _trace(backend, monkeypatch)
+    with owner.transaction() as transaction:
+        row = owner.create(target, items=Items([7, 9]))
+        assert list(row.items) == [7, 9]
+        assert transaction.created == [row]
+    assert _operations(trace).count("create_instance") == 1
+    assert "prepare_typed_create" not in _operations(trace)
+    assert "create_typed_instance" not in _operations(trace)
+    assert backend.created_instances(backend.get_version().layers[0]) == (instance_id(row),)
