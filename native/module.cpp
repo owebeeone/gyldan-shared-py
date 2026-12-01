@@ -17,6 +17,7 @@
 #include <tuple>
 #include <type_traits>
 #include <utility>
+#include <variant>
 #include <vector>
 #include <gyldan/core/graph.h>
 #include <gyldan/core/migration.h>

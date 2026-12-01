@@ -900,15 +900,32 @@ class NativeQueryCursor(QueryCursor):
         self._handle._database._check()
         return self._iterate_rows()
 
-    def _iterate_rows(self):
+    def _iter_fixed(self, proof):
+        if type(proof) is not _FixedReadScope or proof._owner is not self._handle:
+            return iter(self)
+        proof.check_open()
+        return self._iterate_rows(share_metadata=True)
+
+    def _iterate_rows(self, *, share_metadata=False):
         index = 0
+        common = None
         while index < len(self._rows) or not self._finished:
             if index == len(self._rows):
-                row = self._handle._core("cursor_next", self._capsule)
+                cursor = (self._capsule, common is not None) if share_metadata else (self._capsule,)
+                row = self._handle._core("cursor_next", *cursor)
                 if row is None:
                     self._finished = True
                     return
-                metadata = _metadata(row, self._handle._captured_schema(row))
+                if isinstance(row, tuple):
+                    identity, concept, available, migration_aware = row
+                    metadata = QueryMetadata(
+                        identity, concept, common.query_view, common.class_schema_view,
+                        common.descriptors, available, migration_aware,
+                    )
+                else:
+                    metadata = _metadata(row, self._handle._captured_schema(row))
+                    if row.get("shared_capture"):
+                        common = metadata
                 instance = NativeInstance(
                     self._handle, metadata.instance_id, concept_id=metadata.concept_id,
                 )

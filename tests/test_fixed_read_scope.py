@@ -524,10 +524,116 @@ def test_scoped_query_polls_once_before_the_native_query_and_preserves_rows(
         operations = [name for name, _, _ in events]
         assert operations[0:2] == ["transaction_info", "instances_of"]
         assert operations.count("transaction_info") == 1
+        rows = [row for name, _, row in events if name == "cursor_next"]
+        assert rows[0]["shared_capture"] is True
+        assert rows[1] == (second, rows[0]["concept_id"], True, False)
+        assert rows[2] is None
         assert not _readings(events)
         events.clear()
         assert not fixed.in_transaction()
         assert [name for name, _, _ in events] == ["transaction_info"]
+
+
+def test_point_reuse_requires_a_successful_lookup_in_the_owning_scope(
+    storage_factory, monkeypatch,
+):
+    database = storage_factory()
+    live, _, identity, _ = _seed(database)
+    fixed = _fixed(live)
+    alias = ObjectHandle(fixed._backend)
+    fetched_by_query = query(fixed.get_class("ScopeSample")).first()
+    assert instance_id(fetched_by_query) == identity
+    events = _trace(fixed._backend, monkeypatch)
+
+    def descriptions():
+        return [args[0] for name, args, _ in events if name == "describe_instance"]
+
+    with fixed._fixed_read_scope() as admitted:
+        assert admitted
+        assert fixed.get(identity) is fetched_by_query
+        assert fixed.get(identity) is fetched_by_query
+        assert descriptions() == [identity]
+        assert copy_context().run(fixed.get, identity) is fetched_by_query
+        assert alias.get(identity) is not fetched_by_query
+        assert descriptions() == [identity] * 3
+        assert fixed.get(identity) is fetched_by_query
+        assert descriptions() == [identity] * 3
+
+    assert fixed.get(identity) is fetched_by_query
+    assert descriptions() == [identity] * 4
+    with fixed._fixed_read_scope() as admitted:
+        assert admitted
+        with live.transaction():
+            live.get(identity).number = 9
+        assert fixed.get(identity) is fetched_by_query
+        assert fetched_by_query.number == 7
+        assert _fixed(live).get(identity).number == 9
+        assert descriptions() == [identity] * 4
+        database.close()
+        with pytest.raises(NotAllowed) as closed:
+            fixed.get(identity)
+        assert closed.value.reason == "storage_closed"
+
+
+def test_shared_cursor_capture_preserves_inherited_rows_and_lazy_links(
+    storage_factory, monkeypatch,
+):
+    database = storage_factory()
+    writer = ObjectHandle(database.get_handle("main"))
+
+    class CursorParent:
+        number: int
+
+    with writer.transaction():
+        parent = writer.define(CursorParent)
+        parent.properties["link"] = writer.create(
+            "property", name="link", property_type="concept_instance", required=False,
+            target_concept=parent,
+        )
+        child = writer.create("concept", name="CursorChild")
+        child.extends[instance_id(parent)] = parent
+    with writer.transaction():
+        end = writer.create(parent, number=4)
+        middle = writer.create(parent, number=3, link=end)
+        one = writer.create(child, number=1, link=middle)
+        two = writer.create(parent, number=2, link=middle)
+
+    fixed = _fixed(writer)
+    selection = query(fixed.get_class("CursorParent"))
+    head = selection.where(selection.number < 3).order_by(selection.number.asc())
+    events = _trace(fixed._backend, monkeypatch)
+    with fixed._fixed_read_scope() as admitted:
+        assert admitted
+        cursor = iter(head)
+        first = next(cursor)
+        assert type(first).__name__ == "CursorChild"
+        assert first.number == 1
+        assert set(fixed._live_instances) == {instance_id(one)}
+
+    second = next(cursor)
+    assert (instance_id(first), instance_id(second)) == (instance_id(one), instance_id(two))
+    assert second.number == 2
+    assert set(fixed._live_instances) == {instance_id(one), instance_id(two)}
+    with pytest.raises(StopIteration):
+        next(cursor)
+    wire = [row for name, _, row in events if name == "cursor_next"]
+    assert wire[0]["shared_capture"] is True
+    assert wire[0]["concept_id"] == instance_id(child)
+    assert wire[1] == (instance_id(two), instance_id(parent), True, False)
+    assert wire[2] is None
+    with fixed._fixed_read_scope() as admitted:
+        assert admitted
+        assert [first, second] == list(head)
+        assert first.link is second.link
+        assert instance_id(first.link) == instance_id(middle)
+        assert instance_id(end) not in fixed._live_instances
+        assert instance_id(first.link.link) == instance_id(end)
+        closing = iter(head)
+        assert next(closing) is first
+        database.close()
+        with pytest.raises(NotAllowed) as closed:
+            next(closing)
+        assert closed.value.reason == "storage_closed"
 
 
 def test_scalar_decoding_defaults_collections_and_committed_wrapper_parity(

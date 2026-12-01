@@ -391,7 +391,7 @@ CoreMetadata core_describe(const c::Handle &handle, const c::Uuid &instance) {
         c::QueryResult(instance, concept_id, available, std::move(metadata), aware));
 }
 
-PyObject *core_metadata(const CoreMetadata &metadata) {
+PyObject *core_metadata(const CoreMetadata &metadata, bool shared_capture = false) {
     PyOwner result(PyDict_New());
     if (!result.get()) {
         throw PythonFailure{};
@@ -417,6 +417,9 @@ PyObject *core_metadata(const CoreMetadata &metadata) {
     core_field(result.get(), "migration_aware", PyBool_FromLong(metadata.migration_aware));
     core_field(result.get(), "staged_schema",
                PyBool_FromLong(metadata.schema.transaction_uuid.has_value()));
+    if (shared_capture) {
+        core_field(result.get(), "shared_capture", Py_NewRef(Py_True));
+    }
     return result.release();
 }
 
@@ -559,11 +562,59 @@ c::Condition core_condition(PyObject *object) {
     throw c::ValueError(c::ValueFault::invalid_condition);
 }
 
+struct CoreCompactRow {
+    c::Uuid instance;
+    c::Uuid concept_id;
+    bool available;
+    bool migration_aware;
+};
+
+struct CoreCursorRow {
+    std::variant<CoreMetadata, CoreCompactRow> metadata;
+    bool shared_capture = false;
+};
+
+struct CoreCursorState {
+    c::InstanceCursor cursor;
+    // Retain the first row to keep its exact metadata identity alive. The
+    // connection retires this state along with the cursor.
+    std::optional<c::QueryResult> shared_capture;
+    bool advancing = false;
+
+    std::optional<CoreCursorRow> next(bool share_metadata, bool have_common) {
+        if (advancing) {
+            throw c::StateError(c::StateFault::invalid_cursor);
+        }
+        const struct AdvanceGuard {
+            bool &advancing;
+            explicit AdvanceGuard(bool &value) : advancing(value) { advancing = true; }
+            ~AdvanceGuard() { advancing = false; }
+        } advance(advancing);
+        const auto row = cursor.next();
+        if (!row) {
+            return std::nullopt;
+        }
+        if (!share_metadata) {
+            return CoreCursorRow{core_capture(*row)};
+        }
+        if (!shared_capture) {
+            shared_capture = row;
+        }
+        const bool shared = &row->metadata() == &shared_capture->metadata();
+        if (shared && have_common) {
+            return CoreCursorRow{CoreCompactRow{
+                row->instance_uuid(), row->concept_uuid(),
+                row->schema_availability() == c::SchemaAvailability::available,
+                row->migration_aware()}};
+        }
+        return CoreCursorRow{core_capture(*row), shared};
+    }
+};
+
 struct CoreCursor {
     Connection *owner;
-    std::shared_ptr<NativePayload<std::shared_ptr<c::InstanceCursor>>> payload;
+    std::shared_ptr<NativePayload<std::shared_ptr<CoreCursorState>>> payload;
     PyObject *database;
-    bool advancing = false;
 
     ~CoreCursor() {
         {
@@ -608,7 +659,8 @@ void core_destroy_history(PyObject *capsule) {
 
 PyObject *core_wrap_cursor(Connection &owner, c::InstanceCursor value, PyObject *database) {
     auto owned = std::unique_ptr<CoreCursor>(new CoreCursor{
-        &owner, native_payload(owner, std::make_shared<c::InstanceCursor>(std::move(value))),
+        &owner, native_payload(owner, std::make_shared<CoreCursorState>(
+                                          CoreCursorState{std::move(value), std::nullopt})),
         Py_NewRef(database)});
     auto *result = PyCapsule_New(owned.get(), core_cursor_tag, core_destroy_cursor);
     if (result) {
@@ -1326,21 +1378,21 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
             if (cursor->owner != owner) {
                 throw std::invalid_argument("cursor belongs to another native session");
             }
-            const auto metadata = model_run_with_callbacks(
+            const bool share_metadata = PyTuple_Size(args) > 1;
+            const bool have_common = share_metadata && item(1) == Py_True;
+            const auto row = model_run_with_callbacks(
                 *owner, [&] { return cursor->payload->get(); },
-                [&](const auto &pinned) -> std::optional<CoreMetadata> {
-                    if (cursor->advancing) {
-                        throw c::StateError(c::StateFault::invalid_cursor);
-                    }
-                    const struct AdvanceGuard {
-                        bool &advancing;
-                        explicit AdvanceGuard(bool &value) : advancing(value) { advancing = true; }
-                        ~AdvanceGuard() { advancing = false; }
-                    } advance(cursor->advancing);
-                    const auto row = pinned->next();
-                    return row ? std::optional(core_capture(*row)) : std::nullopt;
-                });
-            return metadata ? core_metadata(*metadata) : Py_NewRef(Py_None);
+                [&](const auto &pinned) { return pinned->next(share_metadata, have_common); });
+            if (!row) {
+                Py_RETURN_NONE;
+            }
+            if (const auto *compact = std::get_if<CoreCompactRow>(&row->metadata)) {
+                return Py_BuildValue("(ssOO)", compact->instance.text().c_str(),
+                                     compact->concept_id.text().c_str(),
+                                     compact->available ? Py_True : Py_False,
+                                     compact->migration_aware ? Py_True : Py_False);
+            }
+            return core_metadata(std::get<CoreMetadata>(row->metadata), row->shared_capture);
         }
         if (op == "read_record") {
             const auto instance = id(0);
