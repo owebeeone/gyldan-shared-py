@@ -8,8 +8,9 @@ import pytest
 from gyldan import KeyMap, ObjectHandle, QueryKey, current, instance_id, query
 from gyldan import folders
 from gyldan_core import (
-    Condition, Handle, HandleEnum, NotAcceptable, NotAllowed, NotThere, PropertyKey,
-    SortTerm, StorageIf, Test as Predicate,
+    ROOT_CONCEPT_ID, ROOT_PROPERTY_CONCEPT_ID,
+    Condition, Handle, HandleEnum, LayerChange, NotAcceptable, NotAllowed, NotThere,
+    PropertyKey, SortTerm, StorageIf, Test as Predicate,
 )
 from gyldan_core import PropertyType as T
 from gyldan_core import PropertyValue as V
@@ -288,6 +289,74 @@ class TestNativeLayers:
         right = root.create_handle(HandleEnum.OVERLAY)
         with pytest.raises(NotAllowed, match="unsupported"):
             left.create_handle(HandleEnum.OVERLAY, parents=(right,))
+
+
+@pytest.mark.parametrize("identity", [ROOT_CONCEPT_ID, ROOT_PROPERTY_CONCEPT_ID])
+def test_bootstrap_revision_follows_selected_layer(storage_factory, identity):
+    root = storage_factory().get_handle("root")
+    before_bootstrap = root.at(0)
+    with pytest.raises(NotThere) as error:
+        before_bootstrap.last_change_number(identity)
+    assert error.value.reason == "unknown_instance"
+
+    child = root.create_handle(HandleEnum.OVERLAY)
+    root_zero = LayerChange(root.get_id(), 0)
+    child_zero = LayerChange(child.get_id(), 0)
+    for handle in (root, child):
+        assert handle.get_instance(identity).get_instance_id() == identity
+        assert handle.history(identity) == ()
+        assert handle.previous(identity) is None
+    assert root.last_change_number(identity) == root_zero
+    assert child.last_change_number(identity) == child_zero
+    assert child.history(identity, layer_uuid=root.get_id()) == ()
+    assert child.last_change_number(identity, layer_uuid=root.get_id()) == root_zero
+    with pytest.raises(NotThere) as error:
+        root.last_change_number(identity, layer_uuid=child.get_id())
+    assert error.value.reason == "layer"
+    with pytest.raises(NotAcceptable) as error:
+        root.last_change_number(identity, layer_uuid="invalid")
+    assert error.value.reason == "invalid_uuid"
+
+    bootstrap = root.snapshot()
+    root.start_transaction()
+    root.get_instance(identity).set_property("python_name", V("Edited", T.STRING))
+    assert root.last_change_number(identity) == root_zero
+    edited = LayerChange(root.get_id(), root.commit())
+    assert root.history(identity) == (edited,)
+    assert root.last_change_number(identity) == edited
+    assert child.last_change_number(identity, layer_uuid=root.get_id()) == edited
+    assert child.last_change_number(identity) == child_zero
+    assert bootstrap.history(identity) == ()
+    assert bootstrap.last_change_number(identity) == root_zero
+
+    child.start_transaction()
+    child.get_instance(identity).set_property("python_name", V("ChildEdited", T.STRING))
+    child_edit = LayerChange(child.get_id(), child.commit())
+    assert child.last_change_number(identity) == child_edit
+    assert child.last_change_number(identity, layer_uuid=root.get_id()) == edited
+
+
+def test_nonbootstrap_revision_requires_a_recorded_change(storage_factory):
+    root = storage_factory().get_handle("root")
+    root.start_transaction()
+    component = root.get_concept("concept").get_concept_builder("Component").build()
+    created = LayerChange(root.get_id(), root.commit())
+    assert root.history(component) == (created,)
+    assert root.last_change_number(component) == created
+
+    child = root.create_handle(HandleEnum.OVERLAY)
+    assert child.get_instance(component).get_instance_id() == component
+    assert child.history(component) == ()
+    assert child.last_change_number(component, layer_uuid=root.get_id()) == created
+    with pytest.raises(NotThere) as error:
+        child.last_change_number(component)
+    assert error.value.reason == "change"
+
+    unknown = "00000000-0000-0000-0000-000000000001"
+    for read in (root.get_instance, root.history, root.last_change_number):
+        with pytest.raises(NotThere) as error:
+            read(unknown)
+        assert error.value.reason == "unknown_instance"
 
 
 class TestNativeQuery(QueryCases):

@@ -10,6 +10,7 @@ from types import MappingProxyType
 from weakref import ReferenceType, ref
 
 from gyldan_core import (
+    ROOT_CONCEPT_ID, ROOT_PROPERTY_CONCEPT_ID,
     AllKeysEnum, ConceptBuilder, ConceptDescriptor, ConceptInstance, Condition,
     Handle, HandleEnum, LayerChange, NotAcceptable, NotAllowed, NotThere,
     PropertyDescriptor, PropertyKey, PropertyReading, PropertyType, PropertyValue,
@@ -698,9 +699,13 @@ class CoreHandle(NativeHandle, Handle):
 
     def last_change_number(self, instance_id, *, layer_uuid=None):
         rows = self.history(instance_id, layer_uuid=layer_uuid)
-        if not rows:
-            raise NotThere("change")
-        return rows[-1]
+        if rows:
+            return rows[-1]
+        # Native history has already checked visibility in the selected layer.
+        # Root schema records are published without bootstrap history entries.
+        if instance_id in (ROOT_CONCEPT_ID, ROOT_PROPERTY_CONCEPT_ID):
+            return LayerChange(self.get_id() if layer_uuid is None else layer_uuid, 0)
+        raise NotThere("change")
 
     def previous(self, instance_id, *, layer_uuid=None):
         rows = self._history(instance_id, layer_uuid)
@@ -759,7 +764,6 @@ class NativeInstance(ConceptInstance):
 
     def get_concept_name(self):
         identity = self.get_concept_id()
-        from gyldan_core import ROOT_CONCEPT_ID
         if identity == ROOT_CONCEPT_ID:
             return self.get_property("name").value
         return self._handle._core("concept_name", identity)

@@ -212,6 +212,12 @@ ancestor commit. `changed_properties` takes a `LayerChange`, preserving both the
 handle UUID and its local number. Numbers from different handles have no shared
 chronological ordering.
 
+For the built-in `concept` and `property` records, `last_change_number`
+returns `LayerChange(selected_layer_uuid, 0)` when the record is visible in
+that layer and has no recorded changes there. This includes a handle that
+inherits either record. Bootstrap leaves `history` empty, and a later edit
+reports its actual change number in the layer that recorded it.
+
 ## Diagnostics
 
 ```python
