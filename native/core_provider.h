@@ -434,11 +434,18 @@ CoreReadingMode core_reading_mode(const c::Handle &receiver, c::SnapshotState st
 }
 
 PyObject *core_token(const c::ViewIdentity &view, CoreReadingMode mode) {
-    PyOwner version(core_version(view.version));
+    const auto &layers = view.version.layers();
+    PyOwner version(PyTuple_New(static_cast<Py_ssize_t>(layers.size())));
     PyOwner pending(view.transaction_uuid ? model_text(view.transaction_uuid->text())
                                           : Py_NewRef(Py_None));
     if (!version.get() || !pending.get()) {
         throw PythonFailure{};
+    }
+    for (std::size_t index = 0; index < layers.size(); ++index) {
+        auto *layer = core_layer(layers[index]);
+        if (!layer || PyTuple_SetItem(version.get(), static_cast<Py_ssize_t>(index), layer) < 0) {
+            throw PythonFailure{};
+        }
     }
     return Py_BuildValue(
         "(OOKi)", version.get(), pending.get(),
@@ -714,6 +721,11 @@ c::QueryOrder core_query_order(PyObject *terms) {
 
 struct CommittedReadRequiresSerialization {};
 
+struct CommittedReadRequiresFixedView : std::invalid_argument {
+    CommittedReadRequiresFixedView()
+        : std::invalid_argument("committed read requires a fixed committed handle") {}
+};
+
 class CommittedReadLease {
     Connection &owner_;
     std::optional<c::Handle> snapshot_;
@@ -726,11 +738,11 @@ class CommittedReadLease {
         }
         const auto &snapshot = bound.payload->get();
         if (snapshot.pinning() != c::Pinning::fixed) {
-            throw std::invalid_argument("committed read requires a fixed committed handle");
+            throw CommittedReadRequiresFixedView{};
         }
         const auto view = snapshot.view_identity();
         if (view.pending_revision || view.transaction_uuid) {
-            throw std::invalid_argument("committed read requires a fixed committed handle");
+            throw CommittedReadRequiresFixedView{};
         }
         snapshot_.emplace(snapshot);
         ++owner_.committed_reads;
@@ -1238,6 +1250,23 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
                             }),
                 database);
         }
+        if (op == "begin_fixed_read_scope") {
+            if (c::in_migration_callback()) {
+                Py_RETURN_NONE;
+            }
+            std::optional<c::ViewIdentity> view;
+            try {
+                ReleasedGil released;
+                const CommittedReadLease lease(*owner, *bound);
+                core_require_callback_free(lease.snapshot());
+                view = lease.snapshot().view_identity();
+            } catch (const CommittedReadRequiresFixedView &) {
+                Py_RETURN_NONE;
+            } catch (const CommittedReadRequiresSerialization &) {
+                Py_RETURN_NONE;
+            }
+            return core_token(*view, CoreReadingMode::transient);
+        }
         if (op == "read_committed_page") {
             c::require_outside_migration_callback();
             const auto concept_id = id(0);
@@ -1438,6 +1467,20 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
             core_field(result.get(), "definition", core_definition(reading.definition));
             core_field(result.get(), "value", core_optional(reading.value));
             core_field(result.get(), "token", reading.cacheable ? token.release() : Py_NewRef(Py_None));
+            // An ordinary fixed scalar read can later be reused without a materialization.
+            const auto &definition = reading.definition;
+            if (state == c::SnapshotState::visible &&
+                captured.mode == CoreReadingMode::transient && reading.cacheable &&
+                !captured.identity.pending_revision && !captured.identity.transaction_uuid &&
+                !metadata.migration_aware && !c::in_migration_callback() &&
+                key.is_none() && !entries && !ordered &&
+                (!definition.shape || *definition.shape == "scalar") &&
+                definition.type != c::PropertyType::concept_instance &&
+                definition.type != c::PropertyType::unknown && !definition.target_concept &&
+                (!definition.default_value || !definition.default_value->is_reference()) &&
+                (!reading.value || !reading.value->is_reference())) {
+                core_field(result.get(), "fixed_read", Py_NewRef(Py_True));
+            }
             core_field(result.get(), "reference",
                        reading.reference ? core_metadata(*reading.reference) : Py_NewRef(Py_None));
             core_field(result.get(), "entries",

@@ -7,6 +7,7 @@ AST; this module never selects or imports a reference storage provider.
 
 from dataclasses import dataclass, field
 from types import MappingProxyType
+from weakref import ReferenceType, ref
 
 from gyldan_core import (
     AllKeysEnum, ConceptBuilder, ConceptDescriptor, ConceptInstance, Condition,
@@ -211,6 +212,36 @@ def _legacy_output(value):
 @dataclass(frozen=True)
 class _NativePropertyReading(PropertyReading):
     _cache_token: tuple | None = field(default=None, repr=False, compare=False)
+    _fixed_read_receipt: tuple[ReferenceType, ReferenceType] | None = field(
+        default=None, init=False, repr=False, compare=False,
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _FixedReadScope:
+    _owner: "CoreHandle"
+    _token: tuple
+
+    def check_open(self):
+        # The Python process check precedes the native connection mutex check.
+        # Fixed handles cannot be closed independently, and the connection
+        # marks storage closed before releasing any of its handle payloads.
+        self._owner._database._check()
+
+    def cached_reading(self, cached, instance_id, property_name):
+        if type(cached) is not _NativePropertyReading:
+            return None
+        receipt = cached._fixed_read_receipt
+        if (
+            receipt is None or receipt[0]() is not self._owner or receipt[1]() is not cached
+            or cached.database_identity is not self._owner._database._identity
+            or cached.instance_id != instance_id or cached.property_name != property_name
+            or cached.key.value is not None or cached.entries is not None
+            or cached.entry_order != "canonical" or cached._cache_token != self._token
+        ):
+            return None
+        self.check_open()
+        return cached
 
 
 class CoreHandle(NativeHandle, Handle):
@@ -243,6 +274,15 @@ class CoreHandle(NativeHandle, Handle):
         return self._database._extension.core_call(
             self._database._capsule, self._capsule, operation, arguments, in_migration_callback(),
         )
+
+    def _begin_fixed_read_scope(self):
+        try:
+            token = self._core("begin_fixed_read_scope")
+        except NotAllowed as error:
+            if error.reason in ("storage_closed", "forked", "closed_handle"):
+                return None
+            raise
+        return None if token is None else _FixedReadScope(self, token)
 
     def _wrap(self, capsule):
         return CoreHandle(self._database, capsule)
@@ -519,7 +559,7 @@ class CoreHandle(NativeHandle, Handle):
             }
             graph = _descriptors(graph_items.values(), owner["schema_version"])
         metadata = _metadata(owner, graph)
-        return _NativePropertyReading(
+        reading = _NativePropertyReading(
             scope, instance_id, property_name, selector, _unvalue(result["value"]),
             _property(result["definition"]), metadata.query_view, metadata,
             None if reference is None else _metadata(reference, graph),
@@ -528,6 +568,10 @@ class CoreHandle(NativeHandle, Handle):
             entry_order,
             result["token"],
         )
+        if result.get("fixed_read") is True:
+            # Certify the produced object, even if its fields are copied.
+            object.__setattr__(reading, "_fixed_read_receipt", (ref(self), ref(reading)))
+        return reading
 
     def get_store_property(self, property_name):
         return self.get_keyed_property(property_name, None)
