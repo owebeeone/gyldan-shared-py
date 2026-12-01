@@ -1,5 +1,7 @@
 """Known-ID metadata must retain the same captured semantics as query results."""
 
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
 from uuid import uuid4
 
 import pytest
@@ -127,3 +129,106 @@ def test_point_metadata_checks_unknown_identity_and_closed_owner(storage_factory
         for selected in (identity, unknown):
             with pytest.raises(NotAllowed):
                 handle.describe_instance(selected)
+
+
+def test_scalar_schema_reuse_tracks_captures_and_handle_ownership(storage_factory):
+    backend = storage_factory().get_handle("main")
+    objects = ObjectHandle(backend)
+
+    class Sample:
+        number: int
+
+    class Other:
+        name: str
+
+    with objects.transaction():
+        sample, other = objects.define(Sample), objects.define(Other)
+    with objects.transaction():
+        first = instance_id(objects.create(sample, number=7))
+        second = instance_id(objects.create(sample, number=11))
+        alternate = instance_id(objects.create(other, name="other"))
+
+    concept = instance_id(sample)
+    graph = backend.describe_instance(first).descriptors
+    row = backend.describe_instance(second)
+    assert row.descriptors is graph and row.instance_id == second
+    cursor = backend.instances_of(concept)
+    assert all(cursor.metadata(obj).descriptors is graph for obj in cursor)
+    assert backend.reading(first, "number").metadata.descriptors is graph
+    saved = objects.get(first)
+    assert objects.get(second).number == 11 and saved.number == 7
+
+    fixed = backend.snapshot(committed=True)
+    assert fixed.describe_instance(first).descriptors is not graph
+    backend.describe_instance(alternate)
+    assert not backend._owns_immutable_schema(graph)
+    assert objects.get(first) is saved and saved.number == 7
+    fresh = backend.describe_instance(first).descriptors
+    assert fresh is not graph and fresh == graph
+
+    backend.start_transaction()
+    try:
+        backend.get_instance(first).set_property("number", V(8, T.BIGINT))
+        pending = backend.describe_instance(first)
+        assert pending.descriptors is not fresh and saved.number == 8
+        backend.get_instance(concept).define_property("later", T.STRING, False)
+    finally:
+        backend.rollback()
+    assert objects.get(first) is saved and saved.number == 7
+    with backend.transaction():
+        backend.get_instance(concept).define_property("later", T.STRING, False)
+    assert objects.get(first).later is None
+    assert {p.name for p in fixed.describe_instance(first).descriptors[concept].properties} == {"number"}
+
+    def names(identity):
+        captured = backend.describe_instance(identity)
+        return tuple(p.name for p in captured.descriptors[captured.concept_id].properties)
+
+    with ThreadPoolExecutor(max_workers=2) as workers:
+        cases = [first, alternate] * 8
+        expected = [names(identity) for identity in cases]
+        assert list(workers.map(names, cases)) == expected
+
+
+def test_native_schema_admission_distinguishes_equal_wire_values(storage_factory):
+    backend = storage_factory().get_handle("main")
+    objects = ObjectHandle(backend)
+
+    class Sample:
+        number: int
+
+    with objects.transaction():
+        sample = objects.define(Sample)
+    with objects.transaction():
+        identity = instance_id(objects.create(sample, number=1))
+    raw = backend._core("describe_instance", identity)
+    graph = backend._captured_schema(deepcopy(raw))
+    assert backend._captured_schema(deepcopy(raw)) is graph
+
+    for flag, value in (("staged_schema", True), ("migration_aware", True),
+                        ("class_available", False), ("transaction_uuid", str(uuid4())),
+                        ("pending_revision", str(uuid4()))):
+        assert backend._captured_schema(dict(raw, **{flag: value})) is not graph
+    for field, value in (("required", 0), ("future_field", None), ("name", "x" * 257),
+                         ("default", ("bigint", 1)), ("python_name", "alias")):
+        altered = deepcopy(raw)
+        altered["descriptors"][0]["properties"][0][field] = value
+        candidate = backend._captured_schema(altered)
+        assert candidate is not graph and not backend._owns_immutable_schema(candidate)
+    wide = deepcopy(raw)
+    props = wide["descriptors"][0]["properties"]
+    props.extend(dict(props[0], identity=str(uuid4()), name=f"p{i}") for i in range(8))
+    assert not backend._owns_immutable_schema(backend._captured_schema(wide))
+    layered = deepcopy(raw)
+    layered["schema_version"] = [(str(uuid4()), i) for i in range(9)]
+    assert not backend._owns_immutable_schema(backend._captured_schema(layered))
+    assert backend._owns_immutable_schema(graph)
+
+    advanced = deepcopy(raw)
+    layer, change = advanced["schema_version"][0]
+    advanced["schema_version"][0] = (layer, change + 1)
+    assert backend._captured_schema(advanced) != graph
+    changed = deepcopy(raw)
+    changed["descriptors"][0]["properties"][0]["identity"] = str(uuid4())
+    replacement = backend._captured_schema(changed)
+    assert backend._owns_immutable_schema(replacement) and replacement != graph

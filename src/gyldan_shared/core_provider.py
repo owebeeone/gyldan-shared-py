@@ -101,6 +101,30 @@ def _descriptors(values, schema_version):
     })
 
 
+_CONCEPT_KEYS = {"identity", "name", "parents", "properties", "python_name"}
+_OPTIONAL_PROPERTY_KEYS = (
+    "default", "target_concept", "python_name", "shape", "element_type", "value_type", "validator",
+)
+_PROPERTY_KEYS = {"identity", "name", "type", "required", *_OPTIONAL_PROPERTY_KEYS}
+_SCALAR_TYPES = {"bigint", "boolean", "number", "string"}
+
+
+def _reusable_schema(descriptors, version):
+    """Admission for private core_descriptors/core_version output, including future wire fields."""
+    if len(descriptors) != 1 or not 1 <= len(version) <= 8:
+        return False
+    concept = descriptors[0]
+    if (concept.keys() != _CONCEPT_KEYS or concept["parents"] or concept["python_name"] is not None
+            or len(concept["name"]) > 256 or len(concept["properties"]) > 8):
+        return False
+    for prop in concept["properties"]:
+        if (prop.keys() != _PROPERTY_KEYS or prop["type"] not in _SCALAR_TYPES
+                or len(prop["name"]) > 256 or type(prop["required"]) is not bool
+                or any(prop[key] is not None for key in _OPTIONAL_PROPERTY_KEYS)):
+            return False
+    return all(type(change) is int for _, change in version)
+
+
 def _query_view(value):
     return QueryView(
         _version(value["version"]),
@@ -191,6 +215,28 @@ class _NativePropertyReading(PropertyReading):
 
 class CoreHandle(NativeHandle, Handle):
     """An owning Core Py handle with the existing scripting conveniences."""
+
+    _schema_entry = None
+
+    def _owns_immutable_schema(self, graph):
+        """Certify the exact converted graph for the typed facade's class cache."""
+        entry = self._schema_entry
+        return entry is not None and graph is entry[2]
+
+    def _captured_schema(self, row):
+        descriptors, version = row["descriptors"], row["schema_version"]
+        if (row["class_available"] and not row["staged_schema"] and not row["migration_aware"]
+                and row["transaction_uuid"] is None and row["pending_revision"] is None
+                and _reusable_schema(descriptors, version)):
+            entry = self._schema_entry
+            if entry is not None and version == entry[0] and descriptors == entry[1]:
+                return entry[2]
+            graph = _descriptors(descriptors, version)
+            # The native call gave us fresh private comparison inputs. Only the
+            # converted read-only graph escapes. Publish a complete entry at once.
+            self._schema_entry = version, descriptors, graph
+            return graph
+        return _descriptors(descriptors, version)
 
     def _core(self, operation, *arguments):
         self._database._check()
@@ -425,7 +471,8 @@ class CoreHandle(NativeHandle, Handle):
         )
 
     def describe_instance(self, instance_id):
-        return _metadata(self._core("describe_instance", _uuid(instance_id)))
+        row = self._core("describe_instance", _uuid(instance_id))
+        return _metadata(row, self._captured_schema(row))
 
     def schema(self, concept_id):
         # Native schema captures its version together with its descriptor graph.
@@ -464,7 +511,9 @@ class CoreHandle(NativeHandle, Handle):
         owner = result["metadata"]
         related = ([reference] if reference is not None else []) + [row for _, row in references]
         graph = None
-        if not any(row["staged_schema"] for row in [owner, *related]):
+        if not related:
+            graph = self._captured_schema(owner)
+        elif not any(row["staged_schema"] for row in [owner, *related]):
             graph_items = {
                 item["identity"]: item for row in [owner, *related] for item in row["descriptors"]
             }
@@ -815,7 +864,7 @@ class NativeQueryCursor(QueryCursor):
                 if row is None:
                     self._finished = True
                     return
-                metadata = _metadata(row)
+                metadata = _metadata(row, self._handle._captured_schema(row))
                 instance = NativeInstance(
                     self._handle, metadata.instance_id, concept_id=metadata.concept_id,
                 )
