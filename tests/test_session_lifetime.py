@@ -9,7 +9,7 @@ import weakref
 import pytest
 
 from gyldan import ObjectHandle, query
-from gyldan_core import NotAllowed
+from gyldan_core import CommitOutcomeUnknown, NotAllowed
 from gyldan_core import PropertyType as T
 from gyldan_core import PropertyValue as V
 import gyldan_shared as shared
@@ -71,7 +71,7 @@ def _check_stale_session(root, identity):
         signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
         resource.setrlimit(resource.RLIMIT_FSIZE, (journal_size, limits[1]))
         try:
-            with pytest.raises(OSError):
+            with pytest.raises(CommitOutcomeUnknown):
                 handle.commit()
         finally:
             resource.setrlimit(resource.RLIMIT_FSIZE, limits)
@@ -95,9 +95,12 @@ def _check_stale_session(root, identity):
         assert fixed.get_instance(instance_id).get_property("value") == V("committed", T.STRING)
 
 
-def test_stale_session_refuses_new_handles_and_keeps_existing_reads(native_catalog):
+def test_stale_session_refuses_new_handles_and_keeps_existing_reads(tmp_path):
     pytest.importorskip("resource")
-    root, identity, _, _ = native_catalog
+    root = tmp_path / "catalog"
+    # Leave room for the commit's model changes so the file limit hits the journal.
+    with shared.Catalog(root).create("stale-session", segment_size=4 * 1024**2) as database:
+        identity = database.database_id()
     # File size limits apply to the entire process. Constrain only the child.
     result = subprocess.run(
         [sys.executable, "-c",
