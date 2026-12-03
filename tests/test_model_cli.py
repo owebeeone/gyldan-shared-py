@@ -96,10 +96,36 @@ def test_cli_help_and_argument_errors_do_not_load_native():
     assert "folders-install" in result.stdout and "versions" in result.stdout
 
 
+def test_writable_session_honors_pending_record_budget(native_catalog):
+    path, _, _, _ = native_catalog
+    catalog = shared.Catalog(path)
+    with catalog.open() as database:
+        handle = database.get_handle()
+        with handle.transaction():
+            handle.define_concept("Note", {"text": "string"})
+        before = handle.version
+
+    content = "n" * (12 << 10)
+    with catalog.open(max_pending_record_bytes=8 << 10) as database:
+        handle = database.get_handle()
+        with pytest.raises(RuntimeError, match="pending record limit exceeded"):
+            with handle.transaction():
+                handle.create_record("Note", {"text": content})
+        assert handle.version == before
+
+    with catalog.open(max_pending_transactions=1, max_pending_record_bytes=64 << 10) as database:
+        handle = database.get_handle()
+        with handle.transaction():
+            note = handle.create_record("Note", {"text": content})
+        assert handle.record(note)["properties"]["text"] == content
+
+
 def test_cli_create_new_database(tmp_path, filesystem_at):
     root = tmp_path / "new-catalog"
     filesystem = filesystem_at(tmp_path)
-    result = subprocess.run([sys.executable, "-m", "gyldan_shared", "--catalog", str(root), "create", "books"],
+    result = subprocess.run([sys.executable, "-m", "gyldan_shared", "--catalog", str(root),
+                             "--max-pending-transactions", "1", "--max-pending-record-bytes", "1048576",
+                             "create", "books"],
                             capture_output=True, text=True, timeout=300)
     if filesystem not in (None, "NTFS"):
         assert result.returncode == 1 and not result.stdout

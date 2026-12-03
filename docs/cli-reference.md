@@ -18,7 +18,15 @@ Help does not open storage or load the native extension.
 | `--handle NAME_OR_UUID` | `main` | Root label or existing child UUID for model operations. |
 | `--log-level LEVEL` | Environment policy | `off`, `trace`, `debug`, `info`, `warning`, `error` or `critical`. Explicit settings override `GYLDAN_ENABLE_LOGS`. |
 | `--max-decode-items N` | 500,000 | Journal reader budget per logical record or commit, including recovery in writable sessions. |
+| `--max-pending-transactions N` | 1,000,000 | Maximum number of pending transactions in each journal reader or writer. |
+| `--max-pending-record-bytes N` | 2,147,483,648 (2 GiB) | Combined charged record bytes for pending transactions in each journal reader or writer. |
 | `-h`, `--help` | — | Display help and exit. |
+
+The pending limits take positive integers. Charge is encoded record length
+plus 64 bytes per record. A commit or rollback releases its pending charge.
+These settings apply for the session. In Python, pass `max_pending_transactions`
+and `max_pending_record_bytes` to `Catalog.create`, `Catalog.open`, or
+`Catalog.open_changes`.
 
 ## Commands
 
@@ -199,6 +207,13 @@ later recovery, pass that value to `gyldan-shared --max-decode-items N` or
 `Catalog.open(max_decode_items=N)`. This option changes the reader's item
 budget. Publication checks use the native default, and the byte and nesting
 budgets still apply.
+
+The converter also accepts `--max-pending-transactions N` and
+`--max-pending-record-bytes N`, with the same defaults as `gyldan-shared`.
+These limits apply to reading the old journals, writing translated records,
+and recovering segments with `--rebuild-segments`. If a pending limit is
+exceeded, retry with a higher value for the flag named in the error. Use the
+same settings when opening the upgraded catalog for later recovery.
 
 `--segment-size`, `--bplus-node-size`, and `--radix-node-size` set the
 converter's temporary model layout and the layout of every handle rebuilt

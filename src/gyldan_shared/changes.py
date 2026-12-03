@@ -237,10 +237,8 @@ def _release_waker(waker, monitor):
         waker.stop()
 
 
-def _monitor(path, database_id, handle, interval, notify):
-    from .provider import open_database
-
-    key = (os.path.normcase(os.path.abspath(path)), database_id, handle, notify)
+def _monitor(path, database_id, handle, interval, notify, limits, open_session):
+    key = (os.path.normcase(os.path.abspath(path)), database_id, handle, notify, limits)
     entry = _MONITORS.get(key)
     if entry is not None:
         return entry
@@ -249,7 +247,7 @@ def _monitor(path, database_id, handle, interval, notify):
     session = None
     monitor = None
     try:
-        session = open_database(path, database_id=database_id, read_only=True)
+        session = open_session()
         observed = session.get_handle(handle)
 
         def close():
@@ -277,7 +275,7 @@ def _monitor(path, database_id, handle, interval, notify):
 
 
 def open_changes(path, database_id, *, handle="main", include_initial=False, interval=1.0,
-                 notify=True):
+                 notify=True, max_pending_transactions=None, max_pending_record_bytes=None):
     """Open a change handle on `handle` of `database_id` in the catalog at `path`.
 
     `interval` is the periodic check in seconds. With `notify` (the default),
@@ -286,16 +284,26 @@ def open_changes(path, database_id, *, handle="main", include_initial=False, int
     wake on the periodic check alone.
 
     `open_reader()` on the result opens a separate read-only session handle
-    for queries; the caller closes its session when done.
+    for queries; the caller closes its session when done. The pending journal
+    limits apply to both the monitor and the sessions opened by `open_reader()`.
     """
-    from .provider import open_database
+    from .provider import _validate_pending_limits, open_database
 
     path = os.fspath(path)
+    _validate_pending_limits(max_pending_transactions, max_pending_record_bytes)
+
+    def open_session():
+        return open_database(path, database_id=database_id, read_only=True,
+                             max_pending_transactions=max_pending_transactions,
+                             max_pending_record_bytes=max_pending_record_bytes)
+
     with _LOCK:
-        monitor, observed = _monitor(path, database_id, handle, interval, bool(notify))
+        limits = (max_pending_transactions, max_pending_record_bytes)
+        monitor, observed = _monitor(path, database_id, handle, interval, bool(notify), limits,
+                                     open_session)
 
         def open_reader():
-            return open_database(path, database_id=database_id, read_only=True).get_handle(handle)
+            return open_session().get_handle(handle)
 
         return ChangeHandle(
             monitor, database_id, observed.get_id(),

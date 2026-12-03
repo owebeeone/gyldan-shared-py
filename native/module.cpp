@@ -765,6 +765,26 @@ std::optional<gyldan::base::TreeLayout> read_tree_layout(PyObject *object) {
     return gyldan::base::TreeLayout{.bplus_node_size = bplus_size, .radix_node_size = radix_size};
 }
 
+bool read_pending_limit(PyObject *object, const char *name, std::size_t &limit) {
+    if (object == Py_None) {
+        return true;
+    }
+    if (!PyLong_Check(object) || PyBool_Check(object)) {
+        PyErr_Format(PyExc_TypeError, "%s must be a positive integer", name);
+        return false;
+    }
+    const auto count = PyLong_AsSize_t(object);
+    if (PyErr_Occurred()) {
+        return false;
+    }
+    if (!count) {
+        PyErr_Format(PyExc_ValueError, "%s must be a positive integer", name);
+        return false;
+    }
+    limit = count;
+    return true;
+}
+
 PyObject *open_database(PyObject *, PyObject *args) {
     const char *path = nullptr;
     const char *database_id = nullptr;
@@ -778,9 +798,12 @@ PyObject *open_database(PyObject *, PyObject *args) {
     PyObject *layouts = nullptr;
     PyObject *decode_items = Py_None;
     PyObject *segment_size = Py_None;
-    if (!PyArg_ParseTuple(args, "szzzpzzpOO!|OO", &path, &database_id, &name, &journal, &read_only,
+    PyObject *pending_transactions = Py_None;
+    PyObject *pending_record_bytes = Py_None;
+    if (!PyArg_ParseTuple(args, "szzzpzzpOO!|OOOO", &path, &database_id, &name, &journal, &read_only,
                           &level, &directory, &in_callback, &default_layout, &PyDict_Type,
-                          &layouts, &decode_items, &segment_size)) {
+                          &layouts, &decode_items, &segment_size, &pending_transactions,
+                          &pending_record_bytes)) {
         return nullptr;
     }
     try {
@@ -792,6 +815,12 @@ PyObject *open_database(PyObject *, PyObject *args) {
             gyldan::core::require_outside_migration_callback();
         }
         s::Options options{};
+        if (!read_pending_limit(pending_transactions, "max_pending_transactions",
+                                options.journal_pending_limits.transactions) ||
+            !read_pending_limit(pending_record_bytes, "max_pending_record_bytes",
+                                options.journal_pending_limits.record_bytes)) {
+            return nullptr;
+        }
         if (segment_size != Py_None) {
             if (!PyLong_Check(segment_size) || PyBool_Check(segment_size)) {
                 PyErr_SetString(PyExc_ValueError, "segment_size must be a positive byte count");
@@ -893,12 +922,22 @@ PyObject *create_database(PyObject *, PyObject *args) {
     unsigned long long bplus_node_size = 0;
     unsigned long long radix_node_size = 0;
     int best_effort = 0;
-    if (!PyArg_ParseTuple(args, "sszzKpKK", &path, &stem, &level, &directory, &capacity,
-                          &best_effort, &bplus_node_size, &radix_node_size)) {
+    PyObject *pending_transactions = Py_None;
+    PyObject *pending_record_bytes = Py_None;
+    if (!PyArg_ParseTuple(args, "sszzKpKK|OO", &path, &stem, &level, &directory, &capacity,
+                          &best_effort, &bplus_node_size, &radix_node_size, &pending_transactions,
+                          &pending_record_bytes)) {
         return nullptr;
     }
     try {
         gyldan::core::require_outside_migration_callback();
+        s::Options options{};
+        if (!read_pending_limit(pending_transactions, "max_pending_transactions",
+                                options.journal_pending_limits.transactions) ||
+            !read_pending_limit(pending_record_bytes, "max_pending_record_bytes",
+                                options.journal_pending_limits.record_bytes)) {
+            return nullptr;
+        }
         std::unique_ptr<Connection> result;
         {
             ReleasedGil released;
@@ -909,7 +948,6 @@ PyObject *create_database(PyObject *, PyObject *args) {
                     sources.logging->directory = f::FolderPath::from_native(path_of(directory));
                 }
             }
-            s::Options options{};
             options.tree_layout = {bplus_node_size, radix_node_size};
             if (best_effort) {
                 options.directory_durability = s::DirectoryCreationPolicy::allow_best_effort;

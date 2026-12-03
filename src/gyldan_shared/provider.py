@@ -2,6 +2,7 @@
 
 import importlib
 import os
+import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
 from threading import RLock
@@ -214,10 +215,25 @@ def _validate_segment_size(size):
         raise ValueError("segment_size must be a positive byte count")
 
 
+def _validate_pending_limit(count, name):
+    if type(count) is not int:
+        raise TypeError(f"{name} must be a positive integer")
+    if not 0 < count <= 2 * sys.maxsize + 1:
+        raise ValueError(f"{name} must be a positive integer that fits the native size type")
+    return count
+
+
+def _validate_pending_limits(transactions, record_bytes):
+    if transactions is not None:
+        _validate_pending_limit(transactions, "max_pending_transactions")
+    if record_bytes is not None:
+        _validate_pending_limit(record_bytes, "max_pending_record_bytes")
+
+
 def open_database(path, *, database_id=None, name=None, root_journal=None,
                   read_only=False, log_level=None, log_directory=None,
                   default_tree_layout=None, replay_tree_layouts=None, max_decode_items=None,
-                  segment_size=None):
+                  segment_size=None, max_pending_transactions=None, max_pending_record_bytes=None):
     """Open real Shared storage; environment logging is applied before recovery.
 
     GYLDAN_ENABLE_LOGS accepts a severity, a true value (warning), or a false
@@ -231,10 +247,15 @@ def open_database(path, *, database_id=None, name=None, root_journal=None,
     max_decode_items overrides the journal reader's per-document CBOR item
     budget during open and recovery. The native journal writer uses its
     normal default budget.
+
+    max_pending_transactions and max_pending_record_bytes control journal
+    assembly limits for this session's reads and writes. The defaults are
+    1,000,000 pending transactions and 2 GiB of charged records.
     """
     if max_decode_items is not None:
         _validate_decode_items(max_decode_items)
     _validate_segment_size(segment_size)
+    _validate_pending_limits(max_pending_transactions, max_pending_record_bytes)
     if sum(x is not None for x in (database_id, name, root_journal)) > 1:
         raise ValueError("specify only one database selector")
     level = _logging._environment_level() if log_level is None else _logging._level(log_level)
@@ -266,7 +287,8 @@ def open_database(path, *, database_id=None, name=None, root_journal=None,
             layouts[_uuid(handle)] = layout
     capsule = extension.open_database(path, database_id, name, root_journal,
                                       read_only, level, directory, in_migration_callback(),
-                                      default_tree_layout, layouts, max_decode_items, segment_size)
+                                      default_tree_layout, layouts, max_decode_items, segment_size,
+                                      max_pending_transactions, max_pending_record_bytes)
     try:
         database = NativeDatabaseSession(extension, capsule)
         if level is not None:
@@ -279,8 +301,9 @@ def open_database(path, *, database_id=None, name=None, root_journal=None,
 
 def create_database(path, name, *, log_level=None, log_directory=None, segment_size=None,
                     bplus_node_size=14, radix_node_size=32,
-                    directory_durability="required"):
-    """Create with required directory sync or explicitly allow best effort on local ReFS."""
+                    directory_durability="required", max_pending_transactions=None,
+                    max_pending_record_bytes=None):
+    """Create a database and apply the journal assembly limits to the new session."""
     from gyldan_core import validate_database_name
 
     reject_migration_reentry()
@@ -296,12 +319,14 @@ def create_database(path, name, *, log_level=None, log_directory=None, segment_s
     if directory is not None and (not isinstance(directory, str) or not directory or "\0" in directory):
         raise ValueError("logging directory must be a nonempty text path without NUL")
     _validate_segment_size(segment_size)
+    _validate_pending_limits(max_pending_transactions, max_pending_record_bytes)
     if directory_durability not in ("required", "allow_best_effort"):
         raise ValueError("directory_durability must be 'required' or 'allow_best_effort'")
     extension = importlib.import_module("gyldan_shared._native")
     capsule = extension.create_database(path, name, level, directory, segment_size or 0,
                                         directory_durability == "allow_best_effort",
-                                        bplus_node_size, radix_node_size)
+                                        bplus_node_size, radix_node_size,
+                                        max_pending_transactions, max_pending_record_bytes)
     try:
         database = NativeDatabaseSession(extension, capsule)
         if level is not None:
@@ -338,7 +363,7 @@ class Catalog:
         return open_database(self.path, database_id=database_id, **options)
 
     def open_changes(self, database_id, *, handle="main", include_initial=False, interval=1.0,
-                     notify=True):
+                     notify=True, max_pending_transactions=None, max_pending_record_bytes=None):
         """A change handle that wakes when `handle`'s committed view advances.
 
         See gyldan_shared.changes. The interval is the periodic check, in
@@ -348,7 +373,9 @@ class Catalog:
         from .changes import open_changes
 
         return open_changes(self.path, database_id, handle=handle,
-                            include_initial=include_initial, interval=interval, notify=notify)
+                            include_initial=include_initial, interval=interval, notify=notify,
+                            max_pending_transactions=max_pending_transactions,
+                            max_pending_record_bytes=max_pending_record_bytes)
 
 
 __all__ = ["Catalog", "CreationWarning", "NativeDatabaseSession", "TreeLayout",

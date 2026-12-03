@@ -129,13 +129,16 @@ journal::JournalHeader source_format(files::DiskFolder &folder, const catalog::K
 }
 
 History read_history(files::DiskFolder &folder, catalog::KnownFile known, SourceEncoding encoding,
-                     LegacyRanks &ranks, const core::DecodeLimits &limits) {
+                     LegacyRanks &ranks, const shared::Options &options) {
     if (supported_encoding(source_format(folder, known)) != encoding) {
         throw std::runtime_error("Source database mixes journal record formats across its handles.");
     }
     const auto owner = known.header.unit;
     const auto origin = known.header.database.uuid();
-    auto reader = Reader::open(folder.open(known.name, {files::FileAccess::read_only}));
+    const auto &limits = options.replay_decode_limits;
+    const auto &pending_limits = options.journal_pending_limits;
+    auto reader = Reader::open(folder.open(known.name, {files::FileAccess::read_only}),
+                               pending_limits);
     History result{std::move(known), {}, {}};
     const auto beginning = reader.beginning_position();
     shared::JournalPublication mark{beginning, {}};
@@ -155,8 +158,8 @@ History read_history(files::DiskFolder &folder, catalog::KnownFile known, Source
                         // Translated records can grow enough to exceed the writer's budget.
                         const auto charge =
                             record.encoded().size() + journal::detail::pending_record_overhead;
-                        pending_charge =
-                            journal::detail::charge_pending_records(pending_charge, charge);
+                        pending_charge = journal::detail::charge_pending_records(
+                            pending_charge, charge, pending_limits);
                         records.push_back(std::move(record));
                     }
                     decoding_commit = true;
@@ -344,7 +347,7 @@ class ReplayConversion {
 };
 
 void write_history(files::DiskFolder &folder, const History &history,
-                   catalog::DatabaseStem stem) {
+                   catalog::DatabaseStem stem, const journal::PendingLimits &pending_limits) {
     const auto &header = history.file.header;
     const catalog::NamingContext name{std::move(stem),
                                       {header.database, header.unit, header.parents}};
@@ -363,7 +366,8 @@ void write_history(files::DiskFolder &folder, const History &history,
     };
     using Traits = journal::JournalTraits<files::DiskFile, decltype(proof),
                                          files::SystemProcess, decltype(reopen)>;
-    auto writer = journal::JournalWriter<Traits>::open(reopen(), proof, process, reopen);
+    auto writer = journal::JournalWriter<Traits>::open(
+        reopen(), proof, process, reopen, {.pending_limits = pending_limits});
     for (std::size_t index = 0; index != history.commits.size(); ++index) {
         const auto &commit = history.commits[index].recorded_change();
         auto attempt = writer.begin(journal::TransactionId::from_uuid(commit.transaction));
@@ -511,7 +515,7 @@ DatabaseHistory read_database(files::DiskFolder &folder, const Discovery &discov
             throw shared::DatabaseRefused(shared::Refusal::role_conflict, unit);
         }
         histories.emplace(unit.uuid(), read_history(folder, journals.front(), encoding, ranks,
-                                                    options.replay_decode_limits));
+                                                    options));
     }
     retain_adopted_histories(selected, root.header.unit.uuid(), histories);
     ReplayConversion(id.uuid(), encoding, options).convert(histories, root.header.unit.uuid());
@@ -576,8 +580,14 @@ std::vector<ConvertedDatabase> upgrade(const fs::path &requested_source,
                        "the upgraded catalog for recovery."
                      : "The --max-decode-items option changes only the item limit."));
         } catch (const journal::JournalLimit &error) {
-            throw UpgradeStopped(std::string(error.what()) + " in database " + id.uuid().text() +
-                                 ". No destination was published.");
+            auto detail = std::string(error.what()) + " in database " + id.uuid().text() +
+                          ". No destination was published.";
+            if (error.fault() == journal::LimitFault::pending_transactions) {
+                detail += " Retry with a higher --max-pending-transactions limit.";
+            } else if (error.fault() == journal::LimitFault::pending_records) {
+                detail += " Retry with a higher --max-pending-record-bytes limit.";
+            }
+            throw UpgradeStopped(detail);
         }
     }
     if (databases(discovery, stem) != ids) {
@@ -594,7 +604,8 @@ std::vector<ConvertedDatabase> upgrade(const fs::path &requested_source,
             for (const auto &[unit, history] : entry.histories) {
                 (void)unit;
                 if (entry.database.encoding == SourceEncoding::legacy) {
-                    write_history(out.folder, history, entry.database.stem);
+                    write_history(out.folder, history, entry.database.stem,
+                                  options.journal_pending_limits);
                 } else {
                     copy_journal(folder, out.folder, history.file);
                 }
@@ -652,8 +663,9 @@ std::u8string decode(std::string_view hex) {
     return result;
 }
 
-std::uint64_t positive_number(std::string_view input, std::string_view option) {
-    std::uint64_t count{};
+template <class UInt = std::uint64_t>
+UInt positive_number(std::string_view input, std::string_view option) {
+    UInt count{};
     const auto [end, error] = std::from_chars(input.data(), input.data() + input.size(), count);
     if (error != std::errc{} || end != input.data() + input.size() || !count) {
         throw std::invalid_argument(std::string(option) + " must be a positive integer.");
@@ -663,7 +675,7 @@ std::uint64_t positive_number(std::string_view input, std::string_view option) {
 } // namespace
 
 int main(int argc, const char **argv) {
-    if (argc != 8 && argc != 9) {
+    if (argc != 10 && argc != 11) {
         std::cerr << "Run gyldan-journal-upgrade --help for usage.\n";
         return 2;
     }
@@ -681,8 +693,18 @@ int main(int argc, const char **argv) {
         options.tree_layout = {positive_number(argv[5], "--bplus-node-size"),
                                positive_number(argv[6], "--radix-node-size")};
         const auto offline_copy = std::string_view(argv[7]) == "1";
-        const auto name = argc == 9 ? decode(argv[8]) : std::u8string{};
-        const auto stem = argc == 9
+        const std::string_view pending_transactions = argv[8];
+        if (pending_transactions != "-") {
+            options.journal_pending_limits.transactions =
+                positive_number<std::size_t>(pending_transactions, "--max-pending-transactions");
+        }
+        const std::string_view pending_record_bytes = argv[9];
+        if (pending_record_bytes != "-") {
+            options.journal_pending_limits.record_bytes =
+                positive_number<std::size_t>(pending_record_bytes, "--max-pending-record-bytes");
+        }
+        const auto name = argc == 11 ? decode(argv[10]) : std::u8string{};
+        const auto stem = argc == 11
             ? std::optional(catalog::DatabaseStem::from_text(
                   std::string_view(reinterpret_cast<const char *>(name.data()), name.size())))
             : std::nullopt;

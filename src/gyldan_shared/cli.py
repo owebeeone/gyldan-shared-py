@@ -1,12 +1,13 @@
 """Command-line access to native Shared databases. Results are JSON on stdout."""
 import argparse
 from dataclasses import asdict
+from functools import partial
 import json
 from pathlib import Path
 import sys
 
 from . import Catalog
-from .provider import _validate_decode_items
+from .provider import _validate_decode_items, _validate_pending_limit
 
 
 def _nonnegative(text):
@@ -23,6 +24,22 @@ def _decode_items_argument(text):
         raise argparse.ArgumentTypeError(str(error)) from error
 
 
+def _pending_limit_argument(text, *, name):
+    try:
+        return _validate_pending_limit(int(text), name)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(str(error)) from error
+
+
+def _add_pending_limit_arguments(parser):
+    parser.add_argument("--max-pending-transactions",
+                        type=partial(_pending_limit_argument, name="max_pending_transactions"),
+                        help="maximum pending journal transactions (default 1,000,000)")
+    parser.add_argument("--max-pending-record-bytes",
+                        type=partial(_pending_limit_argument, name="max_pending_record_bytes"),
+                        help="pending journal record budget in bytes (default 2 GiB)")
+
+
 def parser():
     result = argparse.ArgumentParser(prog="gyldan-shared", description=__doc__)
     result.add_argument("--catalog", default=".", help="directory containing native database files")
@@ -31,6 +48,7 @@ def parser():
     result.add_argument("--log-level", choices=("off", "trace", "debug", "info", "warning", "error", "critical"))
     result.add_argument("--max-decode-items", type=_decode_items_argument,
                         help="journal reader item budget per document (default: 500,000)")
+    _add_pending_limit_arguments(result)
     commands = result.add_subparsers(dest="command", required=True)
     create = commands.add_parser("create", help="create a database and its builtin schema")
     create.add_argument("name")
@@ -103,11 +121,15 @@ def execute(args):
     catalog = Catalog(args.catalog)
     if args.command == "databases":
         return [asdict(info) for info in catalog.databases()]
+    pending_limits = {
+        "max_pending_transactions": args.max_pending_transactions,
+        "max_pending_record_bytes": args.max_pending_record_bytes,
+    }
     if args.command == "create":
         policy = ("allow_best_effort" if args.allow_best_effort_directory_creation else "required")
         with catalog.create(args.name, log_level=args.log_level, directory_durability=policy,
                             bplus_node_size=args.bplus_node_size,
-                            radix_node_size=args.radix_node_size) as database:
+                            radix_node_size=args.radix_node_size, **pending_limits) as database:
             if not args.quiet_warnings:
                 for warning in database.creation_warnings:
                     print(f"gyldan-shared: warning: {warning.message} ({warning.path})", file=sys.stderr)
@@ -123,7 +145,7 @@ def execute(args):
         values = _object(args.properties, args.properties_file)
     key = json.loads(args.key) if args.command == "remove-property" and args.key is not None else None
     with catalog.open(name=args.database, read_only=not write, log_level=args.log_level,
-                      max_decode_items=args.max_decode_items) as database:
+                      max_decode_items=args.max_decode_items, **pending_limits) as database:
         handle = database.get_handle(args.handle)
         at = getattr(args, "at", None)
         if at is not None:

@@ -26,7 +26,7 @@ def test_native_upgrade_rejects_malformed_hex_path(tmp_path, hex_path):
     layout = TreeLayout()
     result = subprocess.run(
         [str(native), hex_path, destination.as_posix().encode("utf-8").hex(), "-", "-",
-         str(layout.bplus_node_size), str(layout.radix_node_size), "0"],
+         str(layout.bplus_node_size), str(layout.radix_node_size), "0", "-", "-"],
         check=False, capture_output=True, text=True, timeout=30,
     )
     assert result.returncode == 1
@@ -176,12 +176,15 @@ def test_failed_eager_recovery_keeps_the_converted_journals(
     source, expected = legacy_catalog
     destination = tmp_path / "recovery-retry"
 
-    def fail(*args, **kwargs):
+    def fail(self, *, max_pending_transactions, max_pending_record_bytes, **kwargs):
+        assert max_pending_transactions == 1
+        assert max_pending_record_bytes == 1 << 20
         raise OSError("scratch recovery error")
 
     with monkeypatch.context() as patch:
         patch.setattr(Catalog, "open", fail)
-        assert main([str(source), str(destination), "--rebuild-segments"]) == 1
+        assert main([str(source), str(destination), "--rebuild-segments",
+                     "--max-pending-transactions", "1", "--max-pending-record-bytes", "1048576"]) == 1
     output = capsys.readouterr()
     assert "the destination journals are ready, but segment recovery failed" in output.err
     with Catalog(destination).open(name="legacy") as database:
@@ -216,6 +219,33 @@ def test_item_budget_reports_retry_and_is_used_by_ordinary_recovery(
     try:
         with Catalog(destination).open(name="legacy", max_decode_items=5000) as database:
             assert _values(database.get_handle(), expected["record_id"])["label"] == "CLI recovery"
+    finally:
+        for path in (destination / ".gyldan").glob("*.w*.gyldan"):
+            path.chmod(S_IWRITE)
+
+
+def test_pending_record_budget_reports_retry_and_is_used_by_ordinary_recovery(
+    tmp_path, legacy_catalog, capfd
+):
+    source, expected = legacy_catalog
+    original = _catalog_bytes(source)
+    destination = tmp_path / "recovery-assembly-budget"
+    args = [str(source), str(destination), "--max-pending-transactions", "1"]
+    assert main([*args, "--max-pending-record-bytes", "1"]) == 1
+    message = capfd.readouterr().err
+    assert "pending record limit exceeded" in message
+    assert "Retry with a higher --max-pending-record-bytes limit" in message
+    assert not destination.exists()
+    assert _catalog_bytes(source) == original
+
+    assert main([*args, "--max-pending-record-bytes", "1048576"]) == 0
+    with pytest.raises(RuntimeError, match="pending record limit exceeded"):
+        Catalog(destination).open(name="legacy", max_pending_record_bytes=1)
+    try:
+        with Catalog(destination).open(
+            name="legacy", max_pending_transactions=1, max_pending_record_bytes=1 << 20
+        ) as database:
+            _check_history(database, expected)
     finally:
         for path in (destination / ".gyldan").glob("*.w*.gyldan"):
             path.chmod(S_IWRITE)

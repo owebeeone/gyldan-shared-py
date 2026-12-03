@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 
-from .cli import _decode_items_argument
+from .cli import _add_pending_limit_arguments, _decode_items_argument
 from .provider import Catalog, TreeLayout, _validate_segment_size
 
 
@@ -29,6 +29,7 @@ def main(argv: list[str] | None = None) -> int:
                         help="allow missing locks in a complete, stable offline journal copy")
     parser.add_argument("--max-decode-items", type=_decode_items_argument,
                         help="journal reader item budget per document (default: 500,000)")
+    _add_pending_limit_arguments(parser)
     parser.add_argument("--segment-size", type=_segment_size_argument,
                         help="segment capacity in bytes (default: 4 MiB)")
     parser.add_argument("--bplus-node-size", type=int, default=defaults.bplus_node_size,
@@ -50,6 +51,8 @@ def main(argv: list[str] | None = None) -> int:
         str(args.bplus_node_size),
         str(args.radix_node_size),
         "1" if args.offline_copy else "0",
+        str(args.max_pending_transactions) if args.max_pending_transactions is not None else "-",
+        str(args.max_pending_record_bytes) if args.max_pending_record_bytes is not None else "-",
     ]
     if args.database is not None:
         command.append(args.database.encode("utf-8").hex())
@@ -78,6 +81,8 @@ def main(argv: list[str] | None = None) -> int:
         try:
             with Catalog(args.destination).open(
                 name=name, max_decode_items=args.max_decode_items,
+                max_pending_transactions=args.max_pending_transactions,
+                max_pending_record_bytes=args.max_pending_record_bytes,
                 segment_size=args.segment_size, default_tree_layout=layout,
             ) as database:
                 if label is not None:
