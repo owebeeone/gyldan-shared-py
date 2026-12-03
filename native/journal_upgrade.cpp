@@ -147,10 +147,17 @@ History read_history(files::DiskFolder &folder, catalog::KnownFile known, Source
                 }
                 std::vector<core::Record> records;
                 records.reserve(transaction.records.size());
+                std::size_t pending_charge = 0;
                 bool decoding_commit = false;
                 try {
                     for (const auto &bytes : transaction.records) {
-                        records.push_back(convert_record(bytes, origin, ranks, limits));
+                        auto record = convert_record(bytes, origin, ranks, limits);
+                        // Translated records can grow enough to exceed the writer's budget.
+                        const auto charge =
+                            record.encoded().size() + journal::detail::pending_record_overhead;
+                        pending_charge =
+                            journal::detail::charge_pending_records(pending_charge, charge);
+                        records.push_back(std::move(record));
                     }
                     decoding_commit = true;
                     return shared::NativeChangeRecords{
@@ -568,6 +575,9 @@ std::vector<ConvertedDatabase> upgrade(const fs::path &requested_source,
                      ? "Retry with --max-decode-items N, and use the same limit when opening "
                        "the upgraded catalog for recovery."
                      : "The --max-decode-items option changes only the item limit."));
+        } catch (const journal::JournalLimit &error) {
+            throw UpgradeStopped(std::string(error.what()) + " in database " + id.uuid().text() +
+                                 ". No destination was published.");
         }
     }
     if (databases(discovery, stem) != ids) {
