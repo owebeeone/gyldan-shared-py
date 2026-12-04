@@ -26,7 +26,7 @@ def test_native_upgrade_rejects_malformed_hex_path(tmp_path, hex_path):
     layout = TreeLayout()
     result = subprocess.run(
         [str(native), hex_path, destination.as_posix().encode("utf-8").hex(), "-", "-",
-         str(layout.bplus_node_size), str(layout.radix_node_size), "0", "-", "-"],
+         str(layout.bplus_node_size), str(layout.radix_node_size), "0", "-", "-", "-", "-"],
         check=False, capture_output=True, text=True, timeout=30,
     )
     assert result.returncode == 1
@@ -176,15 +176,20 @@ def test_failed_eager_recovery_keeps_the_converted_journals(
     source, expected = legacy_catalog
     destination = tmp_path / "recovery-retry"
 
-    def fail(self, *, max_pending_transactions, max_pending_record_bytes, **kwargs):
+    def fail(self, *, max_pending_transactions, max_pending_record_bytes,
+             max_decode_record_bytes, max_decode_string_bytes, **kwargs):
         assert max_pending_transactions == 1
         assert max_pending_record_bytes == 1 << 20
+        assert max_decode_record_bytes == 16 << 20
+        assert max_decode_string_bytes == 8 << 20
         raise OSError("scratch recovery error")
 
     with monkeypatch.context() as patch:
         patch.setattr(Catalog, "open", fail)
         assert main([str(source), str(destination), "--rebuild-segments",
-                     "--max-pending-transactions", "1", "--max-pending-record-bytes", "1048576"]) == 1
+                     "--max-pending-transactions", "1", "--max-pending-record-bytes", "1048576",
+                     "--max-decode-record-bytes", str(16 << 20),
+                     "--max-decode-string-bytes", str(8 << 20)]) == 1
     output = capsys.readouterr()
     assert "the destination journals are ready, but segment recovery failed" in output.err
     with Catalog(destination).open(name="legacy") as database:
@@ -193,31 +198,38 @@ def test_failed_eager_recovery_keeps_the_converted_journals(
         path.chmod(S_IWRITE)
 
 
-def test_item_budget_reports_retry_and_is_used_by_ordinary_recovery(
-    tmp_path, legacy_catalog, capfd
+@pytest.mark.parametrize(("budget", "tight", "normal", "diagnostic"), [
+    ("items", 40, 5000, "40-item decode limit"),
+    ("record-bytes", 8, 16 << 20, "8-byte logical document limit"),
+    ("string-bytes", 8, 8 << 20, "8-byte string limit"),
+])
+def test_decode_budget_reports_retry_and_is_used_by_ordinary_recovery(
+    tmp_path, legacy_catalog, capfd, budget, tight, normal, diagnostic
 ):
     source, expected = legacy_catalog
     original = _catalog_bytes(source)
     destination = tmp_path / "recovery-budget"
     args = [str(source), str(destination)]
-    assert main([*args, "--max-decode-items", "40"]) == 1
+    flag = f"--max-decode-{budget}"
+    keyword = flag.removeprefix("--").replace("-", "_")
+    assert main([*args, flag, str(tight)]) == 1
     message = capfd.readouterr().err
-    assert "exceeds the 40-item decode limit" in message
-    assert "Retry with --max-decode-items N" in message
+    assert f"exceeds the {diagnostic}" in message
+    assert f"Retry with {flag} N" in message
     assert not destination.exists()
     assert _catalog_bytes(source) == original
 
-    assert main([*args, "--max-decode-items", "5000"]) == 0
-    with pytest.raises(DatabaseRefused, match="40-item decode limit") as refusal:
-        Catalog(destination).open(name="legacy", max_decode_items=40)
+    assert main([*args, flag, str(normal)]) == 0
+    with pytest.raises(DatabaseRefused, match=diagnostic) as refusal:
+        Catalog(destination).open(name="legacy", **{keyword: tight})
     assert refusal.value.reason == "journal_decode_limit"
     arguments = ["--catalog", str(destination), "--database", "legacy"]
     set_label = ["set", expected["record_id"], "--values", '{"label": "CLI recovery"}']
-    assert shared_main([*arguments, "--max-decode-items", "40", *set_label]) == 1
-    assert "40-item decode limit" in capfd.readouterr().err
-    assert shared_main([*arguments, "--max-decode-items", "5000", *set_label]) == 0
+    assert shared_main([*arguments, flag, str(tight), *set_label]) == 1
+    assert diagnostic in capfd.readouterr().err
+    assert shared_main([*arguments, flag, str(normal), *set_label]) == 0
     try:
-        with Catalog(destination).open(name="legacy", max_decode_items=5000) as database:
+        with Catalog(destination).open(name="legacy", **{keyword: normal}) as database:
             assert _values(database.get_handle(), expected["record_id"])["label"] == "CLI recovery"
     finally:
         for path in (destination / ".gyldan").glob("*.w*.gyldan"):

@@ -32,17 +32,21 @@ struct Watch {
     fm::DirectoryWatch *watch; // owned; left alone in a process that inherited it
     int waiting = 0;
     bool closed = false;
-    long owner;
+    const long owner;
+
+    bool owned_here() const noexcept {
+        return process_id() == owner;
+    }
 
     void close() noexcept {
+        if (!owned_here()) {
+            return;
+        }
         std::unique_lock lock(mutex);
         if (closed) {
             return;
         }
         closed = true;
-        if (process_id() != owner) {
-            return;
-        }
         watch->request_stop();
         idle.wait(lock, [&] { return waiting == 0; });
         delete watch;
@@ -55,6 +59,10 @@ inline Watch *get(PyObject *capsule) {
 }
 
 inline void dispose(Watch *value) noexcept {
+    // A copied mutex or condition variable may still name a parent waiter.
+    if (!value->owned_here()) {
+        return;
+    }
     ReleasedGil released;
     value->close();
     delete value;
@@ -140,6 +148,9 @@ inline PyObject *wait(PyObject *, PyObject *args) {
     }
     const char *name = "stopped";
     try {
+        if (!value->owned_here()) {
+            throw fm::InvalidWatchUse(fm::WatchUseFault::inherited);
+        }
         ReleasedGil released;
         bool open = false;
         {
@@ -174,7 +185,7 @@ inline PyObject *stop(PyObject *, PyObject *capsule) {
     if (!value) {
         return nullptr;
     }
-    {
+    if (value->owned_here()) {
         std::lock_guard lock(value->mutex);
         if (!value->closed) {
             value->watch->request_stop();
@@ -205,6 +216,9 @@ inline PyObject *check(PyObject *, PyObject *capsule) {
     }
     const char *name = "missing";
     try {
+        if (!value->owned_here()) {
+            throw fm::InvalidWatchUse(fm::WatchUseFault::inherited);
+        }
         ReleasedGil released;
         std::lock_guard lock(value->mutex);
         if (!value->closed) {

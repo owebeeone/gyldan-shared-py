@@ -202,12 +202,13 @@ class NativeDatabaseSession(StorageIf):
                 pass
 
 
-def _validate_decode_items(count):
+def _validate_decode_limit(count, name):
     if type(count) is not int:
-        raise TypeError("max_decode_items must be a positive integer")
+        raise TypeError(f"{name} must be a positive integer")
     if not 0 < count <= 2**64 - 1:
-        raise ValueError("max_decode_items must be between 1 and 2**64 - 1")
+        raise ValueError(f"{name} must be between 1 and 2**64 - 1")
     return count
+
 
 
 def _validate_segment_size(size):
@@ -233,7 +234,8 @@ def _validate_pending_limits(transactions, record_bytes):
 def open_database(path, *, database_id=None, name=None, root_journal=None,
                   read_only=False, log_level=None, log_directory=None,
                   default_tree_layout=None, replay_tree_layouts=None, max_decode_items=None,
-                  segment_size=None, max_pending_transactions=None, max_pending_record_bytes=None):
+                  segment_size=None, max_pending_transactions=None, max_pending_record_bytes=None,
+                  max_decode_record_bytes=None, max_decode_string_bytes=None):
     """Open real Shared storage; environment logging is applied before recovery.
 
     GYLDAN_ENABLE_LOGS accepts a severity, a true value (warning), or a false
@@ -244,16 +246,21 @@ def open_database(path, *, database_id=None, name=None, root_journal=None,
     individual handle UUIDs. segment_size supplies the capacity in bytes for
     a rebuild from journals alone. Working copies retain their recorded sizes.
 
-    max_decode_items overrides the journal reader's per-document CBOR item
-    budget during open and recovery. The native journal writer uses its
-    normal default budget.
+    max_decode_items, max_decode_record_bytes, and max_decode_string_bytes
+    override the journal reader's per-document item and byte budgets during
+    open and recovery. Shared admits new writes under the default replay
+    budgets, regardless of these read settings.
 
     max_pending_transactions and max_pending_record_bytes control journal
     assembly limits for this session's reads and writes. The defaults are
     1,000,000 pending transactions and 2 GiB of charged records.
     """
     if max_decode_items is not None:
-        _validate_decode_items(max_decode_items)
+        _validate_decode_limit(max_decode_items, "max_decode_items")
+    if max_decode_record_bytes is not None:
+        _validate_decode_limit(max_decode_record_bytes, "max_decode_record_bytes")
+    if max_decode_string_bytes is not None:
+        _validate_decode_limit(max_decode_string_bytes, "max_decode_string_bytes")
     _validate_segment_size(segment_size)
     _validate_pending_limits(max_pending_transactions, max_pending_record_bytes)
     if sum(x is not None for x in (database_id, name, root_journal)) > 1:
@@ -288,7 +295,8 @@ def open_database(path, *, database_id=None, name=None, root_journal=None,
     capsule = extension.open_database(path, database_id, name, root_journal,
                                       read_only, level, directory, in_migration_callback(),
                                       default_tree_layout, layouts, max_decode_items, segment_size,
-                                      max_pending_transactions, max_pending_record_bytes)
+                                      max_pending_transactions, max_pending_record_bytes,
+                                      max_decode_record_bytes, max_decode_string_bytes)
     try:
         database = NativeDatabaseSession(extension, capsule)
         if level is not None:

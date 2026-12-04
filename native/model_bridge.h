@@ -347,8 +347,8 @@ PyObject *model_call(PyObject *, PyObject *args) {
         const auto text = [&](Py_ssize_t index) { return model_text(item(index)); };
         const auto id = [&](Py_ssize_t index) { return c::Uuid::parse(text(index)); };
         const std::string_view op(operation);
-        if (op == "begin" || op == "commit" || op == "rollback" || op == "create" ||
-            op == "set" || op == "remove") {
+        if (op == "begin" || op == "commit" || op == "rollback" ||
+            op == "acknowledge_staging_failure" || op == "create" || op == "set" || op == "remove") {
             c::require_outside_migration_callback();
         }
         if (op == "version") {
@@ -410,6 +410,32 @@ PyObject *model_call(PyObject *, PyObject *args) {
             if (op == "commit") {
                 return PyLong_FromUnsignedLongLong(change);
             }
+            Py_RETURN_NONE;
+        }
+        if (op == "acknowledge_staging_failure") {
+            const auto handle_id = id(0);
+            const auto attempt = id(1);
+            // Check and acknowledge under the same connection lock. An intervening
+            // rollback and begin must not let cleanup cancel a different attempt.
+            model_run(*owner, [&] {
+                auto &receiver = handle();
+                const auto info = receiver.transaction_info();
+                if (!info || !info->rollback_only || info->attempt != attempt ||
+                    info->base.layers().front().handle != handle_id) {
+                    return;
+                }
+                try {
+                    receiver.rollback();
+                } catch (const s::JournalError &error) {
+                    // Acknowledgement reports the original staging failure again.
+                    if (error.phase() != s::JournalErrorPhase::staging ||
+                        error.result().failure != s::JournalFailure::io ||
+                        !error.known_noncommit() || error.handle_uuid() != handle_id ||
+                        error.attempt_uuid() != attempt) {
+                        throw;
+                    }
+                }
+            });
             Py_RETURN_NONE;
         }
         if (op == "find_concept") {

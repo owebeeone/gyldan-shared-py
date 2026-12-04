@@ -99,10 +99,15 @@ class _DirectoryWaker:
         self._watch = None
         self.rearms = 0
         self._watch = self._arm()
-        self._thread = threading.Thread(
-            target=self._run, name="gyldan-change-waker", daemon=True
-        )
-        self._thread.start()
+        try:
+            self._thread = threading.Thread(
+                target=self._run, name="gyldan-change-waker", daemon=True
+            )
+            self._thread.start()
+        except BaseException:
+            self._stopping.set()
+            self._drop()
+            raise
 
     @property
     def armed(self):
@@ -210,9 +215,11 @@ class _DirectoryWaker:
 
 
 def _forget_after_fork():
+    global _LOCK
     # Threads do not survive fork. A child that opens change handles gets
     # fresh wakers; the inherited watches are left alone (see the native
     # bridge), since closing one would wait on a thread that is not there.
+    _LOCK = threading.Lock()
     _WAKERS.clear()
     _MONITORS.clear()
 
@@ -231,47 +238,10 @@ def _waker(path):
 
 
 def _release_waker(waker, monitor):
-    """Detach `monitor` (None for none); stop the waker when it has no monitor."""
-    if waker.remove(monitor) and _WAKERS.get(waker.folder) is waker:
-        del _WAKERS[waker.folder]
-        waker.stop()
-
-
-def _monitor(path, database_id, handle, interval, notify, limits, open_session):
-    key = (os.path.normcase(os.path.abspath(path)), database_id, handle, notify, limits)
-    entry = _MONITORS.get(key)
-    if entry is not None:
-        return entry
-    # Arm before any baseline is captured.
-    waker = _waker(path) if notify else None
-    session = None
-    monitor = None
-    try:
-        session = open_session()
-        observed = session.get_handle(handle)
-
-        def close():
-            with _LOCK:
-                current = _MONITORS.get(key)
-                if current is None or current[0]._handles:
-                    return
-                del _MONITORS[key]
-                if waker is not None:
-                    _release_waker(waker, current[0])
-            session.close()
-
-        monitor = ChangeMonitor(observed.get_version, interval, on_close=close)
-    except BaseException:
-        if session is not None:
-            session.close()
-        if waker is not None:
-            _release_waker(waker, None)
-        raise
-    if waker is not None:
-        waker.add(monitor)
-    entry = (monitor, observed)
-    _MONITORS[key] = entry
-    return entry
+    """Detach the monitor and return an unused waker for the caller to stop."""
+    if waker is not None and waker.remove(monitor) and _WAKERS.get(waker.folder) is waker:
+        return _WAKERS.pop(waker.folder)
+    return None
 
 
 def open_changes(path, database_id, *, handle="main", include_initial=False, interval=1.0,
@@ -297,15 +267,60 @@ def open_changes(path, database_id, *, handle="main", include_initial=False, int
                              max_pending_transactions=max_pending_transactions,
                              max_pending_record_bytes=max_pending_record_bytes)
 
-    with _LOCK:
-        limits = (max_pending_transactions, max_pending_record_bytes)
-        monitor, observed = _monitor(path, database_id, handle, interval, bool(notify), limits,
-                                     open_session)
+    def open_reader():
+        return open_session().get_handle(handle)
 
-        def open_reader():
-            return open_session().get_handle(handle)
+    notify = bool(notify)
+    limits = (max_pending_transactions, max_pending_record_bytes)
+    key = (os.path.normcase(os.path.abspath(path)), database_id, handle, notify, limits)
+    session = retired_waker = None
+    try:
+        with _LOCK:
+            entry = _MONITORS.get(key)
+            if entry is not None:
+                monitor, handle_uuid = entry
+                return ChangeHandle(monitor, database_id, handle_uuid,
+                                    include_initial=include_initial, open_reader=open_reader)
 
-        return ChangeHandle(
-            monitor, database_id, observed.get_id(),
-            include_initial=include_initial, open_reader=open_reader,
-        )
+            # Arm before any baseline is captured.
+            waker = _waker(path) if notify else None
+            monitor = None
+
+            def close():
+                with _LOCK:
+                    entry = _MONITORS.get(key)
+                    if entry is None or entry[0] is not monitor or monitor._has_handles():
+                        return
+                    del _MONITORS[key]
+                    unused = _release_waker(waker, monitor)
+                try:
+                    if unused is not None:
+                        unused.stop()
+                finally:
+                    session.close()
+
+            try:
+                session = open_session()
+                observed = session.get_handle(handle)
+                handle_uuid = observed.get_id()
+                monitor = ChangeMonitor(observed.get_version, interval, on_close=close)
+                if waker is not None:
+                    waker.add(monitor)
+                _MONITORS[key] = monitor, handle_uuid
+                return ChangeHandle(monitor, database_id, handle_uuid,
+                                    include_initial=include_initial, open_reader=open_reader)
+            except BaseException:
+                _MONITORS.pop(key, None)
+                retired_waker = _release_waker(waker, monitor)
+                raise
+    except BaseException as error:
+        try:
+            try:
+                if retired_waker is not None:
+                    retired_waker.stop()
+            finally:
+                if session is not None:
+                    session.close()
+        except BaseException as cleanup_error:
+            error.add_note(f"Closing failed change observation also failed: {cleanup_error}")
+        raise

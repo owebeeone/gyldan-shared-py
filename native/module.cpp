@@ -785,6 +785,26 @@ bool read_pending_limit(PyObject *object, const char *name, std::size_t &limit) 
     return true;
 }
 
+bool read_decode_limit(PyObject *object, const char *name, std::uint64_t &limit) {
+    if (object == Py_None) {
+        return true;
+    }
+    if (!PyLong_Check(object) || PyBool_Check(object)) {
+        PyErr_Format(PyExc_TypeError, "%s must be a positive integer", name);
+        return false;
+    }
+    const auto count = PyLong_AsUnsignedLongLong(object);
+    if (PyErr_Occurred()) {
+        return false;
+    }
+    if (!count) {
+        PyErr_Format(PyExc_ValueError, "%s must be a positive integer", name);
+        return false;
+    }
+    limit = count;
+    return true;
+}
+
 PyObject *open_database(PyObject *, PyObject *args) {
     const char *path = nullptr;
     const char *database_id = nullptr;
@@ -800,10 +820,13 @@ PyObject *open_database(PyObject *, PyObject *args) {
     PyObject *segment_size = Py_None;
     PyObject *pending_transactions = Py_None;
     PyObject *pending_record_bytes = Py_None;
-    if (!PyArg_ParseTuple(args, "szzzpzzpOO!|OOOO", &path, &database_id, &name, &journal, &read_only,
-                          &level, &directory, &in_callback, &default_layout, &PyDict_Type,
-                          &layouts, &decode_items, &segment_size, &pending_transactions,
-                          &pending_record_bytes)) {
+    PyObject *decode_record_bytes = Py_None;
+    PyObject *decode_string_bytes = Py_None;
+    if (!PyArg_ParseTuple(args, "szzzpzzpOO!|OOOOOO", &path, &database_id, &name, &journal,
+                          &read_only, &level, &directory, &in_callback, &default_layout,
+                          &PyDict_Type, &layouts, &decode_items, &segment_size,
+                          &pending_transactions, &pending_record_bytes, &decode_record_bytes,
+                          &decode_string_bytes)) {
         return nullptr;
     }
     try {
@@ -835,22 +858,19 @@ PyObject *open_database(PyObject *, PyObject *args) {
             }
             options.segment_size = s::ByteCount::bytes(count);
         }
-        if (decode_items != Py_None) {
-            if (!PyLong_Check(decode_items) || PyBool_Check(decode_items)) {
-                PyErr_SetString(PyExc_TypeError, "max_decode_items must be a positive integer");
-                return nullptr;
-            }
-            const auto count = PyLong_AsUnsignedLongLong(decode_items);
-            if (PyErr_Occurred()) {
-                return nullptr;
-            }
-            if (!count) {
-                PyErr_SetString(PyExc_ValueError, "max_decode_items must be a positive integer");
-                return nullptr;
-            }
-            using namespace gyldan::core;
-            options.replay_decode_limits.elements = NumericCodec::from_external<ElementLimit>(count);
+        auto &decode_limits = options.replay_decode_limits;
+        auto items = gyldan::core::NumericCodec::to_external(decode_limits.elements);
+        auto record_bytes = gyldan::base::NumberAccess::raw(decode_limits.record_bytes);
+        auto string_bytes = gyldan::base::NumberAccess::raw(decode_limits.string_bytes);
+        if (!read_decode_limit(decode_items, "max_decode_items", items) ||
+            !read_decode_limit(decode_record_bytes, "max_decode_record_bytes", record_bytes) ||
+            !read_decode_limit(decode_string_bytes, "max_decode_string_bytes", string_bytes)) {
+            return nullptr;
         }
+        decode_limits.elements =
+            gyldan::core::NumericCodec::from_external<gyldan::core::ElementLimit>(items);
+        decode_limits.record_bytes = s::ByteCount::bytes(record_bytes);
+        decode_limits.string_bytes = s::ByteCount::bytes(string_bytes);
         if (default_layout != Py_None) {
             options.default_tree_layout = read_tree_layout(default_layout);
             if (!options.default_tree_layout) {

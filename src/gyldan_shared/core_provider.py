@@ -320,6 +320,8 @@ class CoreHandle(NativeHandle, Handle):
             return self._core("get_version")
         if operation in ("begin", "commit", "rollback", "at"):
             return self._core(operation, *arguments)
+        if operation == "acknowledge_staging_failure":
+            return super()._call(operation, *arguments)
         if operation == "previous":
             result = self._core("previous_transaction", *arguments)
             return None if result is None else result[1]

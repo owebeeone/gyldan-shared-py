@@ -570,15 +570,16 @@ std::vector<ConvertedDatabase> upgrade(const fs::path &requested_source,
         try {
             input.push_back(read_database(folder, discovery, id, options));
         } catch (const shared::JournalDecodeRefused &error) {
+            const auto option = shared::decode_budget_option(error.budget().budget());
+            const auto retry = option.empty()
+                ? shared::decode_budget_recovery_advice(error.budget().budget())
+                : "Retry with --" + std::string(option) + " N and use the same limit when opening "
+                  "the upgraded catalog for recovery.";
             throw UpgradeStopped(
                 "A " + std::string(error.in_commit() ? "commit" : "record") + " exceeds the " +
                 shared::decode_budget_name(error.budget()) + " in database " + id.uuid().text() +
                 ", transaction " + error.transaction().text() +
-                ". The source is unchanged and no destination was published. " +
-                (error.budget().budget() == core::DecodeBudget::items
-                     ? "Retry with --max-decode-items N, and use the same limit when opening "
-                       "the upgraded catalog for recovery."
-                     : "The --max-decode-items option changes only the item limit."));
+                ". The source is unchanged and no destination was published. " + retry);
         } catch (const journal::JournalLimit &error) {
             auto detail = std::string(error.what()) + " in database " + id.uuid().text() +
                           ". No destination was published.";
@@ -675,7 +676,7 @@ UInt positive_number(std::string_view input, std::string_view option) {
 } // namespace
 
 int main(int argc, const char **argv) {
-    if (argc != 10 && argc != 11) {
+    if (argc != 12 && argc != 13) {
         std::cerr << "Run gyldan-journal-upgrade --help for usage.\n";
         return 2;
     }
@@ -703,8 +704,18 @@ int main(int argc, const char **argv) {
             options.journal_pending_limits.record_bytes =
                 positive_number<std::size_t>(pending_record_bytes, "--max-pending-record-bytes");
         }
-        const auto name = argc == 11 ? decode(argv[10]) : std::u8string{};
-        const auto stem = argc == 11
+        const std::string_view record_bytes = argv[10];
+        if (record_bytes != "-") {
+            options.replay_decode_limits.record_bytes =
+                base::ByteCount::bytes(positive_number(record_bytes, "--max-decode-record-bytes"));
+        }
+        const std::string_view string_bytes = argv[11];
+        if (string_bytes != "-") {
+            options.replay_decode_limits.string_bytes =
+                base::ByteCount::bytes(positive_number(string_bytes, "--max-decode-string-bytes"));
+        }
+        const auto name = argc == 13 ? decode(argv[12]) : std::u8string{};
+        const auto stem = argc == 13
             ? std::optional(catalog::DatabaseStem::from_text(
                   std::string_view(reinterpret_cast<const char *>(name.data()), name.size())))
             : std::nullopt;

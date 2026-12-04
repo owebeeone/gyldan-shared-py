@@ -9,6 +9,7 @@ import time
 
 import gyldan_shared as shared
 from gyldan_shared import changes as changes_module
+from gyldan_shared import provider
 from gyldan_core import NotThere
 from gyldan_core import PropertyType as T
 from gyldan_core import PropertyValue as V
@@ -275,6 +276,97 @@ class _Backend:
         return watch
 
 
+class _ObservationSession:
+    def __init__(self, *versions):
+        self.versions = iter(versions)
+        self.closes = 0
+
+    def get_handle(self, _handle):
+        return self
+
+    def get_id(self):
+        return "root-id"
+
+    def get_version(self):
+        version = next(self.versions)
+        if isinstance(version, Exception):
+            raise version
+        return version
+
+    def close(self):
+        assert not changes_module._LOCK.locked()
+        self.closes += 1
+
+
+@pytest.mark.parametrize("include_initial", [False, True])
+def test_failed_first_change_open_releases_observation_resources(tmp_path, monkeypatch,
+                                                                 include_initial):
+    sessions = [_ObservationSession(1, OSError("observation unavailable")),
+                _ObservationSession(2, 2)]
+    next_session = iter(sessions)
+    monkeypatch.setattr(provider, "open_database", lambda *args, **kwargs: next(next_session))
+    watches = [_ScriptedWatch([]), _ScriptedWatch([])]
+    backend = _Backend(*watches)
+    new_waker = changes_module._DirectoryWaker
+    wakers = []
+
+    def track_waker(folder):
+        waker = new_waker(folder, open_watch=backend)
+        wakers.append(waker)
+        return waker
+
+    monkeypatch.setattr(changes_module, "_DirectoryWaker", track_waker)
+
+    with pytest.raises(OSError, match="observation unavailable"):
+        changes_module.open_changes(tmp_path, "db", interval=SLOW,
+                                    include_initial=include_initial)
+    assert not changes_module._MONITORS
+    assert not changes_module._WAKERS
+    assert sessions[0].closes == 1
+    assert watches[0].closed
+    assert not wakers[0]._thread.is_alive()
+
+    with changes_module.open_changes(tmp_path, "db", interval=SLOW) as changes:
+        assert changes.poll() is None
+    assert sessions[1].closes == 1
+    assert watches[1].closed
+
+
+def test_failed_attachment_keeps_an_existing_session_open(tmp_path, monkeypatch):
+    session = _ObservationSession(1, 1, OSError("observation unavailable"), 1, 2)
+    monkeypatch.setattr(provider, "open_database", lambda *args, **kwargs: session)
+
+    with changes_module.open_changes(tmp_path, "db", interval=SLOW, notify=False) as first:
+        with pytest.raises(OSError, match="observation unavailable"):
+            changes_module.open_changes(tmp_path, "db", interval=SLOW, notify=False)
+        assert session.closes == 0
+        assert first._monitor._handles == {first}
+        first._monitor.check()
+        assert first.poll() is None
+        first._monitor.check()
+        assert first.poll().version == 2
+    assert session.closes == 1
+
+
+def test_after_fork_uses_a_fresh_change_registry(tmp_path, monkeypatch):
+    old_lock = threading.Lock()
+    monkeypatch.setattr(changes_module, "_LOCK", old_lock)
+    monkeypatch.setattr(changes_module, "_MONITORS", {"parent": object()})
+    monkeypatch.setattr(changes_module, "_WAKERS", {"parent": object()})
+    session = _ObservationSession(1, 1)
+    monkeypatch.setattr(provider, "open_database", lambda *args, **kwargs: session)
+
+    with old_lock:
+        changes_module._forget_after_fork()
+        assert not changes_module._LOCK.locked()
+        assert not changes_module._MONITORS
+        assert not changes_module._WAKERS
+        with changes_module.open_changes(tmp_path, "db", interval=SLOW, notify=False) as changes:
+            assert changes.poll() is None
+
+    assert session.closes == 1
+
+
 def _until(condition, timeout=10):
     deadline = time.monotonic() + timeout
     while not condition() and time.monotonic() < deadline:
@@ -380,6 +472,70 @@ def test_an_unavailable_backend_falls_back_to_the_timer_and_logs_once(caplog):
 
 
 # The native watch itself.
+
+
+_FORK_WATCH = """
+import os
+import signal
+import sys
+import threading
+import traceback
+
+from gyldan_shared.changes import _NativeWatch
+
+folder = sys.argv[1]
+watch = _NativeWatch(folder)
+ready = threading.Event()
+results = []
+
+def wait():
+    ready.set()
+    results.append(watch.wait(10))
+
+waiter = threading.Thread(target=wait)
+waiter.start()
+try:
+    assert ready.wait(2)
+    pid = os.fork()
+    if pid == 0:
+        signal.alarm(5)
+        try:
+            for read in (lambda: watch.wait(0), watch.check):
+                try:
+                    read()
+                except RuntimeError as error:
+                    assert str(error) == 'inherited_watch'
+                else:
+                    raise AssertionError('inherited watch was usable')
+            del read
+            watch.stop()
+            watch.close()
+            del watch
+            fresh = _NativeWatch(folder)
+            try:
+                assert fresh.check() == 'same'
+            finally:
+                fresh.close()
+        except BaseException:
+            traceback.print_exc()
+            os._exit(1)
+        os._exit(0)
+    _, status = os.waitpid(pid, 0)
+    assert os.waitstatus_to_exitcode(status) == 0, status
+    assert waiter.is_alive()
+finally:
+    watch.stop()
+    waiter.join(5)
+    watch.close()
+assert results == ['stopped'], results
+"""
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX fork")
+def test_native_watch_discards_inherited_watch_and_reopens(tmp_path):
+    result = subprocess.run([sys.executable, "-c", _FORK_WATCH, str(tmp_path)],
+                            capture_output=True, text=True, timeout=15)
+    assert result.returncode == 0, result.stderr
 
 
 def test_the_native_watch_reports_activity_stops_and_checks_identity(tmp_path):

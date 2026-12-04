@@ -3,11 +3,14 @@ import argparse
 from dataclasses import asdict
 from functools import partial
 import json
+import math
 from pathlib import Path
+import re
+import struct
 import sys
 
 from . import Catalog
-from .provider import _validate_decode_items, _validate_pending_limit
+from .provider import _validate_decode_limit, _validate_pending_limit
 
 
 def _nonnegative(text):
@@ -17,11 +20,23 @@ def _nonnegative(text):
     return value
 
 
-def _decode_items_argument(text):
+def _decode_limit_argument(text, *, name):
     try:
-        return _validate_decode_items(int(text))
+        return _validate_decode_limit(int(text), name)
     except ValueError as error:
         raise argparse.ArgumentTypeError(str(error)) from error
+
+
+def _add_decode_limit_arguments(parser):
+    parser.add_argument("--max-decode-items",
+                        type=partial(_decode_limit_argument, name="max_decode_items"),
+                        help="journal reader item budget per document (default: 500,000)")
+    parser.add_argument("--max-decode-record-bytes",
+                        type=partial(_decode_limit_argument, name="max_decode_record_bytes"),
+                        help="journal reader document size limit in bytes (default: 16 MiB)")
+    parser.add_argument("--max-decode-string-bytes",
+                        type=partial(_decode_limit_argument, name="max_decode_string_bytes"),
+                        help="journal reader string size limit in bytes (default: 8 MiB)")
 
 
 def _pending_limit_argument(text, *, name):
@@ -46,8 +61,7 @@ def parser():
     result.add_argument("--database", help="database name (required when the catalog has several databases)")
     result.add_argument("--handle", default="main", help="logical root label, or an existing child UUID")
     result.add_argument("--log-level", choices=("off", "trace", "debug", "info", "warning", "error", "critical"))
-    result.add_argument("--max-decode-items", type=_decode_items_argument,
-                        help="journal reader item budget per document (default: 500,000)")
+    _add_decode_limit_arguments(result)
     _add_pending_limit_arguments(result)
     commands = result.add_subparsers(dest="command", required=True)
     create = commands.add_parser("create", help="create a database and its builtin schema")
@@ -89,7 +103,7 @@ def parser():
     remove = commands.add_parser("remove-property", help="remove one scalar or keyed value (not an instance)")
     remove.add_argument("id")
     remove.add_argument("property")
-    remove.add_argument("--key", help="JSON key, e.g. a quoted UUID string")
+    remove.add_argument("--key", help="JSON scalar or tagged real key, e.g. a quoted UUID string")
     commands.add_parser("folders-install", help="install FolderEntry and Folder schema once")
     folder = commands.add_parser("folder-create", help="create a Folder instance")
     folder.add_argument("name")
@@ -100,7 +114,7 @@ def parser():
     return result
 
 
-def _object(text=None, file=None):
+def _load_json(text):
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -110,10 +124,43 @@ def _object(text=None, file=None):
         return result
     def invalid_constant(value):
         raise ValueError(f"nonstandard JSON number: {value}")
-    value = json.loads(file.read_text(encoding="utf-8") if file else text,
-                       object_pairs_hook=unique, parse_constant=invalid_constant)
+
+    def finite_float(value):
+        number = float(value)
+        if not math.isfinite(number):
+            raise ValueError("JSON number is outside the finite binary64 range")
+        return number
+
+    return json.loads(text, object_pairs_hook=unique, parse_constant=invalid_constant,
+                      parse_float=finite_float)
+
+
+def _object(text=None, file=None):
+    value = _load_json(file.read_text(encoding="utf-8") if file else text)
     if not isinstance(value, dict):
         raise ValueError("expected a JSON object")
+    return value
+
+
+def _decode_real(value):
+    if not isinstance(value, dict) or "$real" not in value:
+        return value
+    bits = value["$real"]
+    if len(value) != 1 or not isinstance(bits, str) or not re.fullmatch(r"[0-9a-fA-F]{16}", bits):
+        raise ValueError("$real must contain exactly 16 hexadecimal digits")
+    number = struct.unpack(">d", bytes.fromhex(bits))[0]
+    if math.isfinite(number):
+        raise ValueError("$real must represent a nonfinite binary64 value")
+    return number
+
+
+def _json_output(value):
+    if isinstance(value, float) and not math.isfinite(value):
+        return {"$real": struct.pack(">d", value).hex()}
+    if isinstance(value, dict):
+        return {name: _json_output(item) for name, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_json_output(item) for item in value]
     return value
 
 
@@ -140,12 +187,20 @@ def execute(args):
     # Validate caller JSON before opening native storage or starting an attempt.
     values = None
     if args.command in {"add", "set"}:
-        values = _object(args.values, args.file)
+        values = {name: _decode_real(value) for name, value in _object(args.values, args.file).items()}
     if args.command == "define":
         values = _object(args.properties, args.properties_file)
-    key = json.loads(args.key) if args.command == "remove-property" and args.key is not None else None
+        for metadata in values.values():
+            if isinstance(metadata, dict) and "default" in metadata:
+                metadata["default"] = _decode_real(metadata["default"])
+    key = None
+    if args.command == "remove-property" and args.key is not None:
+        key = _decode_real(_load_json(args.key))
     with catalog.open(name=args.database, read_only=not write, log_level=args.log_level,
-                      max_decode_items=args.max_decode_items, **pending_limits) as database:
+                      max_decode_items=args.max_decode_items,
+                      max_decode_record_bytes=args.max_decode_record_bytes,
+                      max_decode_string_bytes=args.max_decode_string_bytes,
+                      **pending_limits) as database:
         handle = database.get_handle(args.handle)
         at = getattr(args, "at", None)
         if at is not None:
@@ -189,7 +244,7 @@ def main(argv=None):
     args = parser().parse_args(argv)
     try:
         output = execute(args)
-        print(json.dumps(output, ensure_ascii=True, allow_nan=False, indent=2))
+        print(json.dumps(_json_output(output), ensure_ascii=True, allow_nan=False, indent=2))
         return 0
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, ImportError) as error:
         print(f"gyldan-shared: {error}", file=sys.stderr)

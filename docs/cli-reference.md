@@ -17,7 +17,9 @@ Help does not open storage or load the native extension.
 | `--database NAME` | Unset | Select a database by name; omission requires an unambiguous catalog. Not used by `create` or `databases`. |
 | `--handle NAME_OR_UUID` | `main` | Root label or existing child UUID for model operations. |
 | `--log-level LEVEL` | Environment policy | `off`, `trace`, `debug`, `info`, `warning`, `error` or `critical`. Explicit settings override `GYLDAN_ENABLE_LOGS`. |
-| `--max-decode-items N` | 500,000 | Journal reader budget per logical record or commit, including recovery in writable sessions. |
+| `--max-decode-items N` | 500,000 | Journal reader item budget per logical record or commit, including recovery in writable sessions. |
+| `--max-decode-record-bytes N` | 16 MiB | Encoded size limit per logical record or commit. |
+| `--max-decode-string-bytes N` | 8 MiB | Byte-string payload limit within a logical record or commit. |
 | `--max-pending-transactions N` | 1,000,000 | Maximum number of pending transactions in each journal reader or writer. |
 | `--max-pending-record-bytes N` | 2,147,483,648 (2 GiB) | Combined charged record bytes for pending transactions in each journal reader or writer. |
 | `-h`, `--help` | — | Display help and exit. |
@@ -99,6 +101,7 @@ Record values support JSON scalars and explicit tagged values:
 | `"Dune"` | Text |
 | `412` | Signed 64-bit integer number |
 | `1.5` | Floating-point number |
+| `{"$real":"7ff0000000000000"}` | Nonfinite floating-point number (here, positive infinity) |
 | `true`, `false` | Boolean |
 | `null` | Explicit null |
 | `{"$bigint":"1267650600228229401496703205376"}` | Arbitrary-size integer |
@@ -106,11 +109,20 @@ Record values support JSON scalars and explicit tagged values:
 | `{"$ref":null}` | Targetless reference, distinct from null |
 
 For an arbitrary-size integer, use the bigint tag rather than a bare JSON
-integer. Duplicate JSON field names and nonstandard NaN/Infinity values in
-schema/record input are refused. Arbitrary nested JSON documents are not
-implicitly stored as text or converted into database objects.
+integer. The CLI rejects duplicate JSON field names, bare NaN or Infinity
+constants, and JSON numbers that overflow to infinity.
 
-`remove-property --key` takes a JSON scalar key. For example, in a POSIX shell:
+The `$real` tag carries the exact nonfinite IEEE 754 binary64 bits as 16
+hexadecimal digits, most significant byte first. For example,
+`{"$real":"fff0000000000000"}` is negative infinity. This representation
+preserves the sign and payload of stored NaNs. It can be read back into an
+`add` or `set` value or used as a property default in `define`. Finite
+floating-point values use ordinary JSON numbers.
+
+Arbitrary nested JSON documents are not implicitly stored as text or
+converted into database objects. `remove-property --key` accepts JSON scalar
+keys and tagged infinities. NaN is unsupported as a key.
+For example, in a POSIX shell:
 
 ```sh
 gyldan-shared --catalog ./data --database library remove-property FOLDER_UUID entries --key '"ENTRY_UUID"'
@@ -164,7 +176,9 @@ See [worked examples](cli-examples.md), the [CLI guide](cli.md), and
 
 ```text
 gyldan-journal-upgrade SOURCE DESTINATION [--database NAME] [--rebuild-segments] [--offline-copy]
-    [--max-decode-items N] [--segment-size BYTES] [--bplus-node-size N] [--radix-node-size N]
+    [--max-decode-items N] [--max-decode-record-bytes N] [--max-decode-string-bytes N]
+    [--max-pending-transactions N] [--max-pending-record-bytes N]
+    [--segment-size BYTES] [--bplus-node-size N] [--radix-node-size N]
 ```
 
 Run this command when opening a catalog reports `journal_upgrade_required`
@@ -200,13 +214,21 @@ fails, the destination still has the converted journals.
 Retry recovery by opening the destination for writing. If journal conversion
 itself is interrupted, use a new destination when retrying conversion.
 
-The converter and journal recovery use a default budget of 500,000 decoded
-items per logical record or commit. If conversion reports the item limit,
-retry with `--max-decode-items N`. Eager recovery uses the same value. For
-later recovery, pass that value to `gyldan-shared --max-decode-items N` or
-`Catalog.open(max_decode_items=N)`. This option changes the reader's item
-budget. Publication checks use the native default, and the byte and nesting
-budgets still apply.
+The converter and journal recovery default to 500,000 decoded items per
+logical record or commit, 16 MiB for the encoded document, and 8 MiB per
+byte-string payload. Older alpha journals can exceed these budgets. If conversion
+or recovery reports a decode limit, retry with the reader flag named in the
+error. These flags apply during `--rebuild-segments`. For later recovery,
+pass the same settings to `gyldan-shared` or the corresponding keywords
+`max_decode_items`, `max_decode_record_bytes`, and `max_decode_string_bytes`
+on `Catalog.open()`. For values that require larger segments, use
+`--rebuild-segments --segment-size BYTES` during conversion. To rebuild a
+journal-only destination later, pass `segment_size=BYTES` to `Catalog.open()`
+along with the required read settings.
+
+The reader options do not raise the native frame or nesting limits. New
+Shared journal writes must fit the default replay budgets, regardless of the
+read options used to open the database.
 
 The converter also accepts `--max-pending-transactions N` and
 `--max-pending-record-bytes N`, with the same defaults as `gyldan-shared`.

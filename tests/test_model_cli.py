@@ -1,11 +1,13 @@
 import json
 import os
+import struct
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 import gyldan_shared as shared
+from gyldan_shared.cli import main as cli_main
 
 
 def test_native_schema_records_folders_history_and_reopen(native_catalog):
@@ -86,6 +88,80 @@ def test_cli_real_native_database_across_processes(native_catalog, tmp_path):
     assert run("show", folder)["keyed"]["entries"][0]["value"] == {"$ref": entry}
     run("folder-remove", folder, entry)
     assert "entries" not in run("show", folder)["keyed"]
+
+
+def test_cli_binary64_values_and_keys(native_catalog, tmp_path, capsys):
+    path, _, _, _ = native_catalog
+
+    def invalid_constant(token):
+        pytest.fail(f"output contains nonstandard JSON constant {token}")
+
+    def run(*args, error=None):
+        status = cli_main(["--catalog", str(path), "--database", "alpha", *args])
+        out, err = capsys.readouterr()
+        if error is not None:
+            assert status == 1 and not out
+            assert error in err
+            return
+        assert status == 0, err
+        return json.loads(out, parse_constant=invalid_constant)
+
+    catalog = shared.Catalog(path)
+    with catalog.open() as database:
+        database.get_handle()
+    negative_inf = {"$real": "fff0000000000000"}
+    positive_inf = {"$real": "7ff0000000000000"}
+    tagged_nan = {"$real": "fff8000000000123"}
+    nan = struct.unpack(">d", bytes.fromhex(tagged_nan["$real"]))[0]
+    concept = run("define", "Reading", "--properties", json.dumps({
+        "value": "number",
+        "label": "string",
+        "floor": {"property_type": "number", "default": negative_inf},
+        "samples": {"property_type": "number", "shape": "map"},
+    }))["id"]
+    fields = run("show", concept)["keyed"]["properties"]
+    floor_id = next(field["value"]["$ref"] for field in fields if field["key"] == "floor")
+    assert run("show", floor_id)["properties"]["default"] == negative_inf
+    identity = run("add", "Reading", "--values", '{"value":-0.0,"label":"original"}')["id"]
+    assert struct.pack(">d", run("show", identity)["properties"]["value"]).hex() == "8000000000000000"
+    before = run("info")["version"]
+
+    overflow = "outside the finite binary64 range"
+    run("set", identity, "--values", '{"label":"changed","value":1e400}', error=overflow)
+    source = tmp_path / "overflow.json"
+    source.write_text('{"value":-1e400}', encoding="utf-8")
+    run("add", "Reading", "--file", str(source), error=overflow)
+    run("define", "Overflow", "--properties", '{"n":{"property_type":"number","default":1e400}}', error=overflow)
+    run("remove-property", identity, "samples", "--key", "1e400", error=overflow)
+    run("set", identity, "--values", '{"value":NaN}', error="nonstandard JSON number")
+    run("set", identity, "--values", '{"value":{"$real":"0000000000000000"}}',
+        error="$real must represent a nonfinite binary64 value")
+    run("set", identity, "--values", '{"value":{"$real":"nan"}}',
+        error="$real must contain exactly 16 hexadecimal digits")
+    assert run("info")["version"] == before
+    assert run("show", identity)["properties"]["label"] == "original"
+
+    with catalog.open() as database:
+        handle = database.get_handle()
+        with handle.transaction():
+            handle.set(identity, "value", nan)
+            handle.set(identity, "floor", float("-inf"))
+            handle.set(identity, "samples", float("-inf"), key=float("inf"))
+
+    record = run("show", identity)
+    assert record["properties"]["value"] == tagged_nan
+    assert record["properties"]["floor"] == negative_inf
+    assert record["keyed"]["samples"] == [{"key": positive_inf, "value": negative_inf}]
+    assert run("list", "Reading") == [record]
+
+    copied = run("add", "Reading", "--values", json.dumps(record["properties"]))["id"]
+    run("set", copied, "--values", json.dumps({"floor": positive_inf}))
+    run("remove-property", identity, "samples", "--key", json.dumps(positive_inf))
+    assert "samples" not in run("show", identity)["keyed"]
+    with catalog.open(read_only=True) as database:
+        copied_values = database.get_handle().record(copied)["properties"]
+        assert struct.pack(">d", copied_values["value"]).hex() == tagged_nan["$real"]
+        assert copied_values["floor"] == float("inf")
 
 
 def test_cli_help_and_argument_errors_do_not_load_native():
