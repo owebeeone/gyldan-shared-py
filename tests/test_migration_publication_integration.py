@@ -329,7 +329,7 @@ def test_public_validator_tightening_refuses_strict_and_retains_existing_overlay
         fixed = overlay.at(overlay.get_version())
         proposal = {"name": "tighten_estimate", "definition": TightenedTask}
 
-        strict = prepare_schema_change(handle, {**proposal, "validator_policy": "require_repair"})
+        strict = prepare_schema_change(handle, proposal)
         blocked = check_migrations(strict)
         assert blocked.complete and not blocked.eligible and blocked.token is None
         assert blocked.blocking_count > 0
@@ -344,7 +344,9 @@ def test_public_validator_tightening_refuses_strict_and_retains_existing_overlay
             raise DiscardPublication
         assert backend.get_version() == before
 
-        prepared = prepare_schema_change(handle, proposal)
+        prepared = prepare_schema_change(
+            handle, {**proposal, "validator_policy": "retain_existing"}
+        )
         rows = []
         report = check_migrations(prepared, report=lambda row: not rows.append(row))
         assert report.complete and report.eligible and report.token is not None

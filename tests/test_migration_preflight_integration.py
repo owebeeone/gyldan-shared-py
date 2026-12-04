@@ -124,53 +124,75 @@ def test_read_only_storage_checks_a_real_field_split_without_a_writer(native_cat
         assert not hasattr(handle.get(record_id), "whole_minutes")
 
 
-def test_failing_validator_reports_effective_overlay_without_editing_history(
+def test_default_validator_policy_blocks_the_same_reopened_overlay_record(
     native_catalog,
 ):
     root, identity, _, _ = native_catalog
-    with Catalog(root).open(database_id=identity) as session:
+    catalog = Catalog(root)
+    with catalog.open(database_id=identity) as session:
         backend = session.get_handle("root")
         handle = ObjectHandle(backend)
         record = _create(
             handle, OldTask, "MigrationTask", title="Estimate", estimate_hours=4
         )
         record_id = instance_id(record)
-        overlay_backend = backend.create_handle(HandleEnum.OVERLAY)
-        overlay = ObjectHandle(overlay_backend)
-        with overlay.transaction():
-            overlay.get(record_id).estimate_hours = -2
+        intermediate = backend.create_handle(HandleEnum.OVERLAY)
+        intermediate_id = intermediate.get_id()
+        live = intermediate.create_handle(HandleEnum.OVERLAY)
+        frozen = intermediate.create_handle(HandleEnum.COW)
+        for child in (live, frozen):
+            objects = ObjectHandle(child)
+            with objects.transaction():
+                objects.get(record_id).estimate_hours = -2
         parent_version = handle.get_version()
-        overlay_version = overlay.get_version()
+        live_version = live.get_version()
+        frozen_version = frozen.get_version()
 
+    with catalog.open(database_id=identity, read_only=True) as session:
+        backend = session.get_handle("root")
+        handle = ObjectHandle(backend)
+        intermediate = next(child for child in backend.iterator() if child.get_id() == intermediate_id)
+        children = {child.get_id(): child for child in intermediate.iterator()}
+        live = children[live_version.layers[0].handle_uuid]
+        frozen = children[frozen_version.layers[0].handle_uuid]
         proposal = {"name": "tighten_estimate", "definition": TightenedTask}
-        prepared = prepare_schema_change(handle, proposal)
-        rows = []
-
-        def collect(row):
-            rows.append(row)
-            return True
-
-        report = check_migrations(prepared, report=collect)
-        assert report.complete and report.eligible and report.blocking_count == 0
-        assert any(
-            row.handle == overlay_backend.get_id()
-            and row.record == record_id
-            and row.property == "estimate_hours"
-            and row.outcome is MigrationOutcome.REPAIR_REQUIRED
-            and not row.blocks_publication
-            for row in rows
-        )
+        authored = prepare_schema_change(handle, proposal)
         strict = prepare_schema_change(
             handle, {**proposal, "validator_policy": "require_repair"}
         )
-        strict_report = check_migrations(strict)
-        assert strict_report.complete and not strict_report.eligible
-        assert strict_report.blocking_count > 0 and strict_report.token is None
-        assert not backend.in_transaction() and not overlay_backend.in_transaction()
+        target = strict.proposal
+        typed = backend.prepare_schema_change(
+            MigrationProposal(target.subject_concept, target.name, target.target_graph)
+        )
+        assert authored.proposal_digest == strict.proposal_digest == typed.proposal_digest
+
+        for prepared in (authored, strict, typed):
+            rows = []
+
+            def collect(row):
+                assert not any(child.in_transaction() for child in (backend, intermediate, live, frozen))
+                rows.append(row)
+                return True
+
+            if prepared is typed:
+                report = backend.check_migrations(prepared, collect)
+            else:
+                report = check_migrations(prepared, report=collect)
+                assert report.token is None
+            assert report.complete and not report.eligible and report.blocking_count == 1
+            (blocked,) = (row for row in rows if row.blocks_publication)
+            assert (blocked.handle, blocked.version, blocked.record, blocked.property) == (
+                live.get_id(), live_version, record_id, "estimate_hours",
+            )
+            assert blocked.outcome is MigrationOutcome.REPAIR_REQUIRED
+            assert blocked.reason == "validator_failed"
+
         assert handle.get_version() == parent_version
-        assert overlay.get_version() == overlay_version
+        assert live.get_version() == live_version
+        assert frozen.get_version() == frozen_version
         assert handle.get(record_id).estimate_hours == 4
-        assert overlay.get(record_id).estimate_hours == -2
+        assert ObjectHandle(live).get(record_id).estimate_hours == -2
+        assert ObjectHandle(frozen).get(record_id).estimate_hours == -2
 
 
 def test_assessing_a_default_does_not_materialize_it(native_catalog):
