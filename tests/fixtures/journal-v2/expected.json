@@ -1,0 +1,160 @@
+{
+  "database_id": "913e9b7e-98ff-4737-abb7-32c034e1783c",
+  "record_id": "8e756e04-60d4-4eda-b926-6aad6f8673da",
+  "older_version": [
+    [
+      "913e9b7e-98ff-4737-abb7-32c034e1783c",
+      5
+    ]
+  ],
+  "older_values": {
+    "label": "selected merge",
+    "list": [
+      8,
+      3
+    ],
+    "map": [
+      [
+        "a",
+        8
+      ],
+      [
+        "b",
+        5
+      ],
+      [
+        "z",
+        3
+      ]
+    ]
+  },
+  "older_map_keys": [
+    "z",
+    "a",
+    "b"
+  ],
+  "views": {
+    "913e9b7e-98ff-4737-abb7-32c034e1783c": {
+      "version": [
+        [
+          "913e9b7e-98ff-4737-abb7-32c034e1783c",
+          6
+        ]
+      ],
+      "values": {
+        "label": "format two",
+        "list": [
+          8,
+          3
+        ],
+        "map": [
+          [
+            "a",
+            8
+          ],
+          [
+            "b",
+            5
+          ],
+          [
+            "z",
+            3
+          ]
+        ]
+      },
+      "map_keys": [
+        "z",
+        "b",
+        "a"
+      ]
+    },
+    "5f4395bf-e989-4d1a-ae94-f15834e0dd4e": {
+      "version": [
+        [
+          "5f4395bf-e989-4d1a-ae94-f15834e0dd4e",
+          1
+        ],
+        [
+          "913e9b7e-98ff-4737-abb7-32c034e1783c",
+          6
+        ]
+      ],
+      "values": {
+        "label": "format two",
+        "list": [
+          8,
+          3,
+          21
+        ],
+        "map": [
+          [
+            "a",
+            8
+          ],
+          [
+            "b",
+            5
+          ],
+          [
+            "c",
+            13
+          ],
+          [
+            "z",
+            3
+          ]
+        ]
+      },
+      "map_keys": [
+        "c",
+        "z",
+        "b",
+        "a"
+      ]
+    },
+    "c94ec5a4-3f09-4d53-abc3-90e3bdad2bac": {
+      "version": [
+        [
+          "c94ec5a4-3f09-4d53-abc3-90e3bdad2bac",
+          1
+        ],
+        [
+          "913e9b7e-98ff-4737-abb7-32c034e1783c",
+          4
+        ]
+      ],
+      "values": {
+        "label": "selected merge",
+        "list": [
+          8,
+          3
+        ],
+        "map": [
+          [
+            "a",
+            8
+          ],
+          [
+            "b",
+            5
+          ],
+          [
+            "z",
+            3
+          ]
+        ]
+      },
+      "map_keys": [
+        "z",
+        "a",
+        "b"
+      ]
+    }
+  },
+  "writer_workspace_commit": "21aff627fb295c161ce27e27f2847601cbf1c4d1",
+  "journal_files": {
+    ".gyldan/legacy.jrnl": "392d21653185d416721c67990be60854e6617c4631ef2aa2ccb7ba7eb20db2f4",
+    ".gyldan/legacy.u5f4395bfe9894d1aae94f15834e0dd4e.jrnl": "9ae3d10aab53871d78cc4721a53282434eebcf1b6aea6a197415c5ae7396a1de",
+    ".gyldan/legacy.uc94ec5a43f094d53abc390e3bdad2bac.jrnl": "d63266964ec36f8eb85452d9651803ed278035a0ef77ec10d3521f1fd65d535d"
+  }
+}

@@ -68,6 +68,9 @@ c::Value core_value(PyObject *object) {
     if (type == "string") {
         return c::Value::string(model_text(payload));
     }
+    if (type == "bytes" && PyBytes_Check(payload)) {
+        return c::Value::bytes(model_bytes(payload));
+    }
     if (type == "boolean") {
         if (!PyBool_Check(payload)) {
             throw c::ValueError(c::ValueFault::wrong_value_kind);
@@ -109,6 +112,10 @@ PyObject *core_value_payload(const c::Value &value) {
     }
     case c::ValueKind::text: {
         payload = PyOwner(model_text(value.as_string()));
+        break;
+    }
+    case c::ValueKind::bytes: {
+        payload = PyOwner(model_bytes(value.as_bytes()));
         break;
     }
     case c::ValueKind::integer: {
@@ -542,6 +549,10 @@ c::Condition core_condition(PyObject *object) {
     if (test_kind == "equals") {
         return c::Conditions::leaf(property, std::move(look),
                                    c::Conditions::equals(core_value(core_item(test, 1))));
+    }
+    if (test_kind == "substring") {
+        return c::Conditions::leaf(property, std::move(look),
+                                   c::Conditions::substring(core_value(core_item(test, 1))));
     }
     if (test_kind == "one_of") {
         PyOwner sequence(PySequence_Fast(core_item(test, 1), "one_of values must be a sequence"));

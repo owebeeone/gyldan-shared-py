@@ -1,5 +1,7 @@
 """Command-line access to native Shared databases. Results are JSON on stdout."""
 import argparse
+from base64 import b64decode, b64encode
+from binascii import Error as Base64Error
 from dataclasses import asdict
 from functools import partial
 import json
@@ -117,6 +119,27 @@ def _object(text=None, file=None):
     return value
 
 
+def _decode_bytes(value):
+    if not isinstance(value, dict) or value.keys() != {"$bytes"}:
+        return value
+    encoded = value["$bytes"]
+    if type(encoded) is not str or not encoded.isascii():
+        raise ValueError("$bytes must hold canonical padded base64")
+    try:
+        result = b64decode(encoded, validate=True)
+    except Base64Error as error:
+        raise ValueError("$bytes must hold canonical padded base64") from error
+    if b64encode(result).decode("ascii") != encoded:
+        raise ValueError("$bytes must hold canonical padded base64")
+    return result
+
+
+def _json_value(value):
+    if type(value) is bytes:
+        return {"$bytes": b64encode(value).decode("ascii")}
+    raise TypeError(f"{type(value).__name__} cannot be written as JSON")
+
+
 def execute(args):
     catalog = Catalog(args.catalog)
     if args.command == "databases":
@@ -140,9 +163,12 @@ def execute(args):
     # Validate caller JSON before opening native storage or starting an attempt.
     values = None
     if args.command in {"add", "set"}:
-        values = _object(args.values, args.file)
+        values = {name: _decode_bytes(value) for name, value in _object(args.values, args.file).items()}
     if args.command == "define":
         values = _object(args.properties, args.properties_file)
+        for specification in values.values():
+            if isinstance(specification, dict) and "default" in specification:
+                specification["default"] = _decode_bytes(specification["default"])
     key = json.loads(args.key) if args.command == "remove-property" and args.key is not None else None
     with catalog.open(name=args.database, read_only=not write, log_level=args.log_level,
                       max_decode_items=args.max_decode_items, **pending_limits) as database:
@@ -189,7 +215,7 @@ def main(argv=None):
     args = parser().parse_args(argv)
     try:
         output = execute(args)
-        print(json.dumps(output, ensure_ascii=True, allow_nan=False, indent=2))
+        print(json.dumps(output, ensure_ascii=True, allow_nan=False, indent=2, default=_json_value))
         return 0
     except (OSError, RuntimeError, ValueError, KeyError, TypeError, ImportError) as error:
         print(f"gyldan-shared: {error}", file=sys.stderr)
