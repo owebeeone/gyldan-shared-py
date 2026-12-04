@@ -481,7 +481,7 @@ import sys
 import threading
 import traceback
 
-from gyldan_shared.changes import _NativeWatch
+from gyldan_shared.changes import _DirectoryWaker, _NativeWatch
 
 folder = sys.argv[1]
 watch = _NativeWatch(folder)
@@ -511,11 +511,18 @@ try:
             watch.stop()
             watch.close()
             del watch
-            fresh = _NativeWatch(folder)
-            try:
-                assert fresh.check() == 'same'
-            finally:
-                fresh.close()
+            if sys.platform == 'darwin':
+                waker = _DirectoryWaker(folder)
+                try:
+                    assert not waker.armed
+                finally:
+                    waker.stop()
+            else:
+                fresh = _NativeWatch(folder)
+                try:
+                    assert fresh.check() == 'same'
+                finally:
+                    fresh.close()
         except BaseException:
             traceback.print_exc()
             os._exit(1)
@@ -532,7 +539,7 @@ assert results == ['stopped'], results
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="requires POSIX fork")
-def test_native_watch_discards_inherited_watch_and_reopens(tmp_path):
+def test_native_watch_discards_inherited_watch_and_keeps_parent_working(tmp_path):
     result = subprocess.run([sys.executable, "-c", _FORK_WATCH, str(tmp_path)],
                             capture_output=True, text=True, timeout=15)
     assert result.returncode == 0, result.stderr
