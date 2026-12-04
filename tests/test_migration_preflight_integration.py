@@ -129,6 +129,8 @@ def test_default_validator_policy_blocks_the_same_reopened_overlay_record(
 ):
     root, identity, _, _ = native_catalog
     catalog = Catalog(root)
+    authored = {"name": "tighten_estimate", "definition": TightenedTask}
+    strict = {**authored, "validator_policy": "require_repair"}
     with catalog.open(database_id=identity) as session:
         backend = session.get_handle("root")
         handle = ObjectHandle(backend)
@@ -136,6 +138,8 @@ def test_default_validator_policy_blocks_the_same_reopened_overlay_record(
             handle, OldTask, "MigrationTask", title="Estimate", estimate_hours=4
         )
         record_id = instance_id(record)
+        target = prepare_schema_change(handle, strict).proposal
+        typed = MigrationProposal(target.subject_concept, target.name, target.target_graph)
         intermediate = backend.create_handle(HandleEnum.OVERLAY)
         intermediate_id = intermediate.get_id()
         live = intermediate.create_handle(HandleEnum.OVERLAY)
@@ -145,48 +149,34 @@ def test_default_validator_policy_blocks_the_same_reopened_overlay_record(
             with objects.transaction():
                 objects.get(record_id).estimate_hours = -2
         parent_version = handle.get_version()
+        live_id = live.get_id()
         live_version = live.get_version()
+        frozen_id = frozen.get_id()
         frozen_version = frozen.get_version()
 
-    with catalog.open(database_id=identity, read_only=True) as session:
-        backend = session.get_handle("root")
-        handle = ObjectHandle(backend)
-        intermediate = next(
-            child for child in backend.iterator() if child.get_id() == intermediate_id
-        )
-        children = {child.get_id(): child for child in intermediate.iterator()}
-        live = children[live_version.layers[0].handle_uuid]
-        frozen = children[frozen_version.layers[0].handle_uuid]
-        proposal = {"name": "tighten_estimate", "definition": TightenedTask}
-        authored = prepare_schema_change(handle, proposal)
-        strict = prepare_schema_change(
-            handle, {**proposal, "validator_policy": "require_repair"}
-        )
-        target = strict.proposal
-        typed = backend.prepare_schema_change(
-            MigrationProposal(target.subject_concept, target.name, target.target_graph)
-        )
-        assert authored.proposal_digest == strict.proposal_digest == typed.proposal_digest
-
-        for prepared in (authored, strict, typed):
+    proposal_digests = set()
+    for proposal in (authored, strict, typed):
+        with catalog.open(database_id=identity, read_only=True) as session:
+            backend = session.get_handle("root")
             rows = []
 
             def collect(row):
-                assert not any(
-                    child.in_transaction() for child in (backend, intermediate, live, frozen)
-                )
+                assert not backend.in_transaction()
                 rows.append(row)
                 return True
 
-            if prepared is typed:
+            if proposal is typed:
+                prepared = backend.prepare_schema_change(proposal)
                 report = backend.check_migrations(prepared, collect)
             else:
+                prepared = prepare_schema_change(ObjectHandle(backend), proposal)
                 report = check_migrations(prepared, report=collect)
                 assert report.token is None
+            proposal_digests.add(prepared.proposal_digest)
             assert report.complete and not report.eligible and report.blocking_count == 1
             (blocked,) = (row for row in rows if row.blocks_publication)
             assert (blocked.handle, blocked.version, blocked.record, blocked.property) == (
-                live.get_id(),
+                live_id,
                 live_version,
                 record_id,
                 "estimate_hours",
@@ -194,6 +184,16 @@ def test_default_validator_policy_blocks_the_same_reopened_overlay_record(
             assert blocked.outcome is MigrationOutcome.REPAIR_REQUIRED
             assert blocked.reason == "validator_failed"
 
+    assert len(proposal_digests) == 1
+    with catalog.open(database_id=identity, read_only=True) as session:
+        backend = session.get_handle("root")
+        handle = ObjectHandle(backend)
+        intermediate = next(
+            child for child in backend.iterator() if child.get_id() == intermediate_id
+        )
+        children = {child.get_id(): child for child in intermediate.iterator()}
+        live, frozen = children[live_id], children[frozen_id]
+        assert not any(child.in_transaction() for child in (backend, intermediate, live, frozen))
         assert handle.get_version() == parent_version
         assert live.get_version() == live_version
         assert frozen.get_version() == frozen_version
