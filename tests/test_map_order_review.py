@@ -5,13 +5,14 @@ import pytest
 from gyldan import ObjectHandle, QueryKey, instance_id
 from gyldan.migrations import PythonMigrationRunner, configure_runner, install
 from gyldan_core import (
-    HandleEnum, NotAcceptable, PropertyKey, PropertyType as T, PropertyValue as V,
+    HandleEnum, NotAcceptable, NotThere, PropertyKey, PropertyType as T, PropertyValue as V,
     SchemaChanged, Version, WriterBusy,
 )
 from gyldan_shared import Catalog
 
 from test_map_order_integration import (
-    _assert_rebuilt, _displace, _entries, _field, _map_field, _property, _stage,
+    _assert_rebuilt, _displace, _entries, _field, _legacy_map_edit,
+    _legacy_map_shape, _map_field, _property, _stage,
 )
 
 
@@ -77,7 +78,7 @@ def test_inherited_schema_link_move_keeps_dependent_map_placement(native_catalog
             over = publisher.create_handle(HandleEnum.OVERLAY)
             chain_id = over.get_id()
         if activation == "overlay" or late:
-            _change_shape(over, "ContinuedBinding", "map")
+            _legacy_map_shape(path, identity, over, "ContinuedBinding", "map")
         expected = (("z", 8), ("a", 0)) if activation == "none" else ((0, 0), (3, 3), (8, 8))
         if empty:
             expected = ()
@@ -119,10 +120,11 @@ def test_inherited_schema_link_move_keeps_dependent_map_placement(native_catalog
         elif activation != "none":
             publishing_objects = ObjectHandle(publisher)
             with publishing_objects.transaction():
-                if copy_on_rebind:
-                    _put_number(publisher, record, 1, 11)
-                changed = publishing_objects.get_concept("ContinuedBinding")
-                changed.properties["numbers"] = _property(publishing_objects, "numbers", "bigint", shape="map")
+                replacement = _property(publishing_objects, "numbers", "bigint", shape="map")
+            changed = publishing_objects.get_concept("ContinuedBinding")
+            edits = [("number", record, 1, 11)] if copy_on_rebind else []
+            edits.append(("bind", instance_id(changed), "numbers", instance_id(replacement)))
+            _legacy_map_edit(path, identity, publisher, *edits)
             if copy_on_rebind:
                 expected = tuple((key, 11 if key == 1 else value) for key, value in expected)
             assert _entries(over, record) == expected
@@ -177,6 +179,7 @@ def test_schema_link_move_respects_an_explicitly_older_ancestor(native_catalog):
         earlier = root.get_version()
         overlay = root.create_handle(HandleEnum.OVERLAY)
         overlay_id = overlay.get_id()
+        born = overlay.get_version()
         with objects.transaction():
             del objects.get_concept("OlderAncestor").properties["numbers"]
         with objects.transaction():
@@ -185,13 +188,16 @@ def test_schema_link_move_respects_an_explicitly_older_ancestor(native_catalog):
         with context.transaction():
             links = context.get_concept("OlderAncestor").properties
             links["numbers"] = links.pop("numbers")
-        selected = Version((overlay.get_version().layers[0], *earlier.layers))
+        selected = Version.compose(overlay.get_version().layers[0], [(HandleEnum.OVERLAY, earlier)])
 
     def verify(database):
         root = database.get_handle("main")
         overlay = next(child for child in root.iterator() if child.get_id() == overlay_id)
         assert _entries(overlay, record) == (("a", 0), ("z", 8))
-        assert _entries(overlay.at(selected), record) == (("z", 8), ("a", 0))
+        assert _entries(overlay.at(born), record) == (("z", 8), ("a", 0))
+        # This local publication observed the later ancestor during its commit.
+        with pytest.raises(NotThere, match="version"):
+            overlay.at(selected)
 
     with catalog.open(database_id=identity, read_only=True) as database:
         verify(database)
@@ -246,7 +252,7 @@ def test_map_update_retains_position_of_a_late_inherited_list_entry(native_catal
             record = instance_id(objects.create("LateListEntry", numbers=[0]))
         overlay = root.create_handle(HandleEnum.OVERLAY)
         overlay_id = overlay.get_id()
-        _change_shape(overlay, "LateListEntry", "map")
+        _legacy_map_shape(path, identity, overlay, "LateListEntry", "map")
         root.start_transaction()
         _put_number(root, record, 1, 1)
         root.commit()
@@ -312,6 +318,9 @@ def test_empty_map_activation_excludes_a_concurrent_overlay_list_writer(native_c
         overlay = root.create_handle(HandleEnum.OVERLAY)
         overlay_id = overlay.get_id()
         cow = root.create_handle(HandleEnum.COW)
+        if detached:
+            with objects.transaction():
+                del objects.get_concept("EmptyBeforeActivation").properties["numbers"]
         overlay.start_transaction()
         if detached:
             overlay.get_concept("EmptyBeforeActivation").set_keyed_property(
@@ -373,12 +382,12 @@ def test_map_activation_reserves_also_a_shadowed_publishing_write(native_catalog
         overlay = root.create_handle(HandleEnum.OVERLAY)
         overlay_id = overlay.get_id()
         over = ObjectHandle(overlay)
-        with over.transaction():
-            over.get_concept("ShadowedList").properties["numbers"] = (
-                over.get_concept("AlternativeList").properties["numbers"]
-            )
-            _put_number(overlay, record, 0, 10)
-            _put_number(overlay, record, 1, 11)
+        _legacy_map_edit(
+            path, identity, overlay,
+            ("bind", instance_id(over.get_concept("ShadowedList")), "numbers",
+             instance_id(over.get_concept("AlternativeList").properties["numbers"])),
+            ("number", record, 0, 10), ("number", record, 1, 11),
+        )
         # Advance the publisher's high-water beyond both overlay allocations.
         for key in (20, 21, 22):
             root.start_transaction()
@@ -388,9 +397,10 @@ def test_map_activation_reserves_also_a_shadowed_publishing_write(native_catalog
             root.get_instance(record).remove_keyed_property("numbers", key)
             root.commit()
         prior = overlay.at(overlay.get_version())
-        with objects.transaction():
-            _put_number(root, record, 1, 100)
-            objects.get_concept("AlternativeList").properties["numbers"].shape = "map"
+        _legacy_map_edit(
+            path, identity, root, ("number", record, 1, 100),
+            ("shape", instance_id(objects.get_concept("AlternativeList").properties["numbers"]), "", "map"),
+        )
         assert list(objects.get(record).numbers) == [100]
         assert list(ObjectHandle(prior).get(record).numbers) == [10, 11]
         assert _entries(overlay, record) == ((0, 10), (1, 11))

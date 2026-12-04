@@ -10,8 +10,9 @@ import subprocess
 
 import pytest
 
-from gyldan import ObjectHandle
-from gyldan_core import DatabaseRefused, PropertyType, PropertyValue, TransactionStatus
+from gyldan import ObjectHandle, instance_id, query
+from gyldan_core import (DatabaseRefused, HandleEnum, NotAllowed, NotAcceptable, PropertyKey,
+                         SchemaChanged, TransactionStatus, Version)
 from gyldan_shared import Catalog, TreeLayout, journal_upgrade
 from gyldan_shared.cli import main as shared_main
 from gyldan_shared.journal_upgrade import main
@@ -52,9 +53,10 @@ def legacy_catalog(tmp_path):
     return _closed_catalog(tmp_path, "journal-v1")
 
 
-def _catalog_bytes(source):
+def _catalog_bytes(source, *, include_coordination=True):
     return {path.name: sha256(path.read_bytes()).hexdigest()
-            for path in (source / ".gyldan").iterdir() if path.is_file()}
+            for path in (source / ".gyldan").iterdir()
+            if path.is_file() and (include_coordination or path.suffix != ".lock")}
 
 
 def _source_entries(source):
@@ -115,7 +117,7 @@ def test_upgrade_preserves_recorded_map_placements_from_format_2(tmp_path, rebui
     files = destination / ".gyldan"
     try:
         assert main(arguments) == 0
-        assert {_record_encoding(path.read_bytes()) for path in files.glob("*.jrnl")} == {3}
+        assert {_record_encoding(path.read_bytes()) for path in files.glob("*.jrnl")} == {4}
         assert _catalog_bytes(source) == hashes
         with Catalog(destination).open(name="legacy", read_only=rebuild) as database:
             root = _check_history(database, expected)
@@ -148,7 +150,7 @@ def test_upgrade_and_recover_a_real_legacy_catalog(tmp_path, legacy_catalog):
         Path(path).name for path in expected["journal_files"]
     }
     assert {_record_encoding(path.read_bytes())
-            for path in (destination / ".gyldan").glob("*.jrnl")} == {3}
+            for path in (destination / ".gyldan").glob("*.jrnl")} == {4}
     assert not list((destination / ".gyldan").glob("*.root.gyldan"))
     assert _catalog_bytes(source) == hashes
 
@@ -364,18 +366,18 @@ def test_upgrade_refuses_v3_bytes_in_v2_journal(tmp_path, capfd):
     source = tmp_path / "source"
     files = source / ".gyldan"
     destination = tmp_path / "destination"
+    files.mkdir(parents=True)
     try:
-        with Catalog(source).create("bytes") as database:
-            root = database.get_handle("main")
-            with root.transaction():
-                root.set_store_property("payload", PropertyValue(b"\x00\xff", PropertyType.BYTES))
-
-        journal = files / "bytes.jrnl"
+        # Use a real records-3 writer. A records-4 Begin already has a
+        # different wire layout before the bytes-valued SetStore.
+        journal = files / "legacy.jrnl"
+        fixture = Path(__file__).parent / "fixtures" / "journal-v3"
+        shutil.copyfile(fixture / journal.name, journal)
         data = bytearray(journal.read_bytes())
         assert _record_encoding(data) == 3
         _set_record_encoding(data, 2)
         journal.write_bytes(data)
-        assert main([str(source), str(destination)]) == 1
+        assert main([str(source), str(destination), "--offline-copy"]) == 1
         assert "byte string value in older journal format" in capfd.readouterr().err
         assert not destination.exists()
     finally:
@@ -530,7 +532,7 @@ def test_upgrade_preserves_lifecycle_and_empty_databases(tmp_path, legacy_lifecy
         # A header-only journal has identical framing in both encodings.
         orphan = expected["orphan_journal"]
         prepared = bytearray((source / ".gyldan" / orphan).read_bytes())
-        _set_record_encoding(prepared, 3)
+        _set_record_encoding(prepared, 4)
         (first / ".gyldan" / orphan).write_bytes(prepared)
         ready = _catalog_bytes(first)
         assert main([str(first), str(second), "--offline-copy", *recovery]) == 0
@@ -634,3 +636,143 @@ def test_upgrade_requires_offline_opt_in_and_still_checks_existing_locks(
             assert "Source catalog is in use" in capfd.readouterr().err
             assert not destination.exists()
         assert _source_entries(live) == original
+
+
+def _legacy_coordinates(token):
+    return [[layer.handle_uuid, str(layer.change_number)] for layer in Version.from_text(token).layers]
+
+
+def _compare_evidence(actual, expected):
+    unpacked = [{**row, "version": _legacy_coordinates(row["version"])} for row in actual]
+    def ordered(rows):
+        return sorted(json.dumps(row, sort_keys=True) for row in rows)
+    assert ordered(unpacked) == ordered(expected)
+
+
+def test_records_3_captures_merges_and_migrations(tmp_path, capfd):
+    source, expected = _closed_catalog(tmp_path, "journal-v3")
+    original = _source_entries(source)
+    for path, digest in expected["journal_files"].items():
+        data = (source / path).read_bytes()
+        assert sha256(data).hexdigest() == digest and _record_encoding(data) == 3
+    for read_only in (False, True):
+        with pytest.raises(DatabaseRefused, match="Run gyldan-journal-upgrade") as refusal:
+            Catalog(source).open(name="legacy", read_only=read_only)
+        assert refusal.value.reason == "journal_upgrade_required"
+    assert _source_entries(source) == original
+
+    destination = tmp_path / "converted"
+    assert main([str(source), str(destination), "--offline-copy"]) == 0
+    assert "Converted merges supply no source ordering evidence" in capfd.readouterr().out
+    assert _source_entries(source) == original
+    storage = destination / ".gyldan"
+    assert not list(storage.glob("*.gyldan"))
+    assert {_record_encoding(path.read_bytes()) for path in storage.glob("*.jrnl")} == {4}
+    catalog = Catalog(destination)
+    try:
+        with catalog.open(name="legacy") as database:
+            root = database.get_handle("root")
+            handles = {handle.get_id(): handle for handle in root.iterator()}
+            branch, leaf = (handles[expected[key]] for key in ("branch", "leaf"))
+            fixed = leaf.at(expected["layers"][0][1])
+            assert _version(fixed) == expected["layers"]
+            record = expected["record"]
+            objects = ObjectHandle(fixed)
+            assert objects.get(record).x == expected["x"]
+            assert [[key.value, value] for key, value in objects.get(record).scores.items()] == expected["scores"]
+            selection = query(objects.get_class("Sample"))
+            assert [instance_id(obj) for obj in selection.where(selection.x == 1)] == expected["query"]
+            assert [list(row) for row in fixed._core("changes_touching", [(record, "x", None)])] == expected["changes_touching_x"]
+            assert root.get_store_property("bytes").value == bytes([0, 255])
+
+            with branch.transaction():
+                branch.set(record, "z", 2)
+            branch.merge_to_parent({PropertyKey(record, "z", None)}, parent=root)
+            with root.transaction():
+                root.set(record, "x", 4)
+            assert ObjectHandle(leaf).get(record).x == 4
+            assert objects.get(record).x == expected["x"]
+
+        migration = expected["migration"]
+        with catalog.open(name="migrations") as database:
+            root = database.get_handle("root")
+            transition = root.get_instance(migration["head"])
+            assert transition.get_property("assessment_digest").value == migration["assessment_digest"]
+            schema = root.get_instance(migration["target"])
+            assert schema.get_property("format").value == "gyldan.migration_schema.v2"
+            assert _legacy_coordinates(schema.get_property("view").value) == migration["target_view"]
+            for identity, digests in migration["bindings"].items():
+                binding = root.get_instance(identity)
+                assert binding.get_property("format").value == "gyldan.migration_binding.v2"
+                assert _legacy_coordinates(binding.get_property("source_version").value) == digests["source_version"]
+                for name in ("topology_digest", "scan_digest"):
+                    assert binding.get_property(name).value == digests[name]
+            receipt = root.get_instance(migration["receipt"])
+            assert receipt.get_property("format").value == "gyldan.migration_applied.v2"
+            assert _legacy_coordinates(receipt.get_property("source_version").value) == migration["receipt_source"]
+            for name, old in migration["evidence"].items():
+                _compare_evidence(json.loads(receipt.get_property(name).value), old)
+            assert root.reading(migration["record"], "whole_minutes").value.value == 2
+
+        retained = expected["retention"]
+        with catalog.open(name="retention") as database:
+            root = database.get_handle("root")
+            child = next(handle for handle in root.iterator() if handle.get_id() == retained["owner"])
+            receipt = child.get_instance(retained["receipt"])
+            _compare_evidence(json.loads(receipt.get_property("retained").value), retained["rows"])
+            assert child.reading(retained["record"], "estimate_hours").value.value == -2
+
+        with catalog.open(name="conflict") as database:
+            conflict = expected["conflict"]
+            root = database.get_handle("root")
+            overlay = next(handle for handle in root.iterator() if handle.get_id() == conflict["overlay"])
+            report = root.audit_structure()
+            assert report["complete"] and report["captures"]
+            assert any(row["receiver"] == overlay.get_id() and row["property"] == "sample"
+                       for row in report["conflicts"])
+            # A refused birth may prepare an empty writer-lock file. Windows
+            # also denies reads while that coordination file is locked.
+            # Compare every durable file; source checks still include all entries.
+            before = _catalog_bytes(destination, include_coordination=False)
+            with pytest.raises((NotAcceptable, NotAllowed, SchemaChanged), match="migration_conflict"):
+                overlay.create_handle(links=[(overlay, HandleEnum.OVERLAY)])
+            after = _catalog_bytes(destination, include_coordination=False)
+            assert {name: value for name, value in before.items() if name.endswith(".jrnl")} == {
+                name: value for name, value in after.items() if name.endswith(".jrnl")}
+            cow = overlay.create_handle(links=[(overlay, HandleEnum.COW)])
+            assert cow.get_parent_ids() == (overlay.get_id(),)
+        command = ["--catalog", str(destination), "--database", "conflict", "--handle", "root",
+                   "audit-structure"]
+        assert shared_main(command) == 0
+        audited = json.loads(capfd.readouterr().out)
+        assert audited["complete"] and audited["conflicts"]
+        missing = "ca0ba147-3e3e-4050-b74b-560f22261d41"
+        assert shared_main([*command, "--scope", missing]) == 0
+        scoped = json.loads(capfd.readouterr().out)
+        assert not scoped["complete"] and missing in scoped["missing"]
+    finally:
+        for path in storage.glob("*.w*.gyldan"):
+            path.chmod(S_IWRITE)
+    assert _source_entries(source) == original
+
+
+def test_converted_merge_requires_its_source_revision(tmp_path):
+    source, expected = _closed_catalog(tmp_path, "journal-v3")
+    destination = tmp_path / "missing-revision"
+    assert main([str(source), str(destination), "--database", "legacy"]) == 0
+    storage = destination / ".gyldan"
+    # The owner still adopted B. Keep its valid header, remove all B
+    # publications, and omit the leaf whose adoption lived in B's journal.
+    branch = storage / f"legacy.u{expected['branch'].replace('-', '')}.jrnl"
+    leaf = storage / f"legacy.u{expected['leaf'].replace('-', '')}.jrnl"
+    fixture = Path(__file__).parent / "fixtures" / "journal-v3" / "branch-before-source-revision.bin"
+    initial = bytearray(fixture.read_bytes())
+    assert sha256(initial).hexdigest() == expected["empty_branch_digest"]
+    _set_record_encoding(initial, 4)
+    header_size = int.from_bytes(initial[24:28], "big") + 64
+    assert initial[:header_size] == branch.read_bytes()[:header_size]
+    branch.write_bytes(initial)
+    leaf.unlink()
+    with pytest.raises((DatabaseRefused, RuntimeError)):
+        with Catalog(destination).open(name="legacy") as database:
+            database.get_handle("root")

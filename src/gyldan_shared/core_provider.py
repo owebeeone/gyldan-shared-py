@@ -50,12 +50,12 @@ def _key(key):
 def _version(value):
     if isinstance(value, Version):
         return value
-    return Version(tuple(LayerChange(identity, number) for identity, number in value))
+    return Version.from_bytes(value)
 
 
 def _version_input(value):
     if isinstance(value, Version):
-        return [(layer.handle_uuid, layer.change_number) for layer in value.layers]
+        return value.to_bytes()
     if type(value) is int:
         return value
     raise NotAcceptable("invalid_version")
@@ -113,7 +113,7 @@ _SCALAR_TYPES = {"bigint", "boolean", "bytes", "number", "string"}
 
 def _reusable_schema(descriptors, version):
     """Admission for private core_descriptors/core_version output, including future wire fields."""
-    if len(descriptors) != 1 or not 1 <= len(version) <= 8:
+    if len(descriptors) != 1 or type(version) is not bytes or not version:
         return False
     concept = descriptors[0]
     if (concept.keys() != _CONCEPT_KEYS or concept["parents"] or concept["python_name"] is not None
@@ -124,7 +124,7 @@ def _reusable_schema(descriptors, version):
                 or len(prop["name"]) > 256 or type(prop["required"]) is not bool
                 or any(prop[key] is not None for key in _OPTIONAL_PROPERTY_KEYS)):
             return False
-    return all(type(change) is int for _, change in version)
+    return True
 
 
 def _query_view(value):
@@ -291,7 +291,10 @@ class CoreHandle(NativeHandle, Handle):
             entry = self._schema_entry
             if entry is not None and version == entry[0] and descriptors == entry[1]:
                 return entry[2]
-            graph = _descriptors(descriptors, version)
+            selected = _version(version)
+            graph = _descriptors(descriptors, selected)
+            if len(selected.layers) > 8:
+                return graph
             # The native call gave us fresh private comparison inputs. Only the
             # converted read-only graph escapes. Publish a complete entry at once.
             self._schema_entry = version, descriptors, graph
@@ -650,20 +653,65 @@ class CoreHandle(NativeHandle, Handle):
         visit(self)
         return iter(result)
 
-    def create_handle(self, mode, *, parents=(), bplus_node_size=14, radix_node_size=32):
+    def create_handle(self, mode=None, *, links=None, parents=(), bplus_node_size=14, radix_node_size=32):
         reject_migration_reentry()
         _validate_tree_layout(bplus_node_size, radix_node_size)
-        if not isinstance(mode, HandleEnum):
-            raise NotAcceptable("invalid_mode")
-        if not isinstance(parents, (tuple, list)) or any(not isinstance(p, CoreHandle) for p in parents):
+        if links is None:
+            if not isinstance(mode, HandleEnum):
+                raise NotAcceptable("invalid_mode")
+            if not isinstance(parents, (tuple, list)):
+                raise NotAcceptable("invalid_parents")
+            links = [(parent, mode) for parent in (self, *parents)]
+        elif mode is not None or parents:
             raise NotAcceptable("invalid_parents")
-        for parent in parents:
-            if parent.database_identity() is not self.database_identity():
-                raise NotAcceptable("foreign_parent")
-        return self._wrap(self._core(
-            "create_handle", mode.value, [p._capsule for p in parents],
-            bplus_node_size, radix_node_size,
-        ))
+        if not isinstance(links, (tuple, list)) or not links:
+            raise NotAcceptable("invalid_parents")
+        requested = []
+        ids = set()
+        for link in links:
+            if not isinstance(link, (tuple, list)) or len(link) != 2:
+                raise NotAcceptable("invalid_parents")
+            parent, link_mode = link
+            if not isinstance(parent, CoreHandle):
+                raise NotAcceptable("invalid_parents")
+            if not isinstance(link_mode, HandleEnum):
+                raise NotAcceptable("invalid_mode")
+            capsule = self._parent(parent)
+            identity = parent.get_id()
+            if not requested and identity != self.get_id():
+                raise NotAcceptable("invalid_parent_owner")
+            if identity in ids:
+                raise NotAcceptable("duplicate_parent")
+            if parent.is_fixed():
+                raise NotAllowed("fixed")
+            ids.add(identity)
+            requested.append((capsule, link_mode.value))
+        return self._wrap(self._core("create_handle", requested, bplus_node_size, radix_node_size))
+
+    def audit_structure(self, scope=()):
+        """Check structural bindings across the selected committed receivers."""
+        if not isinstance(scope, (tuple, list)):
+            raise NotAcceptable("invalid_audit_scope")
+        return self._core("audit_structure", tuple(_uuid(handle) for handle in scope))
+
+    def branches(self):
+        return self.get_version().branches()
+
+    def ancestor(self, id=None, *, path=None):
+        if (id is None) == (path is None):
+            raise NotAcceptable("invalid_branch_selector")
+        if path is not None:
+            if not isinstance(path, (tuple, list)):
+                raise NotAcceptable("invalid_branch_selector")
+            return self._wrap(self._core("ancestor", tuple(_uuid(value) for value in path)))
+        source = self if self.is_fixed() else self.snapshot()
+        selected = _uuid(id)
+        try:
+            return self._wrap(source._core("ancestor", selected))
+        except NotThere as error:
+            if error.reason == "ambiguous_branch":
+                source.get_version().ancestor(selected)  # Supplies the candidate paths and changes.
+            raise
 
     def _parent(self, parent):
         if parent is None:
@@ -683,36 +731,37 @@ class CoreHandle(NativeHandle, Handle):
             selection = [_property_key(key) for key in keys]
         else:
             raise NotAcceptable("invalid_selection")
-        return self._core("merge_to_parent", selection, self._parent(parent))
+        destination = self._parent(parent)
+        parents = self.get_parent_ids()
+        if parent is None and len(parents) > 1:
+            raise NotAcceptable("merge_parent_required")
+        if parent is not None and parent.get_id() not in parents:
+            raise NotAcceptable("not_direct_parent")
+        return self._core("merge_to_parent", selection, destination)
 
-    def history(self, instance_id, *, layer_uuid=None):
-        return tuple(_change(row[0]) for row in self._history(instance_id, layer_uuid))
+    def history(self, instance_id, *, layer_uuid=None, path=None):
+        return tuple(_change(row[0]) for row in self._history(instance_id, layer_uuid, path))
 
-    def _layer_call(self, operation, *arguments, layer_uuid=None):
-        selected = None if layer_uuid is None else _uuid(layer_uuid)
-        try:
-            return self._core(operation, *arguments, selected)
-        except NotThere as error:
-            if selected is not None and error.reason == "unknown_change":
-                raise NotThere("layer") from error
-            raise
+    def _layer_call(self, operation, *arguments, layer_uuid=None, path=None):
+        if layer_uuid is None and path is None:
+            return self._core(operation, *arguments, None)
+        source = self.ancestor(layer_uuid, path=path)
+        return source._core(operation, *arguments, None)
 
-    def _history(self, instance_id, layer_uuid=None):
-        rows = self._layer_call("history", _uuid(instance_id), layer_uuid=layer_uuid)
-        return sorted(rows, key=lambda row: row[0][1])
+    def _history(self, instance_id, layer_uuid=None, path=None):
+        return self._layer_call("history", _uuid(instance_id), layer_uuid=layer_uuid, path=path)
 
-    def last_change_number(self, instance_id, *, layer_uuid=None):
-        rows = self.history(instance_id, layer_uuid=layer_uuid)
+    def last_change_number(self, instance_id, *, layer_uuid=None, path=None):
+        rows = self.history(instance_id, layer_uuid=layer_uuid, path=path)
         if rows:
             return rows[-1]
-        # Native history has already checked visibility in the selected layer.
-        # Root schema records are published without bootstrap history entries.
         if instance_id in (ROOT_CONCEPT_ID, ROOT_PROPERTY_CONCEPT_ID):
-            return LayerChange(self.get_id() if layer_uuid is None else layer_uuid, 0)
+            source = self if layer_uuid is None and path is None else self.ancestor(layer_uuid, path=path)
+            return LayerChange(source.get_id(), 0)
         raise NotThere("change")
 
-    def previous(self, instance_id, *, layer_uuid=None):
-        rows = self._history(instance_id, layer_uuid)
+    def previous(self, instance_id, *, layer_uuid=None, path=None):
+        rows = self._history(instance_id, layer_uuid, path)
         if len(rows) < 2:
             return None
         return self._history_instance(instance_id, rows[-2])
@@ -736,16 +785,16 @@ class CoreHandle(NativeHandle, Handle):
         rows = self._core("created_instances", (change.handle_uuid, change.change_number))
         return tuple(sorted(rows))
 
-    def last_property_change(self, property, *, layer_uuid=None):
-        row = self._layer_call("last_property_change", _property_key(property), layer_uuid=layer_uuid)
+    def last_property_change(self, property, *, layer_uuid=None, path=None):
+        row = self._layer_call("last_property_change", _property_key(property), layer_uuid=layer_uuid, path=path)
         return _change(row)
 
-    def iterator_for(self, properties, *, layer_uuid=None):
+    def iterator_for(self, properties, *, layer_uuid=None, path=None):
         if not isinstance(properties, (set, frozenset)):
             raise NotAcceptable("invalid_selection")
         return iter(tuple(self._wrap(capsule) for capsule in self._layer_call(
             "iterator_for", [_property_key(prop) for prop in properties],
-            layer_uuid=layer_uuid,
+            layer_uuid=layer_uuid, path=path,
         )))
 
 

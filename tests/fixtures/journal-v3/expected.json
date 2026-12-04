@@ -1,0 +1,451 @@
+{
+  "database_id": "6f4c3145-d557-4f62-8c6e-2ec373fbad6b",
+  "root": "6f4c3145-d557-4f62-8c6e-2ec373fbad6b",
+  "branch": "d482a4f6-6cdd-447c-81ce-598c6f603aa3",
+  "leaf": "780a14c7-e2a2-444d-9e4f-3e88626dd036",
+  "record": "67e06e98-7225-4a91-8a39-ef26abcdc4b0",
+  "layers": [
+    [
+      "780a14c7-e2a2-444d-9e4f-3e88626dd036",
+      1
+    ],
+    [
+      "d482a4f6-6cdd-447c-81ce-598c6f603aa3",
+      1
+    ],
+    [
+      "6f4c3145-d557-4f62-8c6e-2ec373fbad6b",
+      4
+    ]
+  ],
+  "x": 1,
+  "scores": [
+    [
+      "initial",
+      0
+    ],
+    [
+      "branch",
+      1
+    ]
+  ],
+  "query": [
+    "67e06e98-7225-4a91-8a39-ef26abcdc4b0"
+  ],
+  "migration": {
+    "head": "f9880233-9991-43d3-a65d-278a5a21151d",
+    "receipt": "5a0c6015-03a7-4b07-b559-df5b841f6b68",
+    "record": "9c11e1a8-4661-4df3-9662-1c0f340dcca8",
+    "target": "d17cc0c8-d9b0-4eab-9112-93b27a4ee01c",
+    "assessment_digest": "18261b9143aed310eca132b42c38f93cb2d343aa093423e45f7917ff51eb73af",
+    "bindings": {
+      "01a12932-9a4f-4419-96c6-51f1e59d659d": {
+        "topology_digest": "3a01fd4037e5f90c60d542a49190813680e6612529870bf257a354b2f4772348",
+        "scan_digest": "681e731457fe075c534f86675cc845af9ff9dae06bed790932b398eb7e53cba9",
+        "source_version": [
+          [
+            "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+            "3"
+          ]
+        ]
+      }
+    },
+    "target_view": [
+      [
+        "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+        "4"
+      ]
+    ],
+    "receipt_source": [
+      [
+        "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+        "3"
+      ]
+    ],
+    "evidence": {
+      "read_set": [
+        {
+          "definition": "168c1843-94a2-40f7-8c50-2d4c97c14889",
+          "digest": "3df2c7d4ae9e60b5963794f34597fa7f15ee3ccbaaa14a220babfb4ba99af28c",
+          "handle": "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+          "key": [
+            "none"
+          ],
+          "kind": "keys",
+          "property": "title",
+          "record": "9c11e1a8-4661-4df3-9662-1c0f340dcca8",
+          "side": "source",
+          "step": "f9880233-9991-43d3-a65d-278a5a21151d",
+          "version": [
+            [
+              "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+              "4"
+            ]
+          ]
+        },
+        {
+          "definition": "168c1843-94a2-40f7-8c50-2d4c97c14889",
+          "digest": "3df2c7d4ae9e60b5963794f34597fa7f15ee3ccbaaa14a220babfb4ba99af28c",
+          "handle": "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+          "key": [
+            "none"
+          ],
+          "kind": "keys",
+          "property": "title",
+          "record": "9c11e1a8-4661-4df3-9662-1c0f340dcca8",
+          "side": "target",
+          "step": "f9880233-9991-43d3-a65d-278a5a21151d",
+          "version": [
+            [
+              "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+              "4"
+            ]
+          ]
+        },
+        {
+          "definition": "168c1843-94a2-40f7-8c50-2d4c97c14889",
+          "digest": "b1fadb2290726af323fe59529dba2ef92466f8bad6eb7e138c0fd2d6b58b95c3",
+          "handle": "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+          "key": [
+            "none"
+          ],
+          "kind": "slot",
+          "property": "title",
+          "record": "9c11e1a8-4661-4df3-9662-1c0f340dcca8",
+          "side": "source",
+          "step": "f9880233-9991-43d3-a65d-278a5a21151d",
+          "version": [
+            [
+              "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+              "4"
+            ]
+          ]
+        },
+        {
+          "definition": "168c1843-94a2-40f7-8c50-2d4c97c14889",
+          "digest": "b1fadb2290726af323fe59529dba2ef92466f8bad6eb7e138c0fd2d6b58b95c3",
+          "handle": "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+          "key": [
+            "none"
+          ],
+          "kind": "slot",
+          "property": "title",
+          "record": "9c11e1a8-4661-4df3-9662-1c0f340dcca8",
+          "side": "target",
+          "step": "f9880233-9991-43d3-a65d-278a5a21151d",
+          "version": [
+            [
+              "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+              "4"
+            ]
+          ]
+        },
+        {
+          "definition": "1b98b547-704b-41eb-bb39-f7aef4a0b40a",
+          "digest": "8cf4f3a890e7131d28b0d34f0a7e7fefa71710a6e6c01a708b40348d7eca2121",
+          "handle": "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+          "key": [
+            "none"
+          ],
+          "kind": "keys",
+          "property": "whole_minutes",
+          "record": "9c11e1a8-4661-4df3-9662-1c0f340dcca8",
+          "side": "target",
+          "step": "f9880233-9991-43d3-a65d-278a5a21151d",
+          "version": [
+            [
+              "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+              "4"
+            ]
+          ]
+        },
+        {
+          "definition": "1b98b547-704b-41eb-bb39-f7aef4a0b40a",
+          "digest": "ab9951bcfe328576069efeb015ef0f13c515258cd267f35012073211dfe9b5ed",
+          "handle": "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+          "key": [
+            "none"
+          ],
+          "kind": "slot",
+          "property": "whole_minutes",
+          "record": "9c11e1a8-4661-4df3-9662-1c0f340dcca8",
+          "side": "target",
+          "step": "f9880233-9991-43d3-a65d-278a5a21151d",
+          "version": [
+            [
+              "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+              "4"
+            ]
+          ]
+        },
+        {
+          "definition": "741d3e8e-8e83-4aa0-907f-86d68ce85e9e",
+          "digest": "9daa0f2d4551087a205db837a9cb1039c171d8b6de1f2df7076a6dda5f2d8738",
+          "handle": "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+          "key": [
+            "none"
+          ],
+          "kind": "keys",
+          "property": "remaining_seconds",
+          "record": "9c11e1a8-4661-4df3-9662-1c0f340dcca8",
+          "side": "target",
+          "step": "f9880233-9991-43d3-a65d-278a5a21151d",
+          "version": [
+            [
+              "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+              "4"
+            ]
+          ]
+        },
+        {
+          "definition": "741d3e8e-8e83-4aa0-907f-86d68ce85e9e",
+          "digest": "acc7b1f394ce57f2ead7dcb602162dbd72df66dec063e943d7d525026de9acff",
+          "handle": "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+          "key": [
+            "none"
+          ],
+          "kind": "slot",
+          "property": "remaining_seconds",
+          "record": "9c11e1a8-4661-4df3-9662-1c0f340dcca8",
+          "side": "target",
+          "step": "f9880233-9991-43d3-a65d-278a5a21151d",
+          "version": [
+            [
+              "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+              "4"
+            ]
+          ]
+        },
+        {
+          "definition": "eeca7391-c43e-42df-b227-786de9be5872",
+          "digest": "0d3e60b9f9febd6f98a4a6a22ddd278ba88c2901060abb5233a8c59cf8c2fa30",
+          "handle": "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+          "key": [
+            "none"
+          ],
+          "kind": "slot",
+          "property": "duration_seconds",
+          "record": "9c11e1a8-4661-4df3-9662-1c0f340dcca8",
+          "side": "source",
+          "step": "f9880233-9991-43d3-a65d-278a5a21151d",
+          "version": [
+            [
+              "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+              "4"
+            ]
+          ]
+        },
+        {
+          "definition": null,
+          "digest": "11050663501849fd17ff44396b3a89bd86a0ecc7f131ea8f4280fbc2749bfbf4",
+          "handle": "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+          "key": [
+            "none"
+          ],
+          "kind": "keys",
+          "property": "remaining_seconds",
+          "record": "9c11e1a8-4661-4df3-9662-1c0f340dcca8",
+          "side": "source",
+          "step": "f9880233-9991-43d3-a65d-278a5a21151d",
+          "version": [
+            [
+              "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+              "4"
+            ]
+          ]
+        },
+        {
+          "definition": null,
+          "digest": "11050663501849fd17ff44396b3a89bd86a0ecc7f131ea8f4280fbc2749bfbf4",
+          "handle": "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+          "key": [
+            "none"
+          ],
+          "kind": "keys",
+          "property": "whole_minutes",
+          "record": "9c11e1a8-4661-4df3-9662-1c0f340dcca8",
+          "side": "source",
+          "step": "f9880233-9991-43d3-a65d-278a5a21151d",
+          "version": [
+            [
+              "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+              "4"
+            ]
+          ]
+        },
+        {
+          "definition": null,
+          "digest": "7b01d367a2edd383c084bcb8340fc1b1b33bd0ddc19c6419764a5ba77a15aa93",
+          "handle": "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+          "key": [
+            "none"
+          ],
+          "kind": "existence",
+          "property": "",
+          "record": "9c11e1a8-4661-4df3-9662-1c0f340dcca8",
+          "side": "source",
+          "step": "f9880233-9991-43d3-a65d-278a5a21151d",
+          "version": [
+            [
+              "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+              "4"
+            ]
+          ]
+        },
+        {
+          "definition": null,
+          "digest": "7b01d367a2edd383c084bcb8340fc1b1b33bd0ddc19c6419764a5ba77a15aa93",
+          "handle": "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+          "key": [
+            "none"
+          ],
+          "kind": "existence",
+          "property": "",
+          "record": "9c11e1a8-4661-4df3-9662-1c0f340dcca8",
+          "side": "target",
+          "step": "f9880233-9991-43d3-a65d-278a5a21151d",
+          "version": [
+            [
+              "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+              "4"
+            ]
+          ]
+        },
+        {
+          "definition": null,
+          "digest": "9cb6fbfec07844dfc384b6388f4e9209ac87f46114f0920b73e7629d0ca2a889",
+          "handle": "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+          "key": [
+            "none"
+          ],
+          "kind": "slot",
+          "property": "remaining_seconds",
+          "record": "9c11e1a8-4661-4df3-9662-1c0f340dcca8",
+          "side": "source",
+          "step": "f9880233-9991-43d3-a65d-278a5a21151d",
+          "version": [
+            [
+              "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+              "4"
+            ]
+          ]
+        },
+        {
+          "definition": null,
+          "digest": "9cb6fbfec07844dfc384b6388f4e9209ac87f46114f0920b73e7629d0ca2a889",
+          "handle": "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+          "key": [
+            "none"
+          ],
+          "kind": "slot",
+          "property": "whole_minutes",
+          "record": "9c11e1a8-4661-4df3-9662-1c0f340dcca8",
+          "side": "source",
+          "step": "f9880233-9991-43d3-a65d-278a5a21151d",
+          "version": [
+            [
+              "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+              "4"
+            ]
+          ]
+        },
+        {
+          "definition": null,
+          "digest": "e1933d3735faf2405461eb5646bc7f022ee674b6ac6cb3b63ae14158a5d01ae4",
+          "handle": "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+          "key": [
+            "none"
+          ],
+          "kind": "schema",
+          "property": "",
+          "record": "9c11e1a8-4661-4df3-9662-1c0f340dcca8",
+          "side": "target",
+          "step": "f9880233-9991-43d3-a65d-278a5a21151d",
+          "version": [
+            [
+              "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+              "4"
+            ]
+          ]
+        },
+        {
+          "definition": null,
+          "digest": "e9f3a779a7a122bd01c5bba2dfded9cc60472126b6ed6355565bacceed2733f4",
+          "handle": "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+          "key": [
+            "none"
+          ],
+          "kind": "schema",
+          "property": "",
+          "record": "9c11e1a8-4661-4df3-9662-1c0f340dcca8",
+          "side": "source",
+          "step": "f9880233-9991-43d3-a65d-278a5a21151d",
+          "version": [
+            [
+              "6c36a0db-f85f-4421-b888-ea12ea9b0965",
+              "4"
+            ]
+          ]
+        }
+      ],
+      "retained": []
+    }
+  },
+  "journal_files": {
+    ".gyldan/legacy.jrnl": "0a57b4e9dacc22f230466458c244aa5b31c10c91ee1823399741bedb59700723",
+    ".gyldan/legacy.u780a14c7e2a2444d9e4f3e88626dd036.jrnl": "f76804411c6f3aecf58d327c3379da3c934f2d4fd204d95fa402ad335e613e6b",
+    ".gyldan/legacy.ud482a4f66cdd447c81ce598c6f603aa3.jrnl": "27ef6f1313732780a8ce572c5dd157da2aaef48769e654f790735c3a9ede2b18",
+    ".gyldan/migrations.jrnl": "2c48ebb66cc39cd6a1f506e8884f163372c1a2f8b96adda650c8bd7127ae3754",
+    ".gyldan/conflict.jrnl": "062bbcb0be49bef16e1bbd200bf632d8941a402ad25b8b5e4246e705baf4e5c7",
+    ".gyldan/conflict.u241c6c1eb23c4e308f20bda9e8b2f5b5.jrnl": "603adfef34ca42cff898c305146b7bfff51e7b80fe8a04d70ac292dee9c27461",
+    ".gyldan/retention.jrnl": "aba9ec998848441480399415170b1d307d23e453296db7e13f02d120df24656e",
+    ".gyldan/retention.u91219f494fb54f7f95312d6032639d85.jrnl": "4c3838b40e82e6cf1976076cb61d713a06b792ff438b75b0d2d2edf6433c58b8"
+  },
+  "changes_touching_x": [
+    [
+      "6f4c3145-d557-4f62-8c6e-2ec373fbad6b",
+      2
+    ],
+    [
+      "d482a4f6-6cdd-447c-81ce-598c6f603aa3",
+      1
+    ]
+  ],
+  "conflict": {
+    "root": "4f0f716a-b683-4a06-b5c8-4c4d73f1b1b0",
+    "overlay": "241c6c1e-b23c-4e30-8f20-bda9e8b2f5b5",
+    "subject": "4dd91282-0c77-465a-a97a-ca47f6f34132",
+    "record": "6656c611-2e90-4876-b6d8-b26f8abcde23"
+  },
+  "retention": {
+    "owner": "91219f49-4fb5-4f7f-9531-2d6032639d85",
+    "receipt": "e4832f6b-a68e-48cc-a11f-d1d74f6a7b69",
+    "record": "8bd1ae83-f4d5-4a84-87a3-2b839eb88fe7",
+    "rows": [
+      {
+        "definition": "b96f11ef-11aa-40d5-9484-7c90700ac00a",
+        "digest": "8b9ea7a0edec2c43d23e465b4c05cd4627e73ffdcb44ef92b2c134e14a2583b0",
+        "handle": "91219f49-4fb5-4f7f-9531-2d6032639d85",
+        "key": [
+          "none"
+        ],
+        "kind": "slot",
+        "property": "estimate_hours",
+        "record": "8bd1ae83-f4d5-4a84-87a3-2b839eb88fe7",
+        "side": "source",
+        "step": "2d630bd8-5c0c-494f-9f43-ff6c3aba2417",
+        "version": [
+          [
+            "91219f49-4fb5-4f7f-9531-2d6032639d85",
+            "1"
+          ],
+          [
+            "26f8bf56-d27f-430a-b5ad-09d03bd2fb93",
+            "4"
+          ]
+        ]
+      }
+    ]
+  },
+  "empty_branch_digest": "bc9635a442e3b5d744beda55fe27177e103c4cd18c7e411e8b8bf8a35524947f"
+}

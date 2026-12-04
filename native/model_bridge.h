@@ -373,19 +373,7 @@ PyObject *model_call(PyObject *, PyObject *args) {
         }
         if (op == "version") {
             const auto view = model_run(*owner, [&] { return handle().version(); });
-            PyOwner result(PyList_New(0));
-            if (!result.get()) {
-                return nullptr;
-            }
-            for (const auto &layer : view.layers()) {
-                PyOwner row(Py_BuildValue(
-                    "(sK)", layer.handle.text().c_str(),
-                    static_cast<unsigned long long>(c::NumericCodec::to_external(layer.change))));
-                if (!row.get() || PyList_Append(result.get(), row.get()) < 0) {
-                    return nullptr;
-                }
-            }
-            return result.release();
+            return model_bytes(view.bytes());
         }
         if (op == "at") {
             const auto change = PyLong_AsUnsignedLongLong(item(0));

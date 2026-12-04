@@ -105,7 +105,7 @@ with catalog.create("books") as database:
         "creator_pid": os.getpid(), "database_id": database.database_id(),
         "book_id": instance_id(book), "person_id": instance_id(author),
         "folder_id": instance_id(shelf),
-        "original": [(layer.handle_uuid, layer.change_number) for layer in original.layers],
+        "original": original.to_text(),
     }
 assert database.is_closed()
 print(json.dumps(manifest))
@@ -119,7 +119,7 @@ from gyldan_core import LayerChange, Version, PropertyType as T, PropertyValue a
 from gyldan_shared import Catalog
 
 manifest = json.loads(sys.stdin.read())
-original = Version(tuple(LayerChange(*pair) for pair in manifest["original"]))
+original = Version.from_text(manifest["original"])
 with Catalog(sys.argv[1]).open(database_id=manifest["database_id"], read_only=True) as database:
     assert database.is_read_only()
     backend = database.get_handle("main")

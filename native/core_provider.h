@@ -37,29 +37,11 @@ PyObject *core_layer(const c::LayerChange &layer) {
 }
 
 c::Version core_version(PyObject *object) {
-    PyOwner sequence(PySequence_Fast(object, "version must contain layer coordinates"));
-    if (!sequence.get()) {
-        throw PythonFailure{};
-    }
-    std::vector<c::LayerChange> layers;
-    for (Py_ssize_t index = 0; index < fast_sequence_size(sequence.get()); ++index) {
-        layers.push_back(core_layer(fast_sequence_item(sequence.get(), index)));
-    }
-    return c::Version(std::move(layers));
+    return c::Version::from_bytes(model_bytes(object));
 }
 
 PyObject *core_version(const c::Version &version) {
-    PyOwner result(PyList_New(0));
-    if (!result.get()) {
-        throw PythonFailure{};
-    }
-    for (const auto &layer : version.layers()) {
-        PyOwner row(core_layer(layer));
-        if (!row.get() || PyList_Append(result.get(), row.get()) < 0) {
-            throw PythonFailure{};
-        }
-    }
-    return result.release();
+    return model_bytes(version.bytes());
 }
 
 c::Value core_value(PyObject *object) {
@@ -453,18 +435,11 @@ CoreReadingMode core_reading_mode(const c::Handle &receiver, c::SnapshotState st
 }
 
 PyObject *core_token(const c::ViewIdentity &view, CoreReadingMode mode) {
-    const auto &layers = view.version.layers();
-    PyOwner version(PyTuple_New(static_cast<Py_ssize_t>(layers.size())));
+    PyOwner version(core_version(view.version));
     PyOwner pending(view.transaction_uuid ? model_text(view.transaction_uuid->text())
                                           : Py_NewRef(Py_None));
     if (!version.get() || !pending.get()) {
         throw PythonFailure{};
-    }
-    for (std::size_t index = 0; index < layers.size(); ++index) {
-        auto *layer = core_layer(layers[index]);
-        if (!layer || PyTuple_SetItem(version.get(), static_cast<Py_ssize_t>(index), layer) < 0) {
-            throw PythonFailure{};
-        }
     }
     return Py_BuildValue(
         "(OOKi)", version.get(), pending.get(),
@@ -1740,36 +1715,106 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
                                : PyList_New(0));
             return result.release();
         }
+        if (op == "audit_structure") {
+            PyOwner requested(PySequence_Fast(item(0), "scope must be a sequence of handle IDs"));
+            if (!requested.get()) {
+                throw PythonFailure{};
+            }
+            std::vector<c::Uuid> scope;
+            for (Py_ssize_t i = 0; i < fast_sequence_size(requested.get()); ++i) {
+                scope.push_back(c::Uuid::parse(model_text(fast_sequence_item(requested.get(), i))));
+            }
+            const auto audit =
+                model_run(*owner, [&] { return owner->storage->audit_structural_bindings(scope); });
+            const auto identity = [](const c::Uuid &id) { return model_text(id.text()); };
+            PyOwner result(PyDict_New());
+            core_field(result.get(), "scope", core_list(audit.scope, identity));
+            core_field(result.get(), "missing", core_list(audit.missing, identity));
+            core_field(result.get(), "complete", PyBool_FromLong(audit.missing.empty()));
+            core_field(result.get(), "captures", core_list(audit.captures, [](const auto &version) {
+                           return model_text(version.to_text());
+                       }));
+            core_field(result.get(), "conflicts",
+                       core_list(audit.conflicts, [&](const auto &conflict) {
+                           PyOwner row(PyDict_New());
+                           core_field(row.get(), "receiver", identity(conflict.receiver));
+                           core_field(row.get(), "ancestor", identity(conflict.ancestor));
+                           core_field(row.get(), "concept_id", identity(conflict.concept_id));
+                           core_field(row.get(), "property", model_text(conflict.property));
+                           core_field(row.get(), "receiver_definition",
+                                      identity(conflict.receiver_definition));
+                           core_field(row.get(), "ancestor_definition",
+                                      identity(conflict.ancestor_definition));
+                           return row.release();
+                       }));
+            return result.release();
+        }
+        if (op == "ancestor") {
+            if (PyUnicode_Check(item(0))) {
+                const auto selected = id(0);
+                return wrap_handle(*owner,
+                                   model_run(*owner, [&] { return handle().ancestor(selected); }),
+                                   database);
+            }
+            PyOwner sequence(PySequence_Fast(item(0), "branch path must be a sequence"));
+            if (!sequence.get()) {
+                throw PythonFailure{};
+            }
+            std::vector<c::Uuid> path;
+            for (Py_ssize_t i = 0; i < fast_sequence_size(sequence.get()); ++i) {
+                path.push_back(c::Uuid::parse(model_text(fast_sequence_item(sequence.get(), i))));
+            }
+            return wrap_handle(*owner, model_run(*owner, [&] { return handle().ancestor(path); }),
+                               database);
+        }
         if (op == "get_parent_ids") {
             const auto version = model_run(*owner, [&] { return handle().version(); });
-            if (version.layers().size() > 1) {
-                return Py_BuildValue("[s]", version.layers()[1].handle.text().c_str());
-            }
-            return PyList_New(0);
+            return core_list(version.graph().nodes.back().links, [&](const auto &link) {
+                return model_text(
+                    version.layer(static_cast<std::size_t>(link.target)).handle.text());
+            });
         }
         if (op == "create_handle") {
-            const auto mode = text(0);
-            if (PyTuple_Size(args) > 1 && PySequence_Size(item(1)) != 0) {
-                reason_error("NotAllowed", "multiple_parents_unsupported");
-                return nullptr;
+            PyOwner links(PySequence_Fast(item(0), "links must be a sequence"));
+            if (!links.get()) {
+                throw PythonFailure{};
             }
-            if (mode != "overlay" && mode != "cow") {
-                throw std::invalid_argument("unknown child handle mode");
+            std::vector<std::pair<BoundHandle *, c::HandleMode>> requested;
+            for (Py_ssize_t i = 0; i < fast_sequence_size(links.get()); ++i) {
+                auto *row = fast_sequence_item(links.get(), i);
+                auto *parent =
+                    static_cast<BoundHandle *>(PyCapsule_GetPointer(core_item(row, 0), handle_tag));
+                if (!parent) {
+                    throw PythonFailure{};
+                }
+                if (parent->owner != owner) {
+                    reason_error("NotAcceptable", "foreign_parent");
+                    return nullptr;
+                }
+                const auto mode = model_text(core_item(row, 1));
+                if (mode != "overlay" && mode != "cow") {
+                    reason_error("NotAcceptable", "invalid_mode");
+                    return nullptr;
+                }
+                requested.emplace_back(parent, mode == "overlay" ? c::HandleMode::overlay
+                                                                 : c::HandleMode::cow);
             }
-            const gyldan::base::TreeLayout layout{PyLong_AsUnsignedLongLong(item(2)),
-                                                   PyLong_AsUnsignedLongLong(item(3))};
+            const gyldan::base::TreeLayout layout{PyLong_AsUnsignedLongLong(item(1)),
+                                                  PyLong_AsUnsignedLongLong(item(2))};
             if (PyErr_Occurred()) {
                 throw PythonFailure{};
             }
-            return wrap_handle(*owner,
-                               model_run(*owner,
-                                         [&] {
-                                             return handle().create_handle(
-                                                 mode == "overlay" ? c::HandleMode::overlay
-                                                                   : c::HandleMode::cow,
-                                                 layout);
-                                         }),
-                               database);
+            return wrap_handle(
+                *owner,
+                model_run(*owner,
+                          [&] {
+                              std::vector<std::pair<c::Handle, c::HandleMode>> parents;
+                              for (const auto &[bound_parent, mode] : requested) {
+                                  parents.emplace_back(bound_parent->payload->get(), mode);
+                              }
+                              return handle().create_handle(parents, layout);
+                          }),
+                database);
         }
         if (op == "children") {
             return core_list(
@@ -1777,27 +1822,26 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
                 [&](const auto &child) { return wrap_handle(*owner, child, database); });
         }
         if (op == "merge_to_parent") {
-            if (PyTuple_Size(args) > 1 && item(1) != Py_None) {
-                auto *parent =
+            std::optional<c::Handle> destination;
+            if (item(1) != Py_None) {
+                auto *bound_parent =
                     static_cast<BoundHandle *>(PyCapsule_GetPointer(item(1), handle_tag));
-                if (!parent) {
+                if (!bound_parent) {
+                    throw PythonFailure{};
+                }
+                if (bound_parent->owner != owner) {
+                    reason_error("NotAcceptable", "foreign_parent");
                     return nullptr;
                 }
-                if (parent->owner != owner) {
-                    throw std::invalid_argument("merge parent belongs to another native session");
-                }
-                const auto correct = model_run(*owner, [&] {
-                    const auto layers = handle().version().layers();
-                    return layers.size() > 1 && layers[1].handle == parent->payload->get().uuid();
-                });
-                if (!correct) {
-                    reason_error("NotAllowed", "unsupported_merge_parent");
-                    return nullptr;
-                }
+                destination = model_run(*owner, [&] { return bound_parent->payload->get(); });
             }
             const auto all = item(0) == Py_None;
             const auto selection = all ? std::vector<c::PropertyRef>{} : core_selection(item(0));
             const auto change = run_callback_handle([&](auto &pinned) {
+                if (destination) {
+                    return all ? pinned.merge_all_to_parent(*destination)
+                               : pinned.merge_to_parent(selection, *destination);
+                }
                 return all ? pinned.merge_all_to_parent() : pinned.merge_to_parent(selection);
             });
             return PyLong_FromUnsignedLongLong(c::NumericCodec::to_external(change));

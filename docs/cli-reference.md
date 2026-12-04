@@ -74,8 +74,11 @@ to that particular record and does not cross into another handle's transaction
 sequence. Early versions may precede a concept or record's creation.
 
 `--at` produces a read-only historical view. It never restores, deletes or
-overwrites the current database. Complete ancestry coordinates are available
-in `info`'s `version`, an array of `[handle_uuid, change_number]` pairs.
+overwrites the current database. The `version` field in `info` is a canonical
+captured-graph text token. In Python, decode it with
+`gyldan_core.Version.from_text(info["version"])`. The resulting Version
+retains each occurrence's captured ancestry and cutoff. Its `layers`
+property gives the derived precedence coordinates.
 
 ### Schema and values
 
@@ -274,9 +277,10 @@ with Catalog("./upgraded-data").open(
 
 | Source journal framing | Source logical records | Result |
 | --- | --- | --- |
-| 1 | 1 | Converted to framing 1, records 3, with positions assigned to legacy map keys. |
-| 1 | 2 | Converted to framing 1, records 3, preserving recorded map positions. |
-| 1 | 3 | Current format. Copied unchanged during a catalog upgrade. |
+| 1 | 1 | Converted to framing 1, records 4, with positions assigned to legacy map keys. |
+| 1 | 2 | Converted to framing 1, records 4, preserving recorded map positions. |
+| 1 | 3 | Converted to framing 1, records 4, preserving byte strings, captured chains and migration attestations. |
+| 1 | 4 | Current format. Copied unchanged during a catalog upgrade. |
 | Unrecognized framing or records | Any unrecognized version | The converter reports the unsupported format. |
 
 Conversion preserves committed history and identities, including retained
@@ -285,3 +289,13 @@ Format 1 did not store map insertion positions. The converter assigns a stable
 position to each legacy key using the order in which it first encounters that
 key while scanning the source journals in handle ID order. The upgraded maps
 then follow the current insertion-order rules for subsequent edits.
+
+
+The converter marks earlier merges as supplying no source ordering evidence.
+Their source captures still identify revisions required by replay. Historical
+lookup and effective history retain their recorded winners. A merge published
+after conversion uses both captures for ordering.
+
+After rebuilding the destination segments, `gyldan-shared --catalog PATH --database NAME audit-structure`
+audits the readable captures. The report includes its scope, the captures
+checked, conflicts and completeness.

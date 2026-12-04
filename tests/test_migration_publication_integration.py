@@ -115,7 +115,7 @@ def _receipt(backend, record, target):
 
 
 def _encoded_version(version):
-    return [[layer.handle_uuid, str(layer.change_number)] for layer in version.layers]
+    return version.to_text()
 
 
 def _publish_identity(backend, handle, concept_name, declaration, record):
@@ -231,7 +231,7 @@ def test_public_field_split_is_atomic_across_aliases_rollback_and_replay(native_
         assert backend.transaction_info() is None
         for schema, version in ((source_schema, initial), (target_schema, published)):
             stored_view = backend.get_instance(schema).get_property("view").value
-            assert json.loads(stored_view) == _encoded_version(version)
+            assert stored_view == _encoded_version(version)
         metadata = {
             record: backend.record(record) for record in (migration, source_schema, target_schema, receipt)
         }
@@ -458,6 +458,10 @@ with Catalog(path).open(database_id=identity) as session:
                 outcomes[operation] = "ok"
             elif operation == "create":
                 outcomes[operation] = child.create_handle(HandleEnum.OVERLAY).get_id()
+            elif operation == "secondary_birth":
+                outsider = units[child.get_parent_ids()[0]]
+                born = outsider.create_handle(links=[(outsider, HandleEnum.COW), (root, HandleEnum.OVERLAY)])
+                outcomes[operation] = born.get_id()
             elif operation == "close":
                 closing.close()
                 outcomes[operation] = "ok"
@@ -483,13 +487,14 @@ def test_publication_rechecks_and_reserves_cross_process_descendant_activity(nat
     path, identity, _, _ = native_catalog
     with Catalog(path).open(database_id=identity) as storage:
         backend, handle, _, (record,) = _run_records(storage, 125)
-        child = backend.create_handle(HandleEnum.OVERLAY)
+        outsider = backend.create_handle(HandleEnum.COW)
+        child = outsider.create_handle(links=[(outsider, HandleEnum.COW), (backend, HandleEnum.OVERLAY)])
         closing = child.create_handle(HandleEnum.OVERLAY)
         guarded = child.create_handle(HandleEnum.OVERLAY)
         child_id, closing_id, guarded_id = child.get_id(), closing.get_id(), guarded.get_id()
         initial = backend.get_version()
 
-        for activity in ("create", "close", "write"):
+        for activity in ("create", "close", "write", "secondary_birth"):
             prepared, token = _split_proposal(handle)
             observed_head, outcome = _remote_activity(path, identity, child_id, closing_id, activity)
             assert observed_head is None
@@ -526,10 +531,11 @@ def test_publication_rechecks_and_reserves_cross_process_descendant_activity(nat
             stage_schema_change(transaction, prepared, token)
             migration = _head(backend)
             observed_head, outcome = _remote_activity(
-                path, identity, child_id, guarded_id, "write", "create", "close",
+                path, identity, child_id, guarded_id, "write", "create", "close", "secondary_birth",
             )
             assert observed_head is None
-            assert outcome == {"write": "writer_busy", "create": "writer_busy", "close": "writer_busy"}
+            assert set(outcome) == {"write", "create", "close", "secondary_birth"}
+            assert set(outcome.values()) == {"writer_busy"}
             assert backend.transaction_info().attempt == transaction.attempt
         published = backend.get_version()
         assert published.layers[0].change_number == initial.layers[0].change_number + 1
@@ -538,7 +544,7 @@ def test_publication_rechecks_and_reserves_cross_process_descendant_activity(nat
         assert not guarded.is_closed()
 
         observed_head, outcome = _remote_activity(
-            path, identity, child_id, guarded_id, "write", "create", "close",
+            path, identity, child_id, guarded_id, "write", "create", "close", "secondary_birth",
         )
         assert observed_head == migration
         assert outcome["write"] == outcome["close"] == "ok"

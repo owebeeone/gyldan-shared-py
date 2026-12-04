@@ -420,6 +420,12 @@ void translate() noexcept {
             reason = "unknown_property";
             break;
         }
+        case gyldan::core::KeyFault::unknown_branch:
+            reason = "unknown_branch";
+            break;
+        case gyldan::core::KeyFault::ambiguous_branch:
+            reason = "ambiguous_branch";
+            break;
         case gyldan::core::KeyFault::unknown_change: {
             reason = "unknown_change";
             break;
@@ -429,6 +435,8 @@ void translate() noexcept {
         }
         }
         reason_error("NotThere", reason);
+    } catch (const gyldan::core::WriterBusy &error) {
+        reason_error("WriterBusy", "writer_busy", error.unit().text().c_str());
     } catch (const gyldan::core::StateError &error) {
         std::string reason(error.what());
         std::replace(reason.begin(), reason.end(), ' ', '_');
@@ -522,6 +530,10 @@ void translate() noexcept {
             reason = "invalid_version";
             break;
         }
+        case gyldan::core::ValueFault::inheritance_cycle: {
+            reason = "concept_cycle";
+            break;
+        }
         case gyldan::core::ValueFault::no_entry_key: {
             reason = "no_entry_key";
             break;
@@ -563,8 +575,12 @@ void translate() noexcept {
             break;
         }
         case gyldan::core::ValueFault::migration_conflict: {
-            reason = "migration_conflict";
-            break;
+            const char *message = error.what();
+            reason_error("NotAcceptable", "migration_conflict",
+                         std::string_view(message) == gyldan::core::detail::describe(error.reason())
+                             ? nullptr
+                             : message);
+            return;
         }
         default: {
             break;
@@ -1019,10 +1035,6 @@ const char *problem_name(gyldan::catalog::ProblemKind kind) noexcept {
         return "parent_list_conflict";
     case gyldan::catalog::ProblemKind::repeated_parent:
         return "repeated_parent";
-    case gyldan::catalog::ProblemKind::noncanonical_parent_order:
-        return "noncanonical_parent_order";
-    case gyldan::catalog::ProblemKind::unsupported_parent_count:
-        return "unsupported_parent_count";
     case gyldan::catalog::ProblemKind::self_parent:
         return "self_parent";
     case gyldan::catalog::ProblemKind::parent_cycle:

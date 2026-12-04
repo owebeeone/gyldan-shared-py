@@ -1,3 +1,4 @@
+#include "journal_legacy_catalog.h"
 #include <charconv>
 #include <exception>
 #include <filesystem>
@@ -21,7 +22,7 @@ using SourceLease = shared::Authority<files::DiskFolder>::Lease;
 
 // V1 Set omits fields 5-7 and V1 CommitBody omits field 5. Reproduce the source
 // encoding before applying the semantic validators to the translated documents.
-base::Bytes legacy_set_bytes(const taut::Record &record) {
+base::Bytes legacy_set_bytes(const journal_v3::Record &record) {
     taut::Buf out;
     out.map(10);
     out.uint(1);
@@ -46,29 +47,71 @@ base::Bytes legacy_set_bytes(const taut::Record &record) {
     return out.encoded_bytes();
 }
 
-void require_previous_value_kinds(const taut::Record &record) {
+void require_previous_value_kinds(const journal_v3::Record &record) {
     if ((record.set && record.set->value.kind == taut::ValueKind::Bytes) ||
         (record.set_store && record.set_store->value.kind == taut::ValueKind::Bytes)) {
         throw base::Damaged(base::Damage::unknown_kind, "byte string value in older journal format");
     }
 }
 
-core::Record convert_record(const base::Bytes &bytes, core::Uuid origin, LegacyRanks &ranks,
-                            const core::DecodeLimits &limits) {
+enum class SourceEncoding : unsigned { v1 = 1, v2 = 2, v3 = 3, current = 4 };
+
+template <class Wire>
+Wire legacy_wire(const base::Bytes &bytes, const core::DecodeLimits &limits) {
     core::record_detail::Preflight(bytes, limits).run();
-    const auto wire = taut::Record::try_decode(
+    const auto decoded = Wire::try_decode(
         std::string_view(reinterpret_cast<const char *>(bytes.data()), bytes.size()));
-    if (!wire) {
-        core::record_detail::fail(wire.error);
+    if (!decoded) {
+        core::record_detail::fail(decoded.error);
     }
-    require_previous_value_kinds(wire.value);
-    if (wire.value.kind != core::RecordKind::Set) {
-        return core::Record::decode(bytes, limits);
+    return decoded.value;
+}
+
+core::Record convert_record(const base::Bytes &bytes, const journal_v3::Record &old,
+                            SourceEncoding encoding, const journal_upgrade::LegacyCatalog &catalog,
+                            core::Uuid owner, core::ChangeNumber change,
+                            const std::vector<taut::Layer> &base, core::Uuid origin,
+                            LegacyRanks &ranks, const core::DecodeLimits &limits) {
+    if (encoding != SourceEncoding::v3) {
+        require_previous_value_kinds(old);
     }
-    if (!wire.value.set || legacy_set_bytes(wire.value) != bytes) {
+    const bool first_set = encoding == SourceEncoding::v1 && old.set;
+    if ((first_set ? legacy_set_bytes(old) : core::record_detail::bytes(old)) != bytes) {
         throw base::Damaged(base::Damage::not_canonical);
     }
-    const auto &set = *wire.value.set;
+    taut::Record result{old.kind, old.root, {}, old.close, {}, old.create, old.set, old.remove,
+                        old.set_store, {}};
+    if (old.child) {
+        const auto &child = *old.child;
+        if (child.parents.size() != 1) {
+            throw base::Damaged(base::Damage::invalid_value, "legacy child parents");
+        }
+        result.child = taut::Child{child.handle, {{child.parents[0], child.mode,
+                                                   catalog.graph(child.version)}}};
+    }
+    if (old.begin) {
+        result.begin = taut::Begin{old.begin->handle, catalog.graph(old.begin->version)};
+    }
+    if (old.merge) {
+        const auto &merge = *old.merge;
+        result.merge = taut::Merge{merge.source, merge.destination, catalog.graph(merge.source_version),
+                                   catalog.graph(merge.destination_version), true};
+    }
+    std::optional<std::string> text;
+    if (result.set) {
+        const auto kind = catalog.kind(core::RecordFields::uuid(result.set->instance), owner,
+                                       change, base);
+        if (kind) {
+            text = catalog.metadata_text(*kind, *result.set);
+            if (text) {
+                result.set->value.text = *text;
+            }
+        }
+    }
+    if (!first_set) {
+        return core::Record::from_wire(result, limits);
+    }
+    const auto &set = *result.set;
     const core::PropertyRef address{core::RecordFields::uuid(set.instance),
                                     std::string(set.property), core::RecordFields::key(set.key)};
     std::optional<core::KeyedPlacement> placement;
@@ -88,17 +131,36 @@ core::Record convert_record(const base::Bytes &bytes, core::Uuid origin, LegacyR
     return core::Record::decode(converted.encoded(), limits);
 }
 
-core::CommitBody convert_commit(base::Bytes bytes, const core::DecodeLimits &limits) {
-    constexpr std::uint8_t map_of_four = 0xa4;
-    constexpr std::uint8_t map_of_five = 0xa5;
-    constexpr std::uint8_t empty_array = 0x80;
-    if (bytes.empty() || bytes.front() != map_of_four) {
+journal_v3::CommitBody legacy_commit(const base::Bytes &bytes, const core::DecodeLimits &limits) {
+    const auto old = legacy_wire<journal_v3::CommitBody>(bytes, limits);
+    if (core::record_detail::bytes(old) != bytes) {
         throw base::Damaged(base::Damage::not_canonical);
     }
-    bytes.front() = map_of_five;
-    bytes.push_back(5);
-    bytes.push_back(empty_array);
-    return core::CommitBody::decode(bytes, limits);
+    return old;
+}
+
+base::Bytes normalized_commit(const base::Bytes &bytes, SourceEncoding encoding) {
+    if (encoding != SourceEncoding::v1) {
+        return bytes;
+    }
+    if (bytes.empty() || bytes.front() != 0xa4) {
+        throw base::Damaged(base::Damage::not_canonical);
+    }
+    auto result = bytes;
+    result.front() = 0xa5;
+    result.insert(result.end(), {5, 0x80});
+    return result;
+}
+
+core::CommitBody convert_commit(const journal_v3::CommitBody &old,
+                                const journal_upgrade::LegacyCatalog &catalog,
+                                const core::DecodeLimits &limits) {
+    taut::CommitBody result{old.change, old.after_change, old.decisions, old.creations, {}};
+    for (const auto &row : old.map_activations) {
+        result.map_activations.push_back({row.owner, row.scope, catalog.graph(row.before),
+            row.instance, row.concept_id, row.definition, row.property, row.binding_sources, row.entries});
+    }
+    return core::CommitBody::from_wire(result, limits);
 }
 
 struct History {
@@ -108,7 +170,6 @@ struct History {
     bool header_only = false;
 };
 
-enum class SourceEncoding : unsigned { v1 = 1, v2 = 2, current = 3 };
 static_assert(static_cast<unsigned>(SourceEncoding::current) ==
               core::NumericCodec::to_external(core::record_encoding_version));
 
@@ -118,8 +179,11 @@ SourceEncoding supported_encoding(const journal::JournalHeader &format) {
         return SourceEncoding::current;
     }
     if (shared::is_previous_journal_encoding(format)) {
-        return format.records == journal::RecordEncoding::of(1) ? SourceEncoding::v1
-                                                                : SourceEncoding::v2;
+        if (format.records == journal::RecordEncoding::of(1)) {
+            return SourceEncoding::v1;
+        }
+        return format.records == journal::RecordEncoding::of(2) ? SourceEncoding::v2
+                                                                : SourceEncoding::v3;
     }
     throw shared::DatabaseRefused(shared::Refusal::unsupported_format);
 }
@@ -139,7 +203,8 @@ journal::JournalHeader source_format(files::DiskFolder &folder, const catalog::K
 }
 
 History read_history(files::DiskFolder &folder, catalog::KnownFile known, SourceEncoding encoding,
-                     LegacyRanks &ranks, const shared::Options &options) {
+                     const journal_upgrade::LegacyCatalog &catalog, LegacyRanks &ranks,
+                     const shared::Options &options) {
     if (supported_encoding(source_format(folder, known)) != encoding) {
         throw std::runtime_error("Source database mixes journal record formats across its handles.");
     }
@@ -155,22 +220,31 @@ History read_history(files::DiskFolder &folder, catalog::KnownFile known, Source
     const auto ended = reader.for_each_committed(
         [&](const journal::CommittedTransaction &transaction) {
             const auto decoded = [&] {
-                if (encoding != SourceEncoding::v1) {
-                    auto change = shared::decode_change(transaction, owner, mark, limits);
-                    if (encoding == SourceEncoding::v2) {
-                        for (const auto &record : change.records) {
-                            require_previous_value_kinds(record.wire());
-                        }
-                    }
-                    return change;
+                if (encoding == SourceEncoding::current) {
+                    return shared::decode_change(transaction, owner, mark, limits);
                 }
                 std::vector<core::Record> records;
                 records.reserve(transaction.records.size());
                 std::size_t pending_charge = 0;
                 bool decoding_commit = false;
                 try {
+                    decoding_commit = true;
+                    const auto buffer = normalized_commit(transaction.commit_body, encoding);
+                    const auto old_commit = legacy_commit(buffer, limits);
+                    auto commit = convert_commit(old_commit, catalog, limits);
+                    decoding_commit = false;
+                    std::vector<taut::Layer> base;
                     for (const auto &bytes : transaction.records) {
-                        auto record = convert_record(bytes, origin, ranks, limits);
+                        auto old = legacy_wire<journal_v3::Record>(bytes, limits);
+                        if (old.begin) {
+                            base = old.begin->version;
+                        } else if (old.merge) {
+                            base = old.merge->destination_version;
+                        }
+                        const auto change = core::RecordFields::change(
+                            old_commit.change.value_or(old_commit.after_change));
+                        auto record = convert_record(bytes, old, encoding, catalog, owner.uuid(),
+                                                     change, base, origin, ranks, limits);
                         // Translated records can grow enough to exceed the writer's budget.
                         const auto charge =
                             record.encoded().size() + journal::detail::pending_record_overhead;
@@ -178,10 +252,9 @@ History read_history(files::DiskFolder &folder, catalog::KnownFile known, Source
                             pending_charge, charge, pending_limits);
                         records.push_back(std::move(record));
                     }
-                    decoding_commit = true;
                     return shared::NativeChangeRecords{
                         owner.uuid(), transaction.id.uuid(), mark, std::move(records),
-                        convert_commit(transaction.commit_body, limits)};
+                        std::move(commit)};
                 } catch (const core::DecodeBudgetExceeded &error) {
                     throw shared::JournalDecodeRefused(error, decoding_commit, owner,
                                                        transaction.id.uuid(), transaction.end);
@@ -493,7 +566,11 @@ void retain_adopted_histories(
                 throw shared::DatabaseRefused(shared::Refusal::journal_missing,
                                               catalog::UnitId::from_uuid(header.handle));
             }
-            if (child->second.file.header.parents != std::vector{unit} ||
+            std::vector<catalog::UnitId> parents;
+            for (const auto &link : commit.recorded_change().records.front().wire().child->links) {
+                parents.push_back(catalog::UnitId::from_uuid(core::RecordFields::uuid(link.parent)));
+            }
+            if (parents.empty() || parents.front() != unit || child->second.file.header.parents != parents ||
                 !adopted.insert(header.handle).second) {
                 throw base::Damaged(base::Damage::inconsistent, "committed child adoption");
             }
@@ -511,6 +588,42 @@ void retain_adopted_histories(
     });
 }
 
+bool collect_definitions(files::DiskFolder &folder, const catalog::KnownFile &file,
+                         SourceEncoding encoding, journal_upgrade::LegacyCatalog &catalog,
+                         const shared::Options &options) {
+    if (supported_encoding(source_format(folder, file)) != encoding) {
+        throw std::runtime_error("Source database mixes journal record formats across its handles.");
+    }
+    auto reader = Reader::open(folder.open(file.name, {files::FileAccess::read_only}),
+                               options.journal_pending_limits);
+    bool committed = false;
+    const auto end = reader.for_each_committed([&](const journal::CommittedTransaction &txn) {
+        committed = true;
+        bool in_commit = true;
+        try {
+            const auto buffer = normalized_commit(txn.commit_body, encoding);
+            const auto body = legacy_commit(buffer, options.replay_decode_limits);
+            const auto change = body.change ? std::optional(core::RecordFields::change(*body.change))
+                                            : std::nullopt;
+            const std::set<std::string_view> created(body.creations.begin(), body.creations.end());
+            in_commit = false;
+            for (const auto &bytes : txn.records) {
+                const auto row = legacy_wire<journal_v3::Record>(bytes, options.replay_decode_limits);
+                if (row.create && !created.contains(row.create->instance)) {
+                    continue;
+                }
+                catalog.observe(file.header.unit.uuid(), row, change);
+            }
+        } catch (const core::DecodeBudgetExceeded &error) {
+            throw shared::JournalDecodeRefused(error, in_commit, file.header.unit, txn.id.uuid(), txn.end);
+        }
+    }, journal::OutcomeRetention::discard);
+    if (end.end == journal::JournalEnd::damaged) {
+        throw journal::JournalDamaged(end.found, end.good_end);
+    }
+    return committed;
+}
+
 DatabaseHistory read_database(files::DiskFolder &folder, const Discovery &discovery,
                               catalog::DatabaseId id, const shared::Options &options) {
     const auto selected = discovery.select(shared::DatabaseSelector::by_id(id));
@@ -523,6 +636,9 @@ DatabaseHistory read_database(files::DiskFolder &folder, const Discovery &discov
             units.insert(file.header.unit);
         }
     }
+    journal_upgrade::LegacyCatalog legacy(root.header.unit.uuid());
+    std::vector<catalog::KnownFile> files;
+    std::set<core::Uuid> committed_units;
     LegacyRanks ranks;
     std::map<core::Uuid, History> histories;
     for (const auto unit : units) {
@@ -530,8 +646,21 @@ DatabaseHistory read_database(files::DiskFolder &folder, const Discovery &discov
         if (journals.size() != 1) {
             throw shared::DatabaseRefused(shared::Refusal::role_conflict, unit);
         }
-        histories.emplace(unit.uuid(), read_history(folder, journals.front(), encoding, ranks,
-                                                    options));
+        files.push_back(journals.front());
+        if (encoding != SourceEncoding::current) {
+            if (collect_definitions(folder, files.back(), encoding, legacy, options)) {
+                committed_units.insert(unit.uuid());
+            }
+        }
+    }
+    for (const auto unit : committed_units) {
+        if (!legacy.adopted(unit)) {
+            throw base::Damaged(base::Damage::missing, "adoption for child journal history");
+        }
+    }
+    for (const auto &file : files) {
+        histories.emplace(file.header.unit.uuid(), read_history(folder, file, encoding, legacy,
+                                                                ranks, options));
     }
     retain_adopted_histories(selected, root.header.unit.uuid(), histories);
     ReplayConversion(id.uuid(), encoding, options).convert(histories, root.header.unit.uuid());

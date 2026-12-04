@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import pytest
 from gyldan import ObjectHandle, instance_id
-from gyldan_core import NotAllowed, NotThere
+from gyldan_core import HandleEnum, LayerChange, NotAllowed, NotThere, Version
 from gyldan_core import PropertyType as T
 from gyldan_core import PropertyValue as V
 
@@ -220,13 +220,18 @@ def test_native_schema_admission_distinguishes_equal_wire_values(storage_factory
     props.extend(dict(props[0], identity=str(uuid4()), name=f"p{i}") for i in range(8))
     assert not backend._owns_immutable_schema(backend._captured_schema(wide))
     layered = deepcopy(raw)
-    layered["schema_version"] = [(str(uuid4()), i) for i in range(9)]
+    capture = Version.from_bytes(raw["schema_version"])
+    for i in range(8):
+        capture = Version.compose(LayerChange(str(uuid4()), i), [(HandleEnum.OVERLAY, capture)])
+    layered["schema_version"] = capture.to_bytes()
     assert not backend._owns_immutable_schema(backend._captured_schema(layered))
     assert backend._owns_immutable_schema(graph)
 
     advanced = deepcopy(raw)
-    layer, change = advanced["schema_version"][0]
-    advanced["schema_version"][0] = (layer, change + 1)
+    root, = Version.from_bytes(advanced["schema_version"]).layers
+    advanced["schema_version"] = Version.compose(
+        LayerChange(root.handle_uuid, root.change_number + 1),
+    ).to_bytes()
     assert backend._captured_schema(advanced) != graph
     changed = deepcopy(raw)
     changed["descriptors"][0]["properties"][0]["identity"] = str(uuid4())

@@ -140,7 +140,7 @@ def test_cow_local_three_edge_chain_keeps_its_frozen_parent_and_replays(native_c
             local_binding = transition.get_keyed_property("bindings", child_id).value
             binding = child.get_instance(local_binding)
             assert binding.get_property("role").value == "publisher"
-            assert json.loads(binding.get_property("source_version").value) == _encoded_version(versions[-2])
+            assert binding.get_property("source_version").value == _encoded_version(versions[-2])
             with pytest.raises(NotThere):
                 transition.get_keyed_property("bindings", parent_id)
             with pytest.raises(NotThere):
@@ -148,8 +148,8 @@ def test_cow_local_three_edge_chain_keeps_its_frozen_parent_and_replays(native_c
 
         assert len(set(heads)) == 3 and parent_head not in heads
         for source, target, before, after in zip(sources, targets, versions[:-1], versions[1:], strict=True):
-            assert json.loads(child.get_instance(source).get_property("view").value) == _encoded_version(before)
-            assert json.loads(child.get_instance(target).get_property("view").value) == _encoded_version(after)
+            assert child.get_instance(source).get_property("view").value == _encoded_version(before)
+            assert child.get_instance(target).get_property("view").value == _encoded_version(after)
         for target, source in zip(targets[:-1], sources[1:], strict=True):
             previous = child.get_instance(target)
             following = child.get_instance(source)
@@ -204,7 +204,7 @@ def test_cow_local_three_edge_chain_keeps_its_frozen_parent_and_replays(native_c
         assert accepted_instance.get_property("concept").value == concept_id
         assert accepted_instance.get_property("source_schema").value == sources[0]
         assert accepted_instance.get_property("target_schema").value == targets[-1]
-        assert json.loads(properties["source_version"]) == _encoded_version(local_source)
+        assert properties["source_version"] == _encoded_version(local_source)
         assert json.loads(properties["path"]) == heads
         accepted_values = child.record(record)
         assert set(accepted_values["properties"]) == {

@@ -12,8 +12,10 @@ from gyldan_core import HandleEnum, NotAcceptable, PropertyKey, PropertyType, Pr
 from gyldan_core.migrations import encode_key, encode_version
 from gyldan_shared import Catalog
 
-from test_map_order_integration import _assert_rebuilt, _displace, _entries, _property
-from test_map_order_review import _change_shape, _put_number
+from test_map_order_integration import (
+    _assert_rebuilt, _displace, _entries, _legacy_map_edit, _legacy_map_shape, _property,
+)
+from test_map_order_review import _put_number
 
 
 @dataclass(frozen=True)
@@ -22,7 +24,7 @@ class RecordedRow:
     change: int
     scope: str
     definition: str
-    before: list
+    before: str
     key: list
     incarnation: tuple
     placement: tuple
@@ -48,11 +50,9 @@ def _rows(path, database, record, journal):
 
 
 def _positions(path, database, record, version):
-    coordinates = [field for layer in version.layers
-                   for field in (layer.handle_uuid, str(layer.change_number))]
     result = subprocess.run(
         [os.environ["GYLDAN_SHARED_PY_FIXTURE"], "effective-map-positions",
-         str(path).encode().hex(), database, record, "numbers", *coordinates],
+         str(path).encode().hex(), database, record, "numbers", version.to_text()],
         check=True, capture_output=True, text=True,
     )
     positions = {}
@@ -77,6 +77,15 @@ def _replace(objects, concept, definition=None):
         objects.get_concept(concept).properties["numbers"] = (
             objects.get(definition) if definition else _property(objects, "numbers", "bigint", shape="map")
         )
+
+
+def _legacy_replace(path, database, handle, concept, definition=None, *, shape="map"):
+    objects = ObjectHandle(handle)
+    if definition is None:
+        with objects.transaction():
+            definition = instance_id(_property(objects, "numbers", "bigint", shape=shape))
+    subject = instance_id(objects.get_concept(concept))
+    _legacy_map_edit(path, database, handle, ("bind", subject, "numbers", definition))
 
 
 def _adopt_link(context, concept):
@@ -125,9 +134,10 @@ def test_root_rebind_records_each_exact_surviving_overlay_position(native_catalo
             definition = _property(objects, "numbers", "bigint", shape="list")
             topic.properties["numbers"] = definition
             definition_id = instance_id(definition)
-            if rebind.endswith("-merge"):
-                replacement = _property(objects, "numbers", "bigint", shape="map")
-                replacement_id = instance_id(replacement)
+            replacement = _property(
+                objects, "numbers", "bigint", shape="list" if rebind == "list" else "map",
+            )
+            replacement_id = instance_id(replacement)
         with objects.transaction():
             record = instance_id(objects.create("CarriedRebind"))
         with root.transaction():
@@ -135,7 +145,7 @@ def test_root_rebind_records_each_exact_surviving_overlay_position(native_catalo
                 _put_number(root, record, key, key)
         overlay = root.create_handle(HandleEnum.OVERLAY)
         overlay_id = overlay.get_id()
-        _change_shape(overlay, "CarriedRebind", "map")
+        _legacy_map_shape(path, identity, overlay, "CarriedRebind", "map")
         context = ObjectHandle(overlay)
         with context.transaction():
             links = context.get_concept("CarriedRebind").properties
@@ -168,22 +178,22 @@ def test_root_rebind_records_each_exact_surviving_overlay_position(native_catalo
                 return (handle.merge() if rebind == "full-merge" else
                         handle.merge_to_parent({PropertyKey(topic_id, "properties", "numbers")}))
 
-            merged = merge(branch)
-        else:
-            with objects.transaction():
-                if rebind == "membership":
-                    item = root.get_instance(record)
-                    item.remove_keyed_property("numbers", 3)
-                    item.remove_keyed_property("numbers", 8)
-                    _put_number(root, record, 8, 8)
-                    _put_number(root, record, 13, 13)
-                replacement = _property(objects, "numbers", "bigint",
-                                        shape="list" if rebind == "list" else "map")
-                objects.get_concept("CarriedRebind").properties["numbers"] = replacement
-                replacement_id = instance_id(replacement)
+            prior_version = root.get_version()
+            prior_rows = _rows(path, identity, record, root_id)
+            with pytest.raises(NotAcceptable, match="migration_conflict"):
+                merge(branch)
+            assert root.get_version() == prior_version
+            assert _rows(path, identity, record, root_id) == prior_rows
+            assert _entries(overlay, record) == original
+        edits = []
+        if rebind == "membership":
+            edits = [("number", record, 3, "absent"), ("number", record, 8, "absent"),
+                     ("number", record, 8, 8), ("number", record, 13, 13)]
+        edits.append(("bind", topic_id, "numbers", replacement_id))
+        _legacy_map_edit(path, identity, root, *edits)
         published = root.get_version()
         if rebind.endswith("-merge"):
-            assert merge(branch) == merged == published.layers[0].change_number
+            assert merge(branch) == published.layers[0].change_number
         accepted_rows = _rows(path, identity, record, root_id)
         carried = [row for row in accepted_rows if row.scope == overlay_id]
         if rebind == "membership":
@@ -230,7 +240,7 @@ def test_root_rebind_records_each_exact_surviving_overlay_position(native_catalo
         if rebind.endswith("-merge"):
             root = database.get_handle("main")
             branch = next(handle for handle in root.iterator() if handle.get_id() == branch_id)
-            assert merge(branch) == merged
+            assert merge(branch) == published.layers[0].change_number
         fixed = overlay.at(overlay.get_version())
         context = ObjectHandle(overlay)
         key = expected[0][0]
@@ -260,16 +270,16 @@ def test_rebind_keeps_eligible_positions_in_older_overlay(native_catalog, earlie
         overlay = root.create_handle(HandleEnum.OVERLAY)
         overlay_id = overlay.get_id()
         context = ObjectHandle(overlay)
-        _change_shape(overlay, concept, "map")
+        _legacy_map_shape(path, identity, overlay, concept, "map")
         _adopt_link(context, concept)
         with objects.transaction():
             _put_number(root, record, 1, 41)
             root.get_instance(definition).set_property("shape", PropertyValue("map", PropertyType.STRING))
         if earlier == "overlay-activation":
-            _replace(context, concept)
+            _legacy_replace(path, identity, overlay, concept)
             _replace(context, concept, definition)
         elif earlier == "earlier-root-carry":
-            _replace(objects, concept)
+            _legacy_replace(path, identity, root, concept)
             assert len([row for row in _rows(path, identity, record, root_id)
                         if row.scope == overlay_id]) == 4
             _replace(objects, concept, definition)
@@ -285,9 +295,9 @@ def test_rebind_keeps_eligible_positions_in_older_overlay(native_catalog, earlie
             survivor = tuple(item for item in wanted if item[0] != 1)
         assert overlay.get_version().layers[0].change_number > previous.layers[0].change_number
         assert _entries(overlay, record) == survivor
-        _replace(objects, concept)
+        _legacy_replace(path, identity, root, concept)
         newer = root.get_version()
-        joined = Version((previous.layers[0], *newer.layers))
+        joined = Version.compose(previous.layers[0], [(HandleEnum.OVERLAY, newer)])
         new_rows = [row for row in _rows(path, identity, record, root_id)
                     if row.scope == overlay_id and row.change == newer.layers[0].change_number]
         if earlier == "lower-activation":
@@ -328,7 +338,7 @@ def test_tombstoned_live_key_keeps_its_earlier_lower_activation_in_a_mixed_captu
         overlay = root.create_handle(HandleEnum.OVERLAY)
         overlay_id = overlay.get_id()
         context = ObjectHandle(overlay)
-        _change_shape(overlay, concept, "map")
+        _legacy_map_shape(path, identity, overlay, concept, "map")
         _adopt_link(context, concept)
         with root.transaction():
             _put_number(root, record, 1, 41)
@@ -341,11 +351,8 @@ def test_tombstoned_live_key_keeps_its_earlier_lower_activation_in_a_mixed_captu
         with context.transaction():
             del context.get(record).numbers[1]
         survivor = tuple(pair for pair in wanted if pair[0] != 1)
-        with objects.transaction():
-            objects.get_concept(concept).properties["numbers"] = _property(
-                objects, "numbers", "bigint", shape=shape,
-            )
-        mixed = Version((original.layers[0], *root.get_version().layers))
+        _legacy_replace(path, identity, root, concept, shape=shape)
+        mixed = Version.compose(original.layers[0], [(HandleEnum.OVERLAY, root.get_version())])
         assert _entries(overlay, record) == survivor
         assert _entries(overlay.at(original), record) == _entries(overlay.at(mixed), record) == wanted
         assert not any(row.scope == overlay_id for row in _rows(path, identity, record, root_id))
@@ -353,7 +360,7 @@ def test_tombstoned_live_key_keeps_its_earlier_lower_activation_in_a_mixed_captu
             root.get_instance(record).remove_keyed_property("numbers", 1)
         with root.transaction():
             _put_number(root, record, 1, 41)
-        replaced = Version((original.layers[0], *root.get_version().layers))
+        replaced = Version.compose(original.layers[0], [(HandleEnum.OVERLAY, root.get_version())])
         assert dict(_entries(overlay.at(replaced), record)) == dict(wanted)
 
     def verify(database):
@@ -403,7 +410,7 @@ def test_root_without_owner_activation_does_not_record_a_carry(native_catalog):
         wanted = ((8, 8), (3, 3), (0, 0))
         assert _entries(overlay, record) == wanted
         assert _entries(root, record) == ()
-        _replace(objects, concept)
+        _legacy_replace(path, identity, root, concept)
         assert _entries(overlay, record) == wanted
         assert _rows(path, identity, record, root_id) == []
 
@@ -417,8 +424,8 @@ def test_root_without_owner_activation_does_not_record_a_carry(native_catalog):
 
 
 @pytest.mark.performance
-def test_carry_over_native_replay_budget_refuses_entire_rebind(tmp_path):
-    path = tmp_path
+def test_carry_over_native_replay_budget_refuses_entire_rebind(native_catalog):
+    path, _, _, _ = native_catalog
     catalog = Catalog(path)
     concept = "OversizedCarry"
     with catalog.create("oversized", directory_durability="allow_best_effort") as database:
@@ -427,6 +434,8 @@ def test_carry_over_native_replay_budget_refuses_entire_rebind(tmp_path):
         root_id = root.get_id()
         objects = ObjectHandle(root)
         record, _ = _collection(objects, concept, "list")
+        with objects.transaction():
+            replacement = instance_id(_property(objects, "numbers", "bigint", shape="map"))
         # One scope fits the default budget. Six copies of at least 23
         # encoded items per entry exceed the 500,000-item limit.
         keys = tuple(range(3700))
@@ -436,7 +445,7 @@ def test_carry_over_native_replay_budget_refuses_entire_rebind(tmp_path):
         overlays = {}
         for _ in range(5):
             overlay = root.create_handle(HandleEnum.OVERLAY)
-            _change_shape(overlay, concept, "map")
+            _legacy_map_shape(path, identity, overlay, concept, "map")
             _adopt_link(ObjectHandle(overlay), concept)
             overlays[overlay.get_id()] = overlay
         with objects.transaction():
@@ -447,9 +456,9 @@ def test_carry_over_native_replay_budget_refuses_entire_rebind(tmp_path):
         before = _rows(path, identity, record, root_id)
         assert len(before) == len(keys) + 1
 
-        with pytest.raises(NotAcceptable) as refusal:
-            _replace(objects, concept)
-        assert refusal.value.reason == "value_too_large"
+        with pytest.raises(subprocess.CalledProcessError, match="non-zero") as refusal:
+            _legacy_replace(path, identity, root, concept, replacement)
+        assert "value exceeds storage limit" in refusal.value.stderr
         assert root.get_version() == selected
         assert {key: overlay.get_version() for key, overlay in overlays.items()} == versions
         assert _rows(path, identity, record, root_id) == before

@@ -78,6 +78,9 @@ def parser():
                         help="hide creation warnings on stderr")
     commands.add_parser("databases", help="inventory this catalog")
     commands.add_parser("info", help="show database identity and current handle version")
+    audit = commands.add_parser("audit-structure", help="check live structural bindings in readable captures")
+    audit.add_argument("--scope", action="append", default=[], metavar="UUID",
+                       help="limit evidence to these handle IDs (repeatable)")
     commands.add_parser("versions", help="list committed changes in the selected handle, newest first")
     for command, help_text in (("concepts", "list concept definitions"), ("list", "list instances of a concept"),
                                ("show", "show one instance by UUID")):
@@ -204,7 +207,7 @@ def execute(args):
                 for warning in database.creation_warnings:
                     print(f"gyldan-shared: warning: {warning.message} ({warning.path})", file=sys.stderr)
             return {"database_id": database.database_id(), "name": args.name,
-                    "version": database.get_handle(args.handle).version}
+                    "version": database.get_handle(args.handle).version.to_text()}
     write = args.command in {"define", "add", "set", "remove-property", "folders-install",
                              "folder-create", "folder-add", "folder-remove"}
     # Validate caller JSON before opening native storage or starting an attempt.
@@ -231,8 +234,10 @@ def execute(args):
             if change is None:
                 raise ValueError("no previous committed change")
             handle = handle.at(change)
+        if args.command == "audit-structure":
+            return handle.audit_structure(scope=tuple(args.scope))
         if args.command == "info":
-            return {"database_id": database.database_id(), "version": handle.version}
+            return {"database_id": database.database_id(), "version": handle.version.to_text()}
         if args.command == "versions":
             return list(handle.versions())
         if args.command in {"concepts", "list"}:

@@ -5,7 +5,7 @@ script and CLI helpers. The C++ Engine owns validation, storage and history.
 """
 from contextlib import contextmanager
 
-from gyldan_core import StagingIOError
+from gyldan_core import StagingIOError, Version
 from gyldan_core.migrations import in_migration_callback, reject_migration_reentry
 
 
@@ -23,12 +23,12 @@ class NativeHandle:
 
     @property
     def version(self):
-        """Complete captured ancestry as (handle UUID, change number) pairs."""
-        return tuple(self._call("version"))
+        """Exact rooted capture, including link order and visibility boundaries."""
+        return Version.from_bytes(self._call("version"))
 
     @property
     def change(self):
-        return self.version[0][1]
+        return self.version.layers[0].change_number
 
     def at(self, change):
         """Read-only view at a committed, receiver-local change number."""

@@ -49,6 +49,50 @@ enum class FixtureTransition { split, combine };
 // test storage. The Python extension has no unguarded publication route.
 struct MigrationFixtureAccess {
     template <class Engine, class Journal>
+    static void publish_legacy_map(Engine &engine, Journal journal,
+                                   std::shared_ptr<const c::ViewGuard> guard,
+                                   c::Uuid target, const std::vector<SlotDelta> &edits) {
+        const auto session =
+            engine.make_session(f::SystemUuidSource{}, std::move(journal), std::move(guard));
+        const auto root = session->database->root;
+        if (!root) {
+            throw std::invalid_argument("map fixture requires a committed root");
+        }
+        std::vector<c::Handle> pending{session->root(root->label)};
+        while (!pending.empty()) {
+            auto selected = std::move(pending.back());
+            pending.pop_back();
+            if (selected.uuid() != target) {
+                const auto children = selected.children();
+                pending.insert(pending.end(), children.begin(), children.end());
+                continue;
+            }
+            const auto unit = session->database->units.at(target);
+            const auto endpoint = session->endpoint(unit, {});
+            session->start(unit, endpoint);
+            auto &transaction = *endpoint->transaction->logical;
+            for (const auto &edit : edits) {
+                if (edit.value) {
+                    transaction.set(edit.slot, *edit.value);
+                } else {
+                    transaction.remove(edit.slot);
+                }
+            }
+            using Session = std::remove_reference_t<decltype(*session)>;
+            const typename Session::Handle handle(session, unit);
+            // Keep the original map placement frontier while authoring
+            // bindings that the newer ordinary structural gate refuses.
+            session->commit(unit, endpoint, [&](const auto &logical, auto &frontier) {
+                return handle.guard_direct_migration_tail(logical.base_view(), logical.view(), {},
+                                                          &frontier, false);
+            });
+            session->close_session();
+            return;
+        }
+        throw std::invalid_argument("unknown map fixture handle");
+    }
+
+    template <class Engine, class Journal>
     static void inspect_placement(Engine &engine, Journal journal,
                                   std::shared_ptr<const c::ViewGuard> guard, const c::Version &version,
                                   c::Uuid instance, std::string_view property) {
@@ -58,17 +102,23 @@ struct MigrationFixtureAccess {
         if (!root) {
             throw std::invalid_argument("placement fixture requires a committed root");
         }
-        auto selected = session->root(root->label);
-        const auto &layers = version.layers();
-        for (auto index = layers.size() - 1; index != 0; --index) {
-            const auto children = selected.children();
-            const auto child = std::ranges::find(children, layers[index - 1].handle, &c::Handle::uuid);
+        const auto selected = version.layers().front().handle;
+        auto owner = session->root(root->label);
+        std::vector<c::Uuid> owners;
+        auto index = version.graph().nodes.size() - 1;
+        while (!version.graph().nodes[index].links.empty()) {
+            owners.push_back(version.layer(index).handle);
+            index = static_cast<std::size_t>(version.graph().nodes[index].links.front().target);
+        }
+        for (auto at = owners.rbegin(); at != owners.rend(); ++at) {
+            const auto children = owner.children();
+            const auto child = std::ranges::find(children, *at, &c::Handle::uuid);
             if (child == children.end()) {
                 throw std::invalid_argument("placement fixture version child");
             }
-            selected = *child;
+            owner = *child;
         }
-        const auto unit = session->database->units.at(selected.uuid());
+        const auto unit = session->database->units.at(selected);
         const auto view = session->with_storage_admission([&] {
             return session->database->historical(unit, version);
         });
@@ -165,13 +215,8 @@ struct MigrationFixtureAccess {
         const auto target_at_publication = [&](const auto &selected) {
             auto target_schema = *selected.target;
             if (selected.affected) {
-                auto layers = selected.source->anchor.layers();
-                const auto publisher = std::ranges::find(layers, unit->id, &c::LayerChange::handle);
-                if (publisher == layers.end()) {
-                    throw std::invalid_argument("fixture binding lacks publisher ancestry");
-                }
-                publisher->change = next_change;
-                target_schema.anchor = c::Version(std::move(layers));
+                target_schema.anchor = migration::publication_detail::publication_anchor(
+                    selected.source->anchor, unit->id, next_change);
             }
             return target_schema;
         };
@@ -218,9 +263,9 @@ struct MigrationFixtureAccess {
 };
 } // namespace gyldan::engine::detail
 
-void publish_fixture_transition(const std::filesystem::path &path, c::Uuid database_id,
-                                c::Uuid subject, std::string manifest,
-                                gyldan::engine::detail::FixtureTransition transition) {
+template <class Publish>
+decltype(auto) publish_fixture(const std::filesystem::path &path, c::Uuid database_id,
+                               Publish &&publish) {
     auto folder = f::DiskFolders{}.open(f::FolderPath::from_native(path));
     const auto database = s::DatabaseId::from_uuid(database_id);
     const auto selected =
@@ -237,10 +282,8 @@ void publish_fixture_transition(const std::filesystem::path &path, c::Uuid datab
     auto journal = s::JournalRouter(
         [factory = native.factory](c::Uuid unit) { return factory.journal_binding(unit); },
         s::SessionJournalSink{native.factory.control()});
-    const auto migration = gyldan::engine::detail::MigrationFixtureAccess::publish(
-        native.engine, std::move(journal), native.factory.control()->guard(s::ViewUse::retained),
-        subject, std::move(manifest), transition);
-    std::cout << migration.text() << '\n';
+    return std::forward<Publish>(publish)(native.engine, std::move(journal),
+                                          native.factory.control()->guard(s::ViewUse::retained));
 }
 
 void inspect_activation_recipes(const std::filesystem::path &path, c::Uuid database_id,
@@ -341,16 +384,11 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (command == "effective-map-positions") {
-            if (argc < 8 || argc % 2 != 0 || !is_fixture_directory(root)) {
+            if (argc != 7 || !is_fixture_directory(root)) {
                 return 4;
             }
-            std::vector<c::LayerChange> layers;
-            for (auto index = 6; index < argc; index += 2) {
-                layers.push_back({c::Uuid::parse(argv[index]),
-                                  c::ChangeNumberCodec::from_external(std::stoull(argv[index + 1]))});
-            }
             inspect_map_placement(path, c::Uuid::parse(argv[3]), c::Uuid::parse(argv[4]), argv[5],
-                                  c::Version(std::move(layers)));
+                                  c::Version::from_text(argv[6]));
             return 0;
         }
         if (command == "publish-split" || command == "publish-combine") {
@@ -359,10 +397,44 @@ int main(int argc, char **argv) {
             }
             const auto manifest = decoded(argv[5]);
             using gyldan::engine::detail::FixtureTransition;
-            publish_fixture_transition(
-                path, c::Uuid::parse(argv[3]), c::Uuid::parse(argv[4]),
-                std::string(reinterpret_cast<const char *>(manifest.data()), manifest.size()),
-                command == "publish-split" ? FixtureTransition::split : FixtureTransition::combine);
+            const auto migration = publish_fixture(path, c::Uuid::parse(argv[3]),
+                [&](auto &engine, auto journal, auto guard) {
+                    return gyldan::engine::detail::MigrationFixtureAccess::publish(
+                        engine, std::move(journal), std::move(guard), c::Uuid::parse(argv[4]),
+                        std::string(reinterpret_cast<const char *>(manifest.data()), manifest.size()),
+                        command == "publish-split" ? FixtureTransition::split : FixtureTransition::combine);
+                });
+            std::cout << migration.text() << '\n';
+            return 0;
+        }
+        if (command == "publish-legacy-map") {
+            if (argc < 9 || (argc - 5) % 4 != 0 || !is_fixture_directory(root)) {
+                return 4;
+            }
+            std::vector<gyldan::engine::SlotDelta> edits;
+            for (auto index = 5; index < argc; index += 4) {
+                const std::string_view operation(argv[index]);
+                const auto record = c::Uuid::parse(argv[index + 1]);
+                const std::string payload(argv[index + 3]);
+                if (operation == "shape" && (payload == "list" || payload == "map")) {
+                    edits.push_back({{record, "shape", c::Key::none()}, c::Value::string(payload)});
+                } else if (operation == "bind") {
+                    edits.push_back({{record, "properties", c::Key::text(argv[index + 2])},
+                                     c::Value::reference(c::Uuid::parse(payload))});
+                } else if (operation == "number") {
+                    const auto key = c::Key::integer(c::BigInt::from_int64(std::stoll(argv[index + 2])));
+                    const auto value = payload == "absent"
+                        ? std::nullopt
+                        : std::optional(c::Value::bigint(c::BigInt::from_int64(std::stoll(payload))));
+                    edits.push_back({{record, "numbers", key}, value});
+                } else {
+                    return 4;
+                }
+            }
+            publish_fixture(path, c::Uuid::parse(argv[3]), [&](auto &engine, auto journal, auto guard) {
+                gyldan::engine::detail::MigrationFixtureAccess::publish_legacy_map(
+                    engine, std::move(journal), std::move(guard), c::Uuid::parse(argv[4]), edits);
+            });
             return 0;
         }
         if (argc != 4 || std::string_view(argv[1]) != "seed") {

@@ -15,7 +15,9 @@ from gyldan_core import (
 from gyldan_core import PropertyType as T
 from gyldan_core import PropertyValue as V
 from gyldan_core.conformance.cases import ModelCases
-from gyldan_core.conformance.layer_cases import LayerCases
+from gyldan_core.conformance.layer_cases import (
+    LayerCases, _assert_legacy_fallback_refusal_and_repair, _legacy_fallback_fixture,
+)
 from gyldan_core.conformance.lens_cases import LensCases
 from gyldan_core.conformance.query_cases import QueryCases
 import gyldan_shared as shared
@@ -267,28 +269,27 @@ class TestNativeModel(ModelCases):
     pass
 
 
-class TestNativeLayers:
-    # CORE-144 currently supports one parent. The reference-provider cases
-    # for multiple parents describe a deferred extension, not this contract.
-    test_history_validation_and_transaction_version_cutoff = (
-        LayerCases.test_history_validation_and_transaction_version_cutoff
-    )
-    test_per_layer_history_never_orders_unrelated_counters = (
-        LayerCases.test_per_layer_history_never_orders_unrelated_counters
-    )
-    test_derived_lookup_option_fallback_and_keyed_store_write = (
-        LayerCases.test_derived_lookup_option_fallback_and_keyed_store_write
-    )
-    test_created_instances_lists_each_changes_creations = (
-        LayerCases.test_created_instances_lists_each_changes_creations
-    )
+class TestNativeLayers(LayerCases):
+    pass
 
-    def test_multiple_parents_preserve_native_unsupported_refusal(self, storage_factory):
-        root = storage_factory().get_handle("root")
-        left = root.create_handle(HandleEnum.OVERLAY)
-        right = root.create_handle(HandleEnum.OVERLAY)
-        with pytest.raises(NotAllowed, match="unsupported"):
-            left.create_handle(HandleEnum.OVERLAY, parents=(right,))
+
+def test_replayed_incompatible_binding_allows_only_the_unchanged_pair_or_repair(native_catalog):
+    from test_map_order_integration import _assert_rebuilt, _displace, _legacy_map_edit
+
+    path, identity, _, _ = native_catalog
+    catalog = shared.Catalog(path)
+    with catalog.open(database_id=identity) as database:
+        root = database.get_handle()
+        child, concept, parent, local, replacement = _legacy_fallback_fixture(root)
+        root_id, child_id = root.get_id(), child.get_id()
+        _legacy_map_edit(path, identity, child, ("bind", concept, "sample", local))
+
+    working_sets = _displace(catalog, path, identity, root_id, child_id)
+    with catalog.open(database_id=identity) as database:
+        root = database.get_handle()
+        child = next(handle for handle in root.iterator() if handle.get_id() == child_id)
+        _assert_legacy_fallback_refusal_and_repair(root, child, concept, parent, local, replacement)
+    _assert_rebuilt(working_sets)
 
 
 @pytest.mark.parametrize("identity", [ROOT_CONCEPT_ID, ROOT_PROPERTY_CONCEPT_ID])
@@ -312,7 +313,7 @@ def test_bootstrap_revision_follows_selected_layer(storage_factory, identity):
     assert child.last_change_number(identity, layer_uuid=root.get_id()) == root_zero
     with pytest.raises(NotThere) as error:
         root.last_change_number(identity, layer_uuid=child.get_id())
-    assert error.value.reason == "layer"
+    assert error.value.reason == "unknown_branch"
     with pytest.raises(NotAcceptable) as error:
         root.last_change_number(identity, layer_uuid="invalid")
     assert error.value.reason == "invalid_uuid"

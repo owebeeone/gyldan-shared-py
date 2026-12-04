@@ -255,10 +255,19 @@ class Convert:
     assert _activation_recipes(path, identity, record) == recipes
 
 
-def _change_shape(handle, shape):
-    objects = ObjectHandle(handle)
-    with objects.transaction():
-        objects.get_concept("OrderedOverlay").properties["numbers"].shape = shape
+def _legacy_map_edit(path, database, handle, *edits):
+    """Author pre-guard binding history using the disposable native fixture."""
+    return subprocess.run(
+        [os.environ["GYLDAN_SHARED_PY_FIXTURE"], "publish-legacy-map",
+         str(path).encode().hex(), database, handle.get_id(),
+         *(str(field) for edit in edits for field in edit)],
+        check=True, capture_output=True, text=True,
+    )
+
+
+def _legacy_map_shape(path, database, handle, concept, shape):
+    definition = ObjectHandle(handle).get_concept(concept).properties["numbers"]
+    _legacy_map_edit(path, database, handle, ("shape", instance_id(definition), "", shape))
 
 
 def _put_number(handle, record, key, value):
@@ -278,8 +287,9 @@ def test_committed_list_update_preserves_a_stable_overlay_map_position(native_ca
             record = instance_id(objects.create("OrderedOverlay", numbers=[0, 1, 2]))
         overlay = root.create_handle(HandleEnum.OVERLAY)
         overlay_id = overlay.get_id()
-        _change_shape(overlay, "map")
-        _change_shape(root, "map")
+        _legacy_map_shape(path, identity, overlay, "OrderedOverlay", "map")
+        with objects.transaction():
+            objects.get_concept("OrderedOverlay").properties["numbers"].shape = "map"
 
         child = root.create_handle(HandleEnum.COW)
         child_objects = ObjectHandle(child)
@@ -296,7 +306,7 @@ def test_committed_list_update_preserves_a_stable_overlay_map_position(native_ca
         historical = overlay.at(overlay.get_version())
         prior = ((1, 1), (2, 2), (0, 17), (3, 3))
         assert _entries(overlay, record) == prior
-        _change_shape(root, "list")
+        _legacy_map_shape(path, identity, root, "OrderedOverlay", "list")
         assert _entries(overlay, record) == prior
         root.start_transaction()
         _put_number(root, record, 0, 18)

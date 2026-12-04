@@ -41,7 +41,7 @@ def test_native_schema_records_folders_history_and_reopen(native_catalog):
             handle.at(old).start_transaction()
         assert len(handle.records("Book", limit=1)) == 1
         assert handle.records("Book", offset=1) == []
-        assert handle.version[0][1] == old + 1
+        assert handle.version.layers[0].change_number == old + 1
     with pytest.raises(RuntimeError, match="closed"):
         handle.record(book)
     with shared.Catalog(path).open(database_id=identity, read_only=True) as reopened:

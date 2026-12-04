@@ -650,10 +650,7 @@ def test_native_late_nested_overlay_replays_exact_inherited_binding(native_catal
         assert receipt_instance.get_property("target_schema").value == target
         assert receipt_instance.get_property("source_schema") == binding.get_property("source_schema")
         assert json.loads(receipt_instance.get_property("path").value) == [transition_id]
-        assert json.loads(receipt_instance.get_property("source_version").value) == [
-            [layer.handle_uuid, str(layer.change_number)]
-            for layer in invocation.source_capture.version.layers
-        ]
+        assert receipt_instance.get_property("source_version").value == invocation.source_capture.version.to_text()
         child.commit()
         configure_runner(ObjectHandle(child), None)
         assert not root_runner.records

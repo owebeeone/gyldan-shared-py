@@ -140,7 +140,10 @@ def test_default_validator_policy_blocks_the_same_reopened_overlay_record(
         record_id = instance_id(record)
         target = prepare_schema_change(handle, strict).proposal
         typed = MigrationProposal(target.subject_concept, target.name, target.target_graph)
-        intermediate = backend.create_handle(HandleEnum.OVERLAY)
+        owner = backend.create_handle(HandleEnum.COW)
+        intermediate = owner.create_handle(links=[(owner, HandleEnum.OVERLAY), (backend, HandleEnum.OVERLAY)])
+        assert intermediate.get_id() not in [child.get_id() for child in
+                                              (backend._wrap(capsule) for capsule in backend._core("children"))]
         intermediate_id = intermediate.get_id()
         live = intermediate.create_handle(HandleEnum.OVERLAY)
         frozen = intermediate.create_handle(HandleEnum.COW)
@@ -509,9 +512,10 @@ def test_preflight_does_not_recover_an_unopened_shared_overlay(native_catalog):
         backend = session.get_handle("root")
         publisher = ObjectHandle(backend)
         assert not tuple(files.glob(f"{stem}.w*.gyldan"))
-        with pytest.raises(NotAllowed) as refusal:
-            prepare_schema_change(publisher, proposal)
-        assert refusal.value.reason == "migration_scan_incomplete"
+        for policy in ("require_repair", "retain_existing"):
+            with pytest.raises(NotAllowed) as refusal:
+                prepare_schema_change(publisher, {**proposal, "validator_policy": policy})
+            assert refusal.value.reason == "migration_scan_incomplete"
         assert not backend.in_transaction()
         assert not tuple(files.glob(f"{stem}.w*.gyldan"))
         assert journal.read_bytes() == journal_before
