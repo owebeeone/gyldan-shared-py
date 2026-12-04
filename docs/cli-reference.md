@@ -89,7 +89,7 @@ Property definitions can be type-name strings or metadata objects:
 }
 ```
 
-Type names are `string`, `number`, `bigint`, `boolean`, `null`,
+Type names are `string`, `bytes`, `number`, `bigint`, `boolean`, `null`,
 `concept_instance` and `unknown`. Shorthand properties are optional. Metadata
 also accepts `default`, `shape`, `element_type` and `value_type`; native Engine
 validation remains authoritative. Reference targets name visible concepts.
@@ -105,12 +105,17 @@ Record values support JSON scalars and explicit tagged values:
 | `true`, `false` | Boolean |
 | `null` | Explicit null |
 | `{"$bigint":"1267650600228229401496703205376"}` | Arbitrary-size integer |
+| `{"$bytes":"AP8="}` | Two bytes with values 0 and 255 |
 | `{"$ref":"target-uuid"}` | Reference |
 | `{"$ref":null}` | Targetless reference, distinct from null |
 
 For an arbitrary-size integer, use the bigint tag rather than a bare JSON
 integer. The CLI rejects duplicate JSON field names, bare NaN or Infinity
 constants, and JSON numbers that overflow to infinity.
+
+The `$bytes` tag uses canonical padded base64. Use `{"$bytes":""}` for an
+empty bytes value. The tag can appear in `add` and `set` values and in a
+property default in `define`.
 
 The `$real` tag carries the exact nonfinite IEEE 754 binary64 bits as 16
 hexadecimal digits, most significant byte first. For example,
@@ -182,7 +187,7 @@ gyldan-journal-upgrade SOURCE DESTINATION [--database NAME] [--rebuild-segments]
 ```
 
 Run this command when opening a catalog reports `journal_upgrade_required`
-or prints “Journal record format 1 requires an upgrade. Run
+or prints “Journal record format requires an upgrade. Run
 gyldan-journal-upgrade.” Close the source database before running the command.
 Pass the catalog directory that contains `.gyldan` as `SOURCE`, and choose a
 new directory outside the source catalog under an existing parent for
@@ -269,8 +274,9 @@ with Catalog("./upgraded-data").open(
 
 | Source journal framing | Source logical records | Result |
 | --- | --- | --- |
-| 1 | 1 | Converted to framing 1, records 2. |
-| 1 | 2 | Current format. Copied unchanged during a catalog upgrade. |
+| 1 | 1 | Converted to framing 1, records 3, with positions assigned to legacy map keys. |
+| 1 | 2 | Converted to framing 1, records 3, preserving recorded map positions. |
+| 1 | 3 | Current format. Copied unchanged during a catalog upgrade. |
 | Unrecognized framing or records | Any unrecognized version | The converter reports the unsupported format. |
 
 Conversion preserves committed history and identities, including retained

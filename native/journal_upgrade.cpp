@@ -19,9 +19,8 @@ using Reader = journal::JournalReader<files::DiskFile>;
 using LegacyRanks = std::map<std::tuple<core::Uuid, std::string, core::Key>, std::uint64_t>;
 using SourceLease = shared::Authority<files::DiskFolder>::Lease;
 
-// Both versions use the same envelope and field IDs. V1 Set omits fields 5-7
-// and V1 CommitBody omits field 5. Reproduce that exact source encoding before
-// applying the v2 semantic validators to the translated owning documents.
+// V1 Set omits fields 5-7 and V1 CommitBody omits field 5. Reproduce the source
+// encoding before applying the semantic validators to the translated documents.
 base::Bytes legacy_set_bytes(const taut::Record &record) {
     taut::Buf out;
     out.map(10);
@@ -47,6 +46,13 @@ base::Bytes legacy_set_bytes(const taut::Record &record) {
     return out.encoded_bytes();
 }
 
+void require_previous_value_kinds(const taut::Record &record) {
+    if ((record.set && record.set->value.kind == taut::ValueKind::Bytes) ||
+        (record.set_store && record.set_store->value.kind == taut::ValueKind::Bytes)) {
+        throw base::Damaged(base::Damage::unknown_kind, "byte string value in older journal format");
+    }
+}
+
 core::Record convert_record(const base::Bytes &bytes, core::Uuid origin, LegacyRanks &ranks,
                             const core::DecodeLimits &limits) {
     core::record_detail::Preflight(bytes, limits).run();
@@ -55,6 +61,7 @@ core::Record convert_record(const base::Bytes &bytes, core::Uuid origin, LegacyR
     if (!wire) {
         core::record_detail::fail(wire.error);
     }
+    require_previous_value_kinds(wire.value);
     if (wire.value.kind != core::RecordKind::Set) {
         return core::Record::decode(bytes, limits);
     }
@@ -101,7 +108,9 @@ struct History {
     bool header_only = false;
 };
 
-enum class SourceEncoding { legacy, current };
+enum class SourceEncoding : unsigned { v1 = 1, v2 = 2, current = 3 };
+static_assert(static_cast<unsigned>(SourceEncoding::current) ==
+              core::NumericCodec::to_external(core::record_encoding_version));
 
 SourceEncoding supported_encoding(const journal::JournalHeader &format) {
     const auto current = shared::application_journal_header();
@@ -109,7 +118,8 @@ SourceEncoding supported_encoding(const journal::JournalHeader &format) {
         return SourceEncoding::current;
     }
     if (shared::is_previous_journal_encoding(format)) {
-        return SourceEncoding::legacy;
+        return format.records == journal::RecordEncoding::of(1) ? SourceEncoding::v1
+                                                                : SourceEncoding::v2;
     }
     throw shared::DatabaseRefused(shared::Refusal::unsupported_format);
 }
@@ -145,8 +155,14 @@ History read_history(files::DiskFolder &folder, catalog::KnownFile known, Source
     const auto ended = reader.for_each_committed(
         [&](const journal::CommittedTransaction &transaction) {
             const auto decoded = [&] {
-                if (encoding == SourceEncoding::current) {
-                    return shared::decode_change(transaction, owner, mark, limits);
+                if (encoding != SourceEncoding::v1) {
+                    auto change = shared::decode_change(transaction, owner, mark, limits);
+                    if (encoding == SourceEncoding::v2) {
+                        for (const auto &record : change.records) {
+                            require_previous_value_kinds(record.wire());
+                        }
+                    }
+                    return change;
                 }
                 std::vector<core::Record> records;
                 records.reserve(transaction.records.size());
@@ -259,7 +275,7 @@ class ReplayConversion {
     }
 
     void publish(Receiver::Candidate &candidate) {
-        const auto evidence = encoding_ == SourceEncoding::legacy
+        const auto evidence = encoding_ == SourceEncoding::v1
             ? activations(candidate) : std::vector<core::MapActivation>{};
         if (!evidence.empty()) {
             candidate.header.commit = core::Commits::with_activations(candidate.header.commit,
@@ -604,7 +620,7 @@ std::vector<ConvertedDatabase> upgrade(const fs::path &requested_source,
         for (const auto &entry : input) {
             for (const auto &[unit, history] : entry.histories) {
                 (void)unit;
-                if (entry.database.encoding == SourceEncoding::legacy) {
+                if (entry.database.encoding != SourceEncoding::current) {
                     write_history(out.folder, history, entry.database.stem,
                                   options.journal_pending_limits);
                 } else {
@@ -722,7 +738,7 @@ int main(int argc, const char **argv) {
         const auto converted = upgrade(fs::path(decode(argv[1])), fs::path(decode(argv[2])), stem,
                                        options, offline_copy);
         for (const auto &database : converted) {
-            std::cout << (database.encoding == SourceEncoding::legacy ? "1" : "2") << '\t';
+            std::cout << static_cast<unsigned>(database.encoding) << '\t';
             write_hex(database.stem.text());
             std::cout << '\t';
             if (database.root_label) {

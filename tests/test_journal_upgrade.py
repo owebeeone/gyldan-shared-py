@@ -1,4 +1,4 @@
-"""Explicit upgrade of an actual format-1 native journal set."""
+"""Explicit upgrade of earlier native journal formats."""
 
 from hashlib import sha256
 import json
@@ -11,7 +11,7 @@ import subprocess
 import pytest
 
 from gyldan import ObjectHandle
-from gyldan_core import DatabaseRefused, TransactionStatus
+from gyldan_core import DatabaseRefused, PropertyType, PropertyValue, TransactionStatus
 from gyldan_shared import Catalog, TreeLayout, journal_upgrade
 from gyldan_shared.cli import main as shared_main
 from gyldan_shared.journal_upgrade import main
@@ -34,9 +34,8 @@ def test_native_upgrade_rejects_malformed_hex_path(tmp_path, hex_path):
     assert not destination.exists()
 
 
-@pytest.fixture
-def legacy_catalog(tmp_path):
-    fixture = Path(__file__).parent / "fixtures" / "journal-v1"
+def _closed_catalog(tmp_path, fixture_name):
+    fixture = Path(__file__).parent / "fixtures" / fixture_name
     expected = json.loads((fixture / "expected.json").read_text(encoding="utf-8"))
     source = tmp_path / "source-λ"
     files = source / ".gyldan"
@@ -46,6 +45,11 @@ def legacy_catalog(tmp_path):
     identity = expected["database_id"].replace("-", "")
     (files / f".gyldan-{identity}-open.lock").touch()
     return source, expected
+
+
+@pytest.fixture
+def legacy_catalog(tmp_path):
+    return _closed_catalog(tmp_path, "journal-v1")
 
 
 def _catalog_bytes(source):
@@ -91,6 +95,40 @@ def _map_keys(handle, record):
     return [key.value for key in ObjectHandle(handle).get(record).scores.keys()]
 
 
+@pytest.mark.parametrize("rebuild", [False, True])
+def test_upgrade_preserves_recorded_map_placements_from_format_2(tmp_path, rebuild):
+    source, expected = _closed_catalog(tmp_path, "journal-v2")
+    hashes = _catalog_bytes(source)
+    for path, digest in expected["journal_files"].items():
+        assert hashes[Path(path).name] == digest
+        assert _record_encoding((source / path).read_bytes()) == 2
+
+    for read_only in (False, True):
+        with pytest.raises(DatabaseRefused, match="Run gyldan-journal-upgrade") as refusal:
+            Catalog(source).open(name="legacy", read_only=read_only)
+        assert refusal.value.reason == "journal_upgrade_required"
+
+    destination = tmp_path / "upgraded"
+    arguments = [str(source), str(destination)]
+    if rebuild:
+        arguments.append("--rebuild-segments")
+    files = destination / ".gyldan"
+    try:
+        assert main(arguments) == 0
+        assert {_record_encoding(path.read_bytes()) for path in files.glob("*.jrnl")} == {3}
+        assert _catalog_bytes(source) == hashes
+        with Catalog(destination).open(name="legacy", read_only=rebuild) as database:
+            root = _check_history(database, expected)
+            record = expected["record_id"]
+            for handle in (root, *root.iterator()):
+                assert _map_keys(handle, record) == expected["views"][handle.get_id()]["map_keys"]
+            earlier = root.at(expected["older_version"][0][1])
+            assert _map_keys(earlier, record) == expected["older_map_keys"]
+    finally:
+        for path in files.glob("*.w*.gyldan"):
+            path.chmod(S_IWRITE)
+
+
 def test_upgrade_and_recover_a_real_legacy_catalog(tmp_path, legacy_catalog):
     source, expected = legacy_catalog
     hashes = _catalog_bytes(source)
@@ -109,6 +147,8 @@ def test_upgrade_and_recover_a_real_legacy_catalog(tmp_path, legacy_catalog):
     assert {name for name in converted_bytes if name.endswith(".jrnl")} == {
         Path(path).name for path in expected["journal_files"]
     }
+    assert {_record_encoding(path.read_bytes())
+            for path in (destination / ".gyldan").glob("*.jrnl")} == {3}
     assert not list((destination / ".gyldan").glob("*.root.gyldan"))
     assert _catalog_bytes(source) == hashes
 
@@ -303,6 +343,11 @@ def test_upgrade_uses_requested_segment_and_node_sizes(tmp_path, legacy_catalog,
             path.chmod(S_IWRITE)
 
 
+def _record_encoding(data):
+    kind_header = int.from_bytes(data[24:28], "big")
+    return int.from_bytes(data[kind_header + 36:kind_header + 40], "big")
+
+
 def _set_record_encoding(data, version):
     kind_header = int.from_bytes(data[24:28], "big")
     checksum = kind_header + 60
@@ -313,6 +358,29 @@ def _set_record_encoding(data, version):
         for _ in range(8):
             crc32c = (crc32c >> 1) ^ (0x82F63B78 if crc32c & 1 else 0)
     data[checksum:checksum + 4] = (crc32c ^ 0xFFFFFFFF).to_bytes(4, "big")
+
+
+def test_upgrade_refuses_v3_bytes_in_v2_journal(tmp_path, capfd):
+    source = tmp_path / "source"
+    files = source / ".gyldan"
+    destination = tmp_path / "destination"
+    try:
+        with Catalog(source).create("bytes") as database:
+            root = database.get_handle("main")
+            with root.transaction():
+                root.set_store_property("payload", PropertyValue(b"\x00\xff", PropertyType.BYTES))
+
+        journal = files / "bytes.jrnl"
+        data = bytearray(journal.read_bytes())
+        assert _record_encoding(data) == 3
+        _set_record_encoding(data, 2)
+        journal.write_bytes(data)
+        assert main([str(source), str(destination)]) == 1
+        assert "byte string value in older journal format" in capfd.readouterr().err
+        assert not destination.exists()
+    finally:
+        for path in files.glob("*.w*.gyldan"):
+            path.chmod(S_IWRITE)
 
 
 @pytest.mark.parametrize(("damage", "reason", "message"), [
@@ -442,7 +510,7 @@ def _check_lifecycle(path, expected, read_only):
 @pytest.mark.parametrize("rebuild", [False, True])
 def test_upgrade_preserves_lifecycle_and_empty_databases(tmp_path, legacy_lifecycle, rebuild):
     source, expected, _ = legacy_lifecycle
-    with Catalog(source).create("empty-v2") as database:
+    with Catalog(source).create("empty-current") as database:
         current_id = database.database_id()
     originals = _source_entries(source)
     first = tmp_path / "converted"
@@ -454,7 +522,7 @@ def test_upgrade_preserves_lifecycle_and_empty_databases(tmp_path, legacy_lifecy
         assert _source_entries(source) == originals
         assert not (first / ".gyldan" / expected["orphan_journal"]).exists()
         assert {info.name for info in Catalog(first).databases()} == {
-            "lifecycle", "empty-v1", "empty-v2",
+            "lifecycle", "empty-v1", "empty-current",
         }
 
         # A journals-only output contains no database-open locks. It is also
@@ -462,7 +530,7 @@ def test_upgrade_preserves_lifecycle_and_empty_databases(tmp_path, legacy_lifecy
         # A header-only journal has identical framing in both encodings.
         orphan = expected["orphan_journal"]
         prepared = bytearray((source / ".gyldan" / orphan).read_bytes())
-        _set_record_encoding(prepared, 2)
+        _set_record_encoding(prepared, 3)
         (first / ".gyldan" / orphan).write_bytes(prepared)
         ready = _catalog_bytes(first)
         assert main([str(first), str(second), "--offline-copy", *recovery]) == 0
@@ -475,7 +543,7 @@ def test_upgrade_preserves_lifecycle_and_empty_databases(tmp_path, legacy_lifecy
 
         for output in (first, second):
             _check_lifecycle(output, expected, read_only=rebuild)
-            for name, identity in (("empty-v1", expected["empty_id"]), ("empty-v2", current_id)):
+            for name, identity in (("empty-v1", expected["empty_id"]), ("empty-current", current_id)):
                 journal = output / ".gyldan" / f"{name}.jrnl"
                 empty_bytes = journal.read_bytes()
                 assert len(empty_bytes) == (source / ".gyldan" / journal.name).stat().st_size

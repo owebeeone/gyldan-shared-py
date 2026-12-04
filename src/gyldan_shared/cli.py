@@ -1,5 +1,7 @@
 """Command-line access to native Shared databases. Results are JSON on stdout."""
 import argparse
+from base64 import b64decode, b64encode
+from binascii import Error as Base64Error
 from dataclasses import asdict
 from functools import partial
 import json
@@ -154,7 +156,28 @@ def _decode_real(value):
     return number
 
 
+def _decode_bytes(value):
+    if not isinstance(value, dict) or value.keys() != {"$bytes"}:
+        return value
+    encoded = value["$bytes"]
+    if type(encoded) is not str or not encoded.isascii():
+        raise ValueError("$bytes must hold canonical padded base64")
+    try:
+        result = b64decode(encoded, validate=True)
+    except Base64Error as error:
+        raise ValueError("$bytes must hold canonical padded base64") from error
+    if b64encode(result).decode("ascii") != encoded:
+        raise ValueError("$bytes must hold canonical padded base64")
+    return result
+
+
+def _decode_value(value):
+    return _decode_bytes(_decode_real(value))
+
+
 def _json_output(value):
+    if type(value) is bytes:
+        return {"$bytes": b64encode(value).decode("ascii")}
     if isinstance(value, float) and not math.isfinite(value):
         return {"$real": struct.pack(">d", value).hex()}
     if isinstance(value, dict):
@@ -187,12 +210,12 @@ def execute(args):
     # Validate caller JSON before opening native storage or starting an attempt.
     values = None
     if args.command in {"add", "set"}:
-        values = {name: _decode_real(value) for name, value in _object(args.values, args.file).items()}
+        values = {name: _decode_value(value) for name, value in _object(args.values, args.file).items()}
     if args.command == "define":
         values = _object(args.properties, args.properties_file)
         for metadata in values.values():
             if isinstance(metadata, dict) and "default" in metadata:
-                metadata["default"] = _decode_real(metadata["default"])
+                metadata["default"] = _decode_value(metadata["default"])
     key = None
     if args.command == "remove-property" and args.key is not None:
         key = _decode_real(_load_json(args.key))

@@ -108,7 +108,7 @@ _OPTIONAL_PROPERTY_KEYS = (
     "default", "target_concept", "python_name", "shape", "element_type", "value_type", "validator",
 )
 _PROPERTY_KEYS = {"identity", "name", "type", "required", *_OPTIONAL_PROPERTY_KEYS}
-_SCALAR_TYPES = {"bigint", "boolean", "number", "string"}
+_SCALAR_TYPES = {"bigint", "boolean", "bytes", "number", "string"}
 
 
 def _reusable_schema(descriptors, version):
@@ -154,7 +154,7 @@ def _condition(condition):
     kind = predicate.kind.value
     if kind == "exists":
         test = (kind,)
-    elif kind == "equals":
+    elif kind in ("equals", "substring"):
         test = kind, _value(predicate.values[0])
     elif kind == "one_of":
         test = kind, [_value(value) for value in predicate.values]
@@ -191,6 +191,8 @@ def _legacy_value(value):
         return PropertyValue(value, PropertyType.BOOLEAN)
     if type(value) is str:
         return PropertyValue(value, PropertyType.STRING)
+    if type(value) is bytes:
+        return PropertyValue(value, PropertyType.BYTES)
     if type(value) in (int, float):
         return PropertyValue(value, PropertyType.NUMBER)
     if isinstance(value, dict) and len(value) == 1:

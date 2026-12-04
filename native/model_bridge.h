@@ -33,6 +33,21 @@ PyObject *model_text(const std::string &text) {
     return PyUnicode_DecodeUTF8(text.data(), static_cast<Py_ssize_t>(text.size()), "strict");
 }
 
+gyldan::base::Bytes model_bytes(PyObject *object) {
+    char *data = nullptr;
+    Py_ssize_t size = 0;
+    if (PyBytes_AsStringAndSize(object, &data, &size) < 0) {
+        throw PythonFailure{};
+    }
+    const auto *first = reinterpret_cast<const std::uint8_t *>(data);
+    return {first, first + size};
+}
+
+PyObject *model_bytes(gyldan::base::ByteView bytes) {
+    return PyBytes_FromStringAndSize(reinterpret_cast<const char *>(bytes.data()),
+                                     static_cast<Py_ssize_t>(bytes.size()));
+}
+
 c::Value model_value(PyObject *object) {
     if (object == Py_None) {
         return c::Value::null();
@@ -42,6 +57,9 @@ c::Value model_value(PyObject *object) {
     }
     if (PyUnicode_Check(object)) {
         return c::Value::string(model_text(object));
+    }
+    if (PyBytes_Check(object)) {
+        return c::Value::bytes(model_bytes(object));
     }
     if (PyLong_Check(object)) {
         const auto number = PyLong_AsLongLong(object);
@@ -71,6 +89,8 @@ PyObject *model_value(const c::Value &value) {
         return Py_NewRef(Py_None);
     case c::ValueKind::text:
         return model_text(value.as_string());
+    case c::ValueKind::bytes:
+        return model_bytes(value.as_bytes());
     case c::ValueKind::integer:
         return PyLong_FromLongLong(c::NumericCodec::to_external(value.as_integer()));
     case c::ValueKind::real:
