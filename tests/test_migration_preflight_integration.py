@@ -151,7 +151,9 @@ def test_default_validator_policy_blocks_the_same_reopened_overlay_record(
     with catalog.open(database_id=identity, read_only=True) as session:
         backend = session.get_handle("root")
         handle = ObjectHandle(backend)
-        intermediate = next(child for child in backend.iterator() if child.get_id() == intermediate_id)
+        intermediate = next(
+            child for child in backend.iterator() if child.get_id() == intermediate_id
+        )
         children = {child.get_id(): child for child in intermediate.iterator()}
         live = children[live_version.layers[0].handle_uuid]
         frozen = children[frozen_version.layers[0].handle_uuid]
@@ -170,7 +172,9 @@ def test_default_validator_policy_blocks_the_same_reopened_overlay_record(
             rows = []
 
             def collect(row):
-                assert not any(child.in_transaction() for child in (backend, intermediate, live, frozen))
+                assert not any(
+                    child.in_transaction() for child in (backend, intermediate, live, frozen)
+                )
                 rows.append(row)
                 return True
 
@@ -182,7 +186,10 @@ def test_default_validator_policy_blocks_the_same_reopened_overlay_record(
             assert report.complete and not report.eligible and report.blocking_count == 1
             (blocked,) = (row for row in rows if row.blocks_publication)
             assert (blocked.handle, blocked.version, blocked.record, blocked.property) == (
-                live.get_id(), live_version, record_id, "estimate_hours",
+                live.get_id(),
+                live_version,
+                record_id,
+                "estimate_hours",
             )
             assert blocked.outcome is MigrationOutcome.REPAIR_REQUIRED
             assert blocked.reason == "validator_failed"
@@ -472,7 +479,11 @@ def test_preflight_does_not_recover_an_unopened_shared_overlay(native_catalog):
         path.name: (path.stat().st_size, path.stat().st_mtime_ns)
         for path in files.glob(f"{stem}.w*.gyldan")
     }
-    proposal = {"name": "tighten_estimate", "definition": TightenedTask}
+    proposal = {
+        "name": "tighten_estimate",
+        "definition": TightenedTask,
+        "validator_policy": "retain_existing",
+    }
 
     with catalog.open(database_id=identity) as session:
         backend = session.get_handle("root")
