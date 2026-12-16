@@ -11,12 +11,13 @@ gyldan-fsmon only shortens the wait. One `_DirectoryWaker` per catalog
 directory watches its `.gyldan` folder and calls `wake()` on every monitor for
 that directory when something there changes. Activity is a hint: each monitor
 reconciles by reading its live version, so activity from another database in
-the same directory costs one read and delivers nothing. Every fsmon failure
-falls back to the periodic check alone, never to a missed publication.
+the same directory costs one read and delivers nothing. On macOS, publication
+also signals the specific handle directly while its journal remains open.
 """
 
 import logging
 import os
+import sys
 import threading
 import time
 
@@ -37,7 +38,7 @@ IDENTITY_PERIOD = 1.0
 
 # Seconds after the latest activity at which the monitors are woken again.
 # Activity arrives with the journal append, before the commit is published to
-# readers, and publication itself raises no event (stores into a shared
+# readers, and publication itself raises no file event (stores into a shared
 # mapping are not reported). Measured on Windows: two events within 1 ms of
 # each other, both before the new version was visible, and none afterwards.
 # The first follow-up normally finds the publication; the rest cover a slow
@@ -50,9 +51,38 @@ def _report_once(reason, folder, error=None):
         return
     _REPORTED.add(reason)
     _LOG.warning(
-        "change notifications for %s use the periodic check only (%s)%s",
+        "directory notifications unavailable for %s, retaining periodic checks (%s)%s",
         folder, reason, f": {error}" if error is not None else "",
     )
+
+
+class _CommitEvent:
+    """One Darwin subscription for one monitor, including its local wakeups."""
+
+    def __init__(self, handle_uuid):
+        from . import _native
+
+        self._native = _native
+        self._capsule = _native.commit_event(handle_uuid)
+
+    def wait(self, timeout):
+        self._native.commit_event_wait(self._capsule, timeout)
+
+    def set(self):
+        self._native.commit_event_set(self._capsule, True)
+
+    def clear(self):
+        self._native.commit_event_set(self._capsule, False)
+
+
+def _commit_event(handle_uuid):
+    try:
+        return _CommitEvent(handle_uuid)
+    except (OSError, RuntimeError) as error:
+        if "commit_event" not in _REPORTED:
+            _REPORTED.add("commit_event")
+            _LOG.warning("commit signals unavailable, retaining periodic checks (%s)", error)
+        return threading.Event()
 
 
 class _NativeWatch:
@@ -249,9 +279,8 @@ def open_changes(path, database_id, *, handle="main", include_initial=False, int
     """Open a change handle on `handle` of `database_id` in the catalog at `path`.
 
     `interval` is the periodic check in seconds. With `notify` (the default),
-    gyldan-fsmon activity in the catalog directory wakes the check early;
-    without it, or where the platform cannot watch the directory, handles
-    wake on the periodic check alone.
+    directory activity and, on macOS, post-commit signals wake the check
+    early. With notify=False, only the periodic check runs.
 
     `open_reader()` on the result opens a separate read-only session handle
     for queries; the caller closes its session when done. The pending journal
@@ -303,7 +332,10 @@ def open_changes(path, database_id, *, handle="main", include_initial=False, int
                 session = open_session()
                 observed = session.get_handle(handle)
                 handle_uuid = observed.get_id()
-                monitor = ChangeMonitor(observed.get_version, interval, on_close=close)
+                options = {}
+                if notify and sys.platform == "darwin":
+                    options["wakeup_factory"] = lambda: _commit_event(handle_uuid)
+                monitor = ChangeMonitor(observed.get_version, interval, on_close=close, **options)
                 if waker is not None:
                     waker.add(monitor)
                 _MONITORS[key] = monitor, handle_uuid

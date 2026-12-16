@@ -23,6 +23,18 @@ with catalog.open(name="example", log_level="debug") as database:
     pass
 ```
 
+### Live query notifications
+
+`Catalog.open_changes` checks the handle's committed version after directory
+activity and on the configured interval. On macOS, native Shared writers
+also signal the handle after publication. A live query in the same process
+or another local process can wake while the journal remains open. Use the
+matching Shared and Core Python builds on the reader and rebuild native
+writers for prompt delivery.
+
+A signal only requests a check. Updates may coalesce. The timer covers
+missed signals and older writers. Set `notify=False` for timer-only checks.
+
 ### Handle tree sizes
 
 Each handle chooses its B+ node capacity and radix node width when created.

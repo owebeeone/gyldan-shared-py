@@ -60,8 +60,8 @@ def test_a_closed_monitor_is_replaced_by_a_fresh_one(native_catalog):
         assert changes.poll() is None
 
 
-# Filesystem wakeups (gyldan-fsmon). The periodic check is set far beyond each
-# read's timeout, so a read that returns was woken by directory activity.
+# Set the periodic check far beyond each read's timeout so a read that
+# returns was woken by a notification.
 
 SLOW = 30.0
 
@@ -162,10 +162,7 @@ def test_the_last_close_joins_the_waker_and_a_reopen_arms_a_new_one(native_catal
         assert changes.read_sync(timeout=10) is not None
 
 
-@pytest.mark.parametrize("notify", [True, False], ids=["filesystem", "timer"])
-def test_selection_watch_delivers_query_changes_and_resumes(native_catalog, monkeypatch, notify):
-    root, identity, _, _ = native_catalog
-    catalog = shared.Catalog(root)
+def _seed_probe(catalog, identity):
     with catalog.open(database_id=identity) as database:
         writer = database.get_handle("root")
         writer.start_transaction()
@@ -174,6 +171,105 @@ def test_selection_watch_delivers_query_changes_and_resumes(native_catalog, monk
         record_id = concept.create_instance()
         writer.get_instance(record_id).set_property("title", V("initial", T.STRING))
         writer.commit()
+        return record_id
+
+
+_OPEN_WRITER = """
+import sys
+from gyldan_shared import Catalog
+from gyldan_core import PropertyType as T, PropertyValue as V
+
+root, identity, record_id = sys.argv[1:]
+with Catalog(root).open(database_id=identity) as database:
+    writer = database.get_handle("root")
+    for command in sys.stdin:
+        title = command.strip()
+        writer.start_transaction()
+        writer.get_instance(record_id).set_property("title", V(title, T.STRING))
+        if title == "rollback":
+            writer.rollback()
+        else:
+            writer.commit()
+        print(title, flush=True)
+"""
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin publication notifications")
+def test_live_selection_wakes_across_processes_with_journal_open(native_catalog, monkeypatch):
+    root, identity, _, _ = native_catalog
+    catalog = shared.Catalog(root)
+    record_id = _seed_probe(catalog, identity)
+    selection = graph.Selection((graph.Rule("probe", graph.Scan("Probe")),))
+    # Even unrelated directory activity and its delayed rechecks must not
+    # make this test pass. Only the post-publication channel can wake us.
+    monkeypatch.setattr(changes_module._DirectoryWaker, "_arm", lambda self: None)
+
+    async def scenario():
+        child = await asyncio.create_subprocess_exec(
+            sys.executable, "-c", _OPEN_WRITER, str(root), identity, record_id,
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+
+        async def send(title):
+            message = (title + "\n").encode()
+            child.stdin.write(message)
+            await child.stdin.drain()
+            assert await asyncio.wait_for(child.stdout.readline(), 10) == message
+
+        def subscribe():
+            return catalog.open_changes(identity, handle="root", interval=SLOW)
+
+        try:
+            with catalog.open(database_id=identity, read_only=True) as database:
+                reader = database.get_handle("root")
+                async with subscribe() as changes, subscribe() as second, aclosing(
+                    graph.watch_selection(changes, reader, selection)
+                ) as deliveries:
+                    await asyncio.wait_for(anext(deliveries), 5)
+                    await send("rollback")
+                    assert await second.read(timeout=0.2) is None
+                    for title in ("first", "second"):
+                        await send(title)
+                        event = await asyncio.wait_for(anext(deliveries), 5)
+                        assert event.updated[record_id].values["title"].value == title
+                        assert (await second.read(timeout=1)).version == event.to_version
+                        assert child.returncode is None
+                    monitor = changes._monitor
+                assert monitor._wakeup is None
+        finally:
+            child.stdin.close()
+            try:
+                assert await asyncio.wait_for(child.wait(), 10) == 0
+            except TimeoutError:
+                child.kill()
+                await child.wait()
+                raise
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Darwin publication notifications")
+def test_commit_subscription_failure_leaves_periodic_check(native_catalog, monkeypatch):
+    root, identity, _, _ = native_catalog
+    catalog = shared.Catalog(root)
+
+    def unavailable(_uuid):
+        raise OSError("registration unavailable")
+
+    monkeypatch.setattr(changes_module, "_CommitEvent", unavailable)
+    monkeypatch.setattr(changes_module._DirectoryWaker, "_wake_all", lambda self: None)
+    with catalog.open(database_id=identity) as database:
+        writer = database.get_handle("root")
+        with catalog.open_changes(identity, handle="root", interval=INTERVAL) as changes:
+            _commit(writer, "fallback")
+            assert changes.read_sync(timeout=5).version == writer.get_version()
+
+
+@pytest.mark.parametrize("notify", [True, False], ids=["notifications", "timer"])
+def test_selection_watch_delivers_query_changes_and_resumes(native_catalog, monkeypatch, notify):
+    root, identity, _, _ = native_catalog
+    catalog = shared.Catalog(root)
+    record_id = _seed_probe(catalog, identity)
 
     def reject_reference(*args, **kwargs):
         pytest.fail("Shared selection watch used the reference evaluator")
@@ -468,7 +564,7 @@ def test_an_unavailable_backend_falls_back_to_the_timer_and_logs_once(caplog):
         finally:
             waker.stop()
     assert later.closed
-    assert len([r for r in caplog.records if "periodic check only" in r.getMessage()]) == 1
+    assert len([r for r in caplog.records if "directory notifications unavailable" in r.getMessage()]) == 1
 
 
 # The native watch itself.

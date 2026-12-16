@@ -1398,6 +1398,9 @@ PyObject *statistics(PyObject *, PyObject *capsule) {
 #include "model_bridge.h"
 #include "core_provider.h"
 #include "directory_watch.h"
+#if defined(__APPLE__)
+#include "commit_event.h"
+#endif
 PyMethodDef methods[] = {
     {"core_get_handle", core_get_handle, METH_VARARGS, "Open a complete native Core Py handle."},
     {"core_call", core_call, METH_VARARGS, "Invoke the native Core Py provider."},
@@ -1423,6 +1426,11 @@ PyMethodDef methods[] = {
     {"shutdown", shutdown, METH_O, "Terminal idempotent logging shutdown."},
     {"set_level", set_level, METH_VARARGS, "Set a native threshold."},
     {"statistics", statistics, METH_O, "Native delivery counters."},
+#if defined(__APPLE__)
+    {"commit_event", commit_event::open, METH_VARARGS, "Subscribe to handle publication hints."},
+    {"commit_event_wait", commit_event::wait, METH_VARARGS, "Wait for a hint without the GIL."},
+    {"commit_event_set", commit_event::set, METH_VARARGS, "Set or clear the monitor event."},
+#endif
     {"watch_open", watch_bridge::open, METH_VARARGS, "Arm a gyldan-fsmon directory watch."},
     {"watch_wait", watch_bridge::wait, METH_VARARGS,
      "Wait for directory activity without the GIL."},

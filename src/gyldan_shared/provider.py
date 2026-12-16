@@ -375,8 +375,8 @@ class Catalog:
         """A change handle that wakes when `handle`'s committed view advances.
 
         See gyldan_shared.changes. The interval is the periodic check, in
-        seconds. With `notify`, directory activity reported by gyldan-fsmon
-        wakes the check early; the periodic check still runs.
+        seconds. With `notify`, directory activity and macOS post-commit
+        signals wake the check early. The periodic check still runs.
         """
         from .changes import open_changes
 
