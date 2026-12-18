@@ -27,7 +27,7 @@ def _value(value):
     """Encode without conflating integer/real, bigint or the two null kinds."""
     if not isinstance(value, PropertyValue):
         raise NotAcceptable("invalid_value")
-    return value.property_type.value, value.value
+    return value.property_type.storage_type.value, value.value
 
 
 def _order(order):
@@ -849,7 +849,9 @@ class NativeInstance(ConceptInstance):
         _text(name, nonempty=True)
         if not isinstance(property_type, PropertyType) or type(required) is not bool:
             raise NotAcceptable("invalid_definition")
-        if default is not None and (not isinstance(default, PropertyValue) or default.property_type is not property_type):
+        if default is not None and (
+            not isinstance(default, PropertyValue) or default.property_type.storage_type is not property_type.storage_type
+        ):
             raise NotAcceptable("invalid_definition")
         validator_json = property_validator_json(validator, property_type, default)
         return self._handle._core("define_property", self._identity, name, property_type.value,
