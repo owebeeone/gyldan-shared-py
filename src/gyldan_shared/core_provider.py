@@ -640,6 +640,10 @@ class CoreHandle(NativeHandle, Handle):
     def get_parent_ids(self):
         return tuple(self._core("get_parent_ids"))
 
+    def child_by_id(self, identity: str):
+        """Open one direct child with the same session and visibility as iterator()."""
+        return self._wrap(self._core("child_by_id", _uuid(identity)))
+
     def iterator(self):
         result, seen = [], set()
         def visit(handle):

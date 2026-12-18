@@ -918,3 +918,41 @@ def test_books_example_uses_generated_classes_on_existing_native_catalog(native_
     assert "Historical title: Dune" in result.stdout
     assert "Current title: Dune Messiah" in result.stdout
     assert "Folder entries: ['Dune Messiah']" in result.stdout
+
+
+def test_child_by_id_checks_ownership_and_session(native_catalog):
+    root, identity, _, seed = native_catalog
+    catalog = shared.Catalog(root)
+    with catalog.open(database_id=seed("other")[0]) as other:
+        foreign = other.get_handle().create_handle(HandleEnum.OVERLAY).get_id()
+    with catalog.open(database_id=identity) as writer:
+        main = writer.get_handle()
+        first = main.create_handle(HandleEnum.OVERLAY)
+        grandchild = first.create_handle(HandleEnum.COW)
+        peer = main.create_handle(HandleEnum.OVERLAY)
+        with first.transaction():
+            first.define_concept("Direct", {"count": "number"})
+            key = first.create_record("Direct", {"count": 1})
+        with catalog.open(database_id=identity, read_only=True) as database:
+            reader = database.get_handle()
+            selected = reader.child_by_id(first.get_id())
+            assert selected.database_identity() is reader.database_identity()
+            snapshot = selected.snapshot(committed=True)
+            assert selected.child_by_id(grandchild.get_id()).get_id() == grandchild.get_id()
+            for invalid in (reader.get_id(), foreign, grandchild.get_id()):
+                with pytest.raises(NotThere):
+                    reader.child_by_id(invalid)
+            with pytest.raises(NotThere):
+                selected.child_by_id(peer.get_id())
+            with pytest.raises(NotAcceptable):
+                reader.child_by_id("bad-id")
+            with pytest.raises(NotAllowed):
+                selected.start_transaction()
+            with first.transaction():
+                first.set(key, "count", 2)
+            assert snapshot.record(key)["properties"]["count"] == 1
+            assert selected.snapshot(committed=True).record(key)["properties"]["count"] == 2
+            late = main.create_handle(HandleEnum.OVERLAY)
+            assert reader.child_by_id(late.get_id()).get_id() == late.get_id()
+        with pytest.raises(NotAllowed):
+            reader.child_by_id(first.get_id())

@@ -23,6 +23,15 @@ with catalog.open(name="example", log_level="debug") as database:
     pass
 ```
 
+### Opening a known child
+
+Use `database.get_handle().child_by_id(child_uuid)` for an overlay or
+copy-on-write handle registered directly under Main. For nested handles
+repeat the lookup on each parent. A missing, foreign or indirect child
+raises `NotThere`. The returned handle follows the open database session
+and its access mode. Use `child.snapshot(committed=True)` to pin a read.
+Use `iterator()` when you need to discover the entire tree.
+
 ### Live query notifications
 
 `Catalog.open_changes` checks the handle's committed version after directory

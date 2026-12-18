@@ -1816,6 +1816,11 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
                           }),
                 database);
         }
+        if (op == "child_by_id") {
+            const auto child = id(0);
+            return wrap_handle(
+                *owner, model_run(*owner, [&] { return handle().child_by_id(child); }), database);
+        }
         if (op == "children") {
             return core_list(
                 model_run(*owner, [&] { return handle().children(); }),
