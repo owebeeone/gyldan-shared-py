@@ -277,10 +277,11 @@ with Catalog("./upgraded-data").open(
 
 | Source journal framing | Source logical records | Result |
 | --- | --- | --- |
-| 1 | 1 | Converted to framing 1, records 4, with positions assigned to legacy map keys. |
-| 1 | 2 | Converted to framing 1, records 4, preserving recorded map positions. |
-| 1 | 3 | Converted to framing 1, records 4, preserving byte strings, captured chains and migration attestations. |
-| 1 | 4 | Current format. Copied unchanged during a catalog upgrade. |
+| 1 | 1 | Converted to framing 1, records 5, with positions assigned to legacy map keys. |
+| 1 | 2 | Converted to framing 1, records 5, preserving recorded map positions. |
+| 1 | 3 | Converted to framing 1, records 5, preserving byte strings, captured chains and migration attestations. |
+| 1 | 4 | Converted to framing 1, records 5, retaining mixed-parent captures and merge evidence. |
+| 1 | 5 | Current format. Validated and copied unchanged during a catalog upgrade. |
 | Unrecognized framing or records | Any unrecognized version | The converter reports the unsupported format. |
 
 Conversion preserves committed history and identities, including retained
@@ -291,7 +292,18 @@ key while scanning the source journals in handle ID order. The upgraded maps
 then follow the current insertion-order rules for subsequent edits.
 
 
-The converter marks earlier merges as supplying no source ordering evidence.
+Records 5 adds Main control transactions for structural publication and
+retirement. Conversion from records 1 through 4 reconstructs the registrations
+and outcomes of adopted births and merges, including nested publishers.
+Their original model transaction IDs and change numbers stay intact.
+Earlier readers cannot open these journals.
+
+If a records-5 source has an unsettled structural publication, open the
+original catalog for writing, close it and retry conversion. An unfinished
+retirement prevents conversion, even with `--offline-copy`. Preserve the
+source and its files. This milestone has no public purge or resume command.
+
+The converter marks merges from records 1 through 3 as supplying no source ordering evidence.
 Their source captures still identify revisions required by replay. Historical
 lookup and effective history retain their recorded winners. A merge published
 after conversion uses both captures for ordering.

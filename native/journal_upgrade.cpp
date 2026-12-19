@@ -54,7 +54,7 @@ void require_previous_value_kinds(const journal_v3::Record &record) {
     }
 }
 
-enum class SourceEncoding : unsigned { v1 = 1, v2 = 2, v3 = 3, current = 4 };
+enum class SourceEncoding : unsigned { v1 = 1, v2 = 2, v3 = 3, v4 = 4, current = 5 };
 
 template <class Wire>
 Wire legacy_wire(const base::Bytes &bytes, const core::DecodeLimits &limits) {
@@ -179,6 +179,9 @@ SourceEncoding supported_encoding(const journal::JournalHeader &format) {
         return SourceEncoding::current;
     }
     if (shared::is_previous_journal_encoding(format)) {
+        if (format.records == journal::RecordEncoding::of(4)) {
+            return SourceEncoding::v4;
+        }
         if (format.records == journal::RecordEncoding::of(1)) {
             return SourceEncoding::v1;
         }
@@ -204,7 +207,7 @@ journal::JournalHeader source_format(files::DiskFolder &folder, const catalog::K
 
 History read_history(files::DiskFolder &folder, catalog::KnownFile known, SourceEncoding encoding,
                      const journal_upgrade::LegacyCatalog &catalog, LegacyRanks &ranks,
-                     const shared::Options &options) {
+                     const shared::Options &options, shared::detail::StructuralIndex &index) {
     if (supported_encoding(source_format(folder, known)) != encoding) {
         throw std::runtime_error("Source database mixes journal record formats across its handles.");
     }
@@ -219,8 +222,19 @@ History read_history(files::DiskFolder &folder, catalog::KnownFile known, Source
     shared::JournalPublication mark{beginning, {}};
     const auto ended = reader.for_each_committed(
         [&](const journal::CommittedTransaction &transaction) {
+            if (encoding == SourceEncoding::current && transaction.records.empty()) {
+                if (result.file.header.role != catalog::FileRole::root_journal) {
+                    throw base::Damaged(base::Damage::inconsistent);
+                }
+                index.apply(transaction.commit_body);
+                if (!index.retiring().empty()) {
+                    throw std::runtime_error("Finish handle deletion in the source before upgrading.");
+                }
+                mark = {transaction.end, transaction.id};
+                return;
+            }
             const auto decoded = [&] {
-                if (encoding == SourceEncoding::current) {
+                if (encoding >= SourceEncoding::v4) {
                     return shared::decode_change(transaction, owner, mark, limits);
                 }
                 std::vector<core::Record> records;
@@ -436,7 +450,8 @@ class ReplayConversion {
 };
 
 void write_history(files::DiskFolder &folder, const History &history,
-                   catalog::DatabaseStem stem, const journal::PendingLimits &pending_limits) {
+                   catalog::DatabaseStem stem, const journal::PendingLimits &pending_limits,
+                   const std::map<core::Uuid, History> &histories) {
     const auto &header = history.file.header;
     const catalog::NamingContext name{std::move(stem),
                                       {header.database, header.unit, header.parents}};
@@ -457,13 +472,47 @@ void write_history(files::DiskFolder &folder, const History &history,
                                          files::SystemProcess, decltype(reopen)>;
     auto writer = journal::JournalWriter<Traits>::open(
         reopen(), proof, process, reopen, {.pending_limits = pending_limits});
+    const auto control = [&](const auto &intent, shared::detail::IntentState state) {
+        auto tx = writer.begin(journal::TransactionId::from_uuid(files::SystemUuidSource{}.next()));
+        tx.commit(shared::detail::StructuralIndex::encode(intent, state));
+    };
+    const auto structural = [](const auto &change) {
+        const auto kind = change.records.front().wire().kind;
+        return kind == core::RecordKind::Child || kind == core::RecordKind::Merge;
+    };
     for (std::size_t index = 0; index != history.commits.size(); ++index) {
         const auto &commit = history.commits[index].recorded_change();
+        std::optional<shared::detail::StructuralIntent> intent;
+        if (header.role == catalog::FileRole::root_journal && structural(commit)) {
+            intent = shared::detail::StructuralIntent::from(header.unit.uuid(), commit.transaction,
+                                                           commit.records.front());
+            control(*intent, shared::detail::IntentState::pending);
+        }
         auto attempt = writer.begin(journal::TransactionId::from_uuid(commit.transaction));
         for (const auto &record : commit.records) {
             attempt.add(record.encoded());
         }
         (void)attempt.commit(history.converted_bodies[index].encoded());
+        if (intent) {
+            control(*intent, shared::detail::IntentState::committed);
+        }
+    }
+    // The destination is private until the entire catalog has been written.
+    if (header.role == catalog::FileRole::root_journal) {
+        for (const auto &[owner, other] : histories) {
+            if (owner == header.unit.uuid()) {
+                continue;
+            }
+            for (const auto &change : other.commits) {
+                const auto &commit = change.recorded_change();
+                if (structural(commit)) {
+                    const auto intent = shared::detail::StructuralIntent::from(
+                        owner, commit.transaction, commit.records.front());
+                    control(intent, shared::detail::IntentState::pending);
+                    control(intent, shared::detail::IntentState::committed);
+                }
+            }
+        }
     }
 }
 
@@ -647,7 +696,7 @@ DatabaseHistory read_database(files::DiskFolder &folder, const Discovery &discov
             throw shared::DatabaseRefused(shared::Refusal::role_conflict, unit);
         }
         files.push_back(journals.front());
-        if (encoding != SourceEncoding::current) {
+        if (encoding < SourceEncoding::v4) {
             if (collect_definitions(folder, files.back(), encoding, legacy, options)) {
                 committed_units.insert(unit.uuid());
             }
@@ -658,9 +707,31 @@ DatabaseHistory read_database(files::DiskFolder &folder, const Discovery &discov
             throw base::Damaged(base::Damage::missing, "adoption for child journal history");
         }
     }
+    shared::detail::StructuralIndex index;
     for (const auto &file : files) {
         histories.emplace(file.header.unit.uuid(), read_history(folder, file, encoding, legacy,
-                                                                ranks, options));
+                                                                ranks, options, index));
+    }
+    if (encoding == SourceEncoding::current) {
+        if (!index.pending().empty()) {
+            throw std::runtime_error("Reopen the source writable to settle structural publications.");
+        }
+        shared::detail::StructuralSet published;
+        for (const auto &[owner, history] : histories) {
+            for (const auto &change : history.commits) {
+                const auto &commit = change.recorded_change();
+                const auto &record = commit.records.front();
+                if (record.wire().kind == core::RecordKind::Child ||
+                    record.wire().kind == core::RecordKind::Merge) {
+                    if (!published.insert(commit.transaction).second) {
+                        throw base::Damaged(base::Damage::inconsistent);
+                    }
+                    index.require_adoptable(shared::detail::StructuralIntent::from(
+                        owner, commit.transaction, record));
+                }
+            }
+        }
+        index.verify_publications(published);
     }
     retain_adopted_histories(selected, root.header.unit.uuid(), histories);
     ReplayConversion(id.uuid(), encoding, options).convert(histories, root.header.unit.uuid());
@@ -751,7 +822,7 @@ std::vector<ConvertedDatabase> upgrade(const fs::path &requested_source,
                 (void)unit;
                 if (entry.database.encoding != SourceEncoding::current) {
                     write_history(out.folder, history, entry.database.stem,
-                                  options.journal_pending_limits);
+                                  options.journal_pending_limits, entry.histories);
                 } else {
                     copy_journal(folder, out.folder, history.file);
                 }

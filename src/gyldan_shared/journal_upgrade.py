@@ -67,13 +67,15 @@ def main(argv: list[str] | None = None) -> int:
         database = bytes.fromhex(name).decode("utf-8")
         label = bytes.fromhex(root).decode("utf-8") if root else None
         converted.append((database, label))
-        if version == "4":
+        if version == "5":
             print(f"{database}: copied current-format journals.")
         else:
-            message = f"{database}: converted journal frames 1, records {version} to frames 1, records 4."
+            message = f"{database}: converted journal frames 1, records {version} to frames 1, records 5."
             if version == "1":
                 message += " Legacy map positions were seeded deterministically."
-            print(message, "Converted merges supply no source ordering evidence.")
+            if version != "4":
+                message += " Converted merges supply no source ordering evidence."
+            print(message)
     if not args.rebuild_segments:
         print("Open the new catalog for writing to rebuild its segments.")
         return 0

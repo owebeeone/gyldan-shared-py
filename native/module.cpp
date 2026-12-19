@@ -188,6 +188,8 @@ const char *refusal_name(s::Refusal reason) noexcept {
         return "journal_decode_limit";
     case s::Refusal::unsupported_format:
         return "unsupported_format";
+    case s::Refusal::handle_deleted:
+        return "handle_deleted";
     case s::Refusal::boot_unknown:
         return "boot_unknown";
     }

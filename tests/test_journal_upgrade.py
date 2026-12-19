@@ -117,7 +117,7 @@ def test_upgrade_preserves_recorded_map_placements_from_format_2(tmp_path, rebui
     files = destination / ".gyldan"
     try:
         assert main(arguments) == 0
-        assert {_record_encoding(path.read_bytes()) for path in files.glob("*.jrnl")} == {4}
+        assert {_record_encoding(path.read_bytes()) for path in files.glob("*.jrnl")} == {5}
         assert _catalog_bytes(source) == hashes
         with Catalog(destination).open(name="legacy", read_only=rebuild) as database:
             root = _check_history(database, expected)
@@ -150,7 +150,7 @@ def test_upgrade_and_recover_a_real_legacy_catalog(tmp_path, legacy_catalog):
         Path(path).name for path in expected["journal_files"]
     }
     assert {_record_encoding(path.read_bytes())
-            for path in (destination / ".gyldan").glob("*.jrnl")} == {4}
+            for path in (destination / ".gyldan").glob("*.jrnl")} == {5}
     assert not list((destination / ".gyldan").glob("*.root.gyldan"))
     assert _catalog_bytes(source) == hashes
 
@@ -532,7 +532,7 @@ def test_upgrade_preserves_lifecycle_and_empty_databases(tmp_path, legacy_lifecy
         # A header-only journal has identical framing in both encodings.
         orphan = expected["orphan_journal"]
         prepared = bytearray((source / ".gyldan" / orphan).read_bytes())
-        _set_record_encoding(prepared, 4)
+        _set_record_encoding(prepared, 5)
         (first / ".gyldan" / orphan).write_bytes(prepared)
         ready = _catalog_bytes(first)
         assert main([str(first), str(second), "--offline-copy", *recovery]) == 0
@@ -667,7 +667,7 @@ def test_records_3_captures_merges_and_migrations(tmp_path, capfd):
     assert _source_entries(source) == original
     storage = destination / ".gyldan"
     assert not list(storage.glob("*.gyldan"))
-    assert {_record_encoding(path.read_bytes()) for path in storage.glob("*.jrnl")} == {4}
+    assert {_record_encoding(path.read_bytes()) for path in storage.glob("*.jrnl")} == {5}
     catalog = Catalog(destination)
     try:
         with catalog.open(name="legacy") as database:
@@ -768,7 +768,7 @@ def test_converted_merge_requires_its_source_revision(tmp_path):
     fixture = Path(__file__).parent / "fixtures" / "journal-v3" / "branch-before-source-revision.bin"
     initial = bytearray(fixture.read_bytes())
     assert sha256(initial).hexdigest() == expected["empty_branch_digest"]
-    _set_record_encoding(initial, 4)
+    _set_record_encoding(initial, 5)
     header_size = int.from_bytes(initial[24:28], "big") + 64
     assert initial[:header_size] == branch.read_bytes()[:header_size]
     branch.write_bytes(initial)
@@ -776,3 +776,37 @@ def test_converted_merge_requires_its_source_revision(tmp_path):
     with pytest.raises((DatabaseRefused, RuntimeError)):
         with Catalog(destination).open(name="legacy") as database:
             database.get_handle("root")
+
+
+def test_records_four_nested_births_require_upgrade_and_rebuild(tmp_path):
+    source, expected = _closed_catalog(tmp_path, "journal-v4")
+    original = _catalog_bytes(source)
+    for name, digest in expected["journal_files"].items():
+        assert original[Path(name).name] == digest
+        assert _record_encoding((source / name).read_bytes()) == 4
+    for read_only in (True, False):
+        with pytest.raises(DatabaseRefused, match="Run gyldan-journal-upgrade") as refusal:
+            Catalog(source).open(name="four", read_only=read_only)
+        assert refusal.value.reason == "journal_upgrade_required"
+    destination = tmp_path / "converted"
+    assert main([str(source), str(destination)]) == 0
+    assert _catalog_bytes(source) == original
+    assert {_record_encoding(p.read_bytes())
+            for p in (destination / ".gyldan").glob("*.jrnl")} == {5}
+    for read_only in (False, True):
+        with Catalog(destination).open(name="four", read_only=read_only) as database:
+            assert database.database_id() == expected["database_id"]
+            root = database.get_handle("main")
+            assert {h.get_id() for h in root.iterator()} >= {expected["branch"], expected["leaf"]}
+
+    # Current-format conversion validates dormant publishers and preserves
+    # their control transactions without issuing new attempt IDs.
+    copied = tmp_path / "copied"
+    assert main([str(destination), str(copied)]) == 0
+    for path in (destination / ".gyldan").glob("*.jrnl"):
+        assert (copied / ".gyldan" / path.name).read_bytes() == path.read_bytes()
+    with Catalog(copied).open(name="four") as database:
+        handles = {h.get_id(): h for h in database.get_handle("main").iterator()}
+        branch = handles[expected["branch"]]
+        assert handles[expected["leaf"]].get_parent_ids() == (branch.get_id(),)
+        branch.create_handle(links=[(branch, HandleEnum.OVERLAY)])

@@ -1,0 +1,10 @@
+{
+  "database_id": "42aae15c-b0c3-482c-90b3-073e7e27173f",
+  "branch": "fc2ad44f-e690-488a-ae6e-60d47705aa66",
+  "leaf": "a9fa1cc1-522b-41a2-ab25-a271c67648ae",
+  "journal_files": {
+    ".gyldan/four.jrnl": "1bd3510d6247de7d4ef3a9e2c8c9db5ae1da4993270aa735bdaa60a36f101d7a",
+    ".gyldan/four.ua9fa1cc1522b41a2ab25a271c67648ae.jrnl": "5e852182998a0dcb6e197c7d1bd0af09464c7868d034d5e31b8c4539a5117447",
+    ".gyldan/four.ufc2ad44fe690488aae6e60d47705aa66.jrnl": "206de6e19e58c8f0f5b63400f5dc99cd04aabfeb5bfd6a4b8290cfb58bdb8480"
+  }
+}
