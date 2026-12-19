@@ -449,10 +449,10 @@ class ReplayConversion {
     }
 };
 
-void write_history(files::DiskFolder &folder, const History &history,
-                   catalog::DatabaseStem stem, const journal::PendingLimits &pending_limits,
-                   const std::map<core::Uuid, History> &histories) {
-    const auto &header = history.file.header;
+template <class Write>
+void with_writer(files::DiskFolder &folder, const catalog::CommonHeader &header,
+                 catalog::DatabaseStem stem, const journal::PendingLimits &pending_limits,
+                 Write write) {
     const catalog::NamingContext name{std::move(stem),
                                       {header.database, header.unit, header.parents}};
     catalog::Catalog<catalog::CatalogTraits<files::DiskFolder>> catalog(
@@ -476,48 +476,57 @@ void write_history(files::DiskFolder &folder, const History &history,
         auto tx = writer.begin(journal::TransactionId::from_uuid(files::SystemUuidSource{}.next()));
         tx.commit(shared::detail::StructuralIndex::encode(intent, state));
     };
-    const auto structural = [](const auto &change) {
-        const auto kind = change.records.front().wire().kind;
-        return kind == core::RecordKind::Child || kind == core::RecordKind::Merge;
-    };
-    for (std::size_t index = 0; index != history.commits.size(); ++index) {
-        const auto &commit = history.commits[index].recorded_change();
-        std::optional<shared::detail::StructuralIntent> intent;
-        if (header.role == catalog::FileRole::root_journal && structural(commit)) {
-            intent = shared::detail::StructuralIntent::from(header.unit.uuid(), commit.transaction,
-                                                           commit.records.front());
-            control(*intent, shared::detail::IntentState::pending);
-        }
-        auto attempt = writer.begin(journal::TransactionId::from_uuid(commit.transaction));
-        for (const auto &record : commit.records) {
-            attempt.add(record.encoded());
-        }
-        (void)attempt.commit(history.converted_bodies[index].encoded());
-        if (intent) {
-            control(*intent, shared::detail::IntentState::committed);
-        }
-    }
-    // The destination is private until the entire catalog has been written.
-    if (header.role == catalog::FileRole::root_journal) {
-        for (const auto &[owner, other] : histories) {
-            if (owner == header.unit.uuid()) {
-                continue;
+    write(writer, control);
+}
+
+void write_history(files::DiskFolder &folder, const History &history,
+                   catalog::DatabaseStem stem, const journal::PendingLimits &pending_limits,
+                   const std::map<core::Uuid, History> &histories) {
+    const auto &header = history.file.header;
+    with_writer(folder, header, stem, pending_limits, [&](auto &writer, const auto &control) {
+        const auto structural = [](const auto &change) {
+            const auto kind = change.records.front().wire().kind;
+            return kind == core::RecordKind::Child || kind == core::RecordKind::Merge;
+        };
+        for (std::size_t index = 0; index != history.commits.size(); ++index) {
+            const auto &commit = history.commits[index].recorded_change();
+            std::optional<shared::detail::StructuralIntent> intent;
+            if (header.role == catalog::FileRole::root_journal && structural(commit)) {
+                intent = shared::detail::StructuralIntent::from(header.unit.uuid(), commit.transaction,
+                                                               commit.records.front());
+                control(*intent, shared::detail::IntentState::pending);
             }
-            for (const auto &change : other.commits) {
-                const auto &commit = change.recorded_change();
-                if (structural(commit)) {
-                    const auto intent = shared::detail::StructuralIntent::from(
-                        owner, commit.transaction, commit.records.front());
-                    control(intent, shared::detail::IntentState::pending);
-                    control(intent, shared::detail::IntentState::committed);
+            auto attempt = writer.begin(journal::TransactionId::from_uuid(commit.transaction));
+            for (const auto &record : commit.records) {
+                attempt.add(record.encoded());
+            }
+            (void)attempt.commit(history.converted_bodies[index].encoded());
+            if (intent) {
+                control(*intent, shared::detail::IntentState::committed);
+            }
+        }
+        // The destination is private until the entire catalog has been written.
+        if (header.role == catalog::FileRole::root_journal) {
+            for (const auto &[owner, other] : histories) {
+                if (owner == header.unit.uuid()) {
+                    continue;
+                }
+                for (const auto &change : other.commits) {
+                    const auto &commit = change.recorded_change();
+                    if (structural(commit)) {
+                        const auto intent = shared::detail::StructuralIntent::from(
+                            owner, commit.transaction, commit.records.front());
+                        control(intent, shared::detail::IntentState::pending);
+                        control(intent, shared::detail::IntentState::committed);
+                    }
                 }
             }
         }
-    }
+    });
 }
 
 void copy_journal(files::DiskFolder &source, files::DiskFolder &destination,
-                  const catalog::KnownFile &known) {
+                  const catalog::KnownFile &known, bool upgrade_kind = false) {
     auto input = source.open(known.name, {files::FileAccess::read_only});
     if (input.physical() != known.physical) {
         throw shared::DatabaseRefused(shared::Refusal::files_replaced, known.header.unit,
@@ -526,7 +535,19 @@ void copy_journal(files::DiskFolder &source, files::DiskFolder &destination,
     const auto copied = destination.create(known.name, [&](auto &output) {
         const auto size = base::NumberAccess::raw(input.length());
         constexpr std::uint64_t block_size = 1U << 20;
-        for (std::uint64_t offset = 0; offset != size;) {
+        std::uint64_t offset = 0;
+        if (upgrade_kind) {
+            // Framing, file identity and checkpoint offsets are identical in v4.
+            // Only replace the journal kind header, including its own checksum.
+            const auto header = journal::encode_header(shared::application_journal_header());
+            offset = base::NumberAccess::raw(known.layout.body);
+            if (known.common_bytes.size() + header.size() != offset || offset > size) {
+                throw base::Damaged(base::Damage::inconsistent, "journal header layout");
+            }
+            output.append(known.common_bytes);
+            output.append(header);
+        }
+        while (offset != size) {
             const auto count = std::min(size - offset, block_size);
             const auto bytes = input.read(base::ByteOffset::at(offset), base::ByteCount::bytes(count));
             if (bytes.size() != count) {
@@ -586,6 +607,127 @@ struct ConvertedDatabase {
     std::optional<std::string> root_label;
     SourceEncoding encoding;
 };
+
+// Only used for a private eager-rebuild destination. The normal writable
+// recovery path validates the model before the CLI publishes this directory.
+// Keep structural information only. A child can sort before its owner, so
+// visit registrations in ownership order rather than in file name order.
+ConvertedDatabase stage_four(files::DiskFolder &source, files::DiskFolder &destination,
+                             const Discovery &discovery, catalog::DatabaseId id,
+                             const shared::Options &options) {
+    const auto selected = discovery.select(shared::DatabaseSelector::by_id(id));
+    const auto root = selected.root_journal();
+    const auto stem = selected.naming_stem();
+    std::optional<std::string> label;
+    std::map<catalog::UnitId, catalog::KnownFile> units;
+    for (const auto &file : selected.database().files()) {
+        if (file.header.role != catalog::FileRole::root_journal &&
+            file.header.role != catalog::FileRole::unit_journal) {
+            continue;
+        }
+        if (!units.emplace(file.header.unit, file).second) {
+            throw shared::DatabaseRefused(shared::Refusal::role_conflict, file.header.unit);
+        }
+        auto format = source_format(source, file);
+        if (supported_encoding(format) != SourceEncoding::v4) {
+            throw std::runtime_error("Source database mixes journal record formats across its handles.");
+        }
+        format.records = shared::application_journal_header().records;
+        if (format != shared::application_journal_header()) {
+            throw shared::DatabaseRefused(shared::Refusal::journal_mismatch, file.header.unit);
+        }
+    }
+    std::vector pending{root.header.unit};
+    std::set adopted{root.header.unit};
+    with_writer(destination, root.header, stem, options.journal_pending_limits,
+                [&](auto &writer, const auto &control) {
+        for (std::size_t index = 0; index < pending.size(); ++index) {
+            const auto owner = pending[index];
+            const auto &known = units.at(owner);
+            const bool main = owner == root.header.unit;
+            if (!main) {
+                (void)selected.journal_chain(owner);
+                copy_journal(source, destination, known, true);
+            }
+            auto reader = Reader::open(source.open(known.name, {files::FileAccess::read_only}),
+                                       options.journal_pending_limits);
+            shared::JournalPublication mark{reader.beginning_position(), {}};
+            const auto end = reader.for_each_committed([&](const journal::CommittedTransaction &tx) {
+                if (tx.records.empty()) {
+                    throw base::Damaged(base::Damage::missing, "records 4 transaction");
+                }
+                const auto first = [&] {
+                    try {
+                        return core::Record::decode(tx.records.front(), options.replay_decode_limits);
+                    } catch (const core::DecodeBudgetExceeded &error) {
+                        throw shared::JournalDecodeRefused(error, false, owner, tx.id.uuid(), tx.end);
+                    }
+                }();
+                const auto kind = first.wire().kind;
+                std::optional<shared::detail::StructuralIntent> intent;
+                if (kind == core::RecordKind::Child || kind == core::RecordKind::Merge ||
+                    kind == core::RecordKind::Root) {
+                    const auto change = shared::decode_change(tx, owner, mark, options.replay_decode_limits);
+                    if (kind == core::RecordKind::Root) {
+                        if (!main || label || mark.previous) {
+                            throw base::Damaged(base::Damage::inconsistent, "root publication");
+                        }
+                        label = std::string(first.wire().root->name);
+                    } else {
+                        intent = shared::detail::StructuralIntent::from(owner.uuid(), change.transaction, first);
+                    }
+                }
+                if (kind == core::RecordKind::Child) {
+                    const auto &birth = *first.wire().child;
+                    const auto child = catalog::UnitId::from_uuid(core::RecordFields::uuid(birth.handle));
+                    if (!units.contains(child)) {
+                        throw shared::DatabaseRefused(shared::Refusal::journal_missing, child);
+                    }
+                    std::vector<catalog::UnitId> parents;
+                    for (const auto &link : birth.links) {
+                        parents.push_back(catalog::UnitId::from_uuid(core::RecordFields::uuid(link.parent)));
+                    }
+                    if (parents.empty() || parents.front() != owner ||
+                        !adopted.insert(child).second || parents != units.at(child).header.parents) {
+                        throw base::Damaged(base::Damage::inconsistent, "committed child adoption");
+                    }
+                    pending.push_back(child);
+                }
+                if (intent) {
+                    control(*intent, shared::detail::IntentState::pending);
+                }
+                if (main) {
+                    auto attempt = writer.begin(tx.id);
+                    for (const auto &record : tx.records) {
+                        attempt.add(record);
+                    }
+                    attempt.commit(tx.commit_body);
+                }
+                if (intent) {
+                    control(*intent, shared::detail::IntentState::committed);
+                }
+                mark = {tx.end, tx.id};
+            }, journal::OutcomeRetention::discard);
+            if (end.end == journal::JournalEnd::damaged) {
+                throw journal::JournalDamaged(end.found, end.good_end);
+            }
+            if (main && mark.previous && !label) {
+                throw base::Damaged(base::Damage::missing, "root publication");
+            }
+        }
+    });
+    for (const auto &[unit, file] : units) {
+        if (!adopted.contains(unit)) {
+            auto reader = Reader::open(source.open(file.name, {files::FileAccess::read_only}),
+                                       options.journal_pending_limits);
+            const auto end = reader.for_each_committed([](const auto &) {}, journal::OutcomeRetention::discard);
+            if (end.end != journal::JournalEnd::clean || end.good_end != reader.beginning_position()) {
+                throw base::Damaged(base::Damage::missing, "adoption for child journal history");
+            }
+        }
+    }
+    return {stem, label, SourceEncoding::v4};
+}
 
 struct DatabaseHistory {
     ConvertedDatabase database;
@@ -762,7 +904,7 @@ fs::path distinct_destination(const fs::path &source, const fs::path &storage,
 std::vector<ConvertedDatabase> upgrade(const fs::path &requested_source,
                                       const fs::path &requested_destination,
                                       const std::optional<catalog::DatabaseStem> &stem,
-                                      const shared::Options &options, bool offline_copy) {
+                                      const shared::Options &options, bool offline_copy, bool eager) {
     (void)shared::tree_layout(options);
     const auto source = fs::canonical(requested_source);
     const auto storage = fs::canonical(source / ".gyldan");
@@ -776,15 +918,20 @@ std::vector<ConvertedDatabase> upgrade(const fs::path &requested_source,
         // Classify the selected root before requesting potentially missing
         // lock files in an unknown or damaged database.
         const auto selected = discovery.select(shared::DatabaseSelector::by_id(id));
-        (void)supported_encoding(source_format(folder, selected.root_journal()));
+        const auto format = supported_encoding(source_format(folder, selected.root_journal()));
+        eager = eager && format == SourceEncoding::v4;
         if (auto lease = lock_source(folder, id, storage, offline_copy)) {
             leases.push_back(std::move(*lease));
         }
     }
     std::vector<DatabaseHistory> input;
-    for (const auto id : ids) {
+    const auto read_input = [&](catalog::DatabaseId id, files::DiskFolder *out) {
         try {
-            input.push_back(read_database(folder, discovery, id, options));
+            if (out) {
+                input.push_back({stage_four(folder, *out, discovery, id, options), {}});
+            } else {
+                input.push_back(read_database(folder, discovery, id, options));
+            }
         } catch (const shared::JournalDecodeRefused &error) {
             const auto option = shared::decode_budget_option(error.budget().budget());
             const auto retry = option.empty()
@@ -806,8 +953,13 @@ std::vector<ConvertedDatabase> upgrade(const fs::path &requested_source,
             }
             throw UpgradeStopped(detail);
         }
+    };
+    if (!eager) {
+        for (const auto id : ids) {
+            read_input(id, nullptr);
+        }
     }
-    if (databases(discovery, stem) != ids) {
+    if (!eager && databases(discovery, stem) != ids) {
         throw std::runtime_error("The source database inventory changed. Retry with a closed catalog.");
     }
     if (!fs::create_directory(destination)) {
@@ -817,6 +969,14 @@ std::vector<ConvertedDatabase> upgrade(const fs::path &requested_source,
     constexpr auto directory_policy = files::DirectoryCreationPolicy::best_effort_all_filesystems;
     {
         auto out = folders.prepare(files::FolderPath::from_native(staging), directory_policy);
+        if (eager) {
+            for (const auto id : ids) {
+                read_input(id, &out.folder);
+            }
+            if (databases(discovery, stem) != ids) {
+                throw std::runtime_error("The source database inventory changed. Retry with a closed catalog.");
+            }
+        }
         for (const auto &entry : input) {
             for (const auto &[unit, history] : entry.histories) {
                 (void)unit;
@@ -892,6 +1052,10 @@ UInt positive_number(std::string_view input, std::string_view option) {
 } // namespace
 
 int main(int argc, const char **argv) {
+    const bool eager = argc >= 13 && std::string_view(argv[argc - 1]) == "--stage-rebuild";
+    if (eager) {
+        --argc;
+    }
     if (argc != 12 && argc != 13) {
         std::cerr << "Run gyldan-journal-upgrade --help for usage.\n";
         return 2;
@@ -936,7 +1100,7 @@ int main(int argc, const char **argv) {
                   std::string_view(reinterpret_cast<const char *>(name.data()), name.size())))
             : std::nullopt;
         const auto converted = upgrade(fs::path(decode(argv[1])), fs::path(decode(argv[2])), stem,
-                                       options, offline_copy);
+                                       options, offline_copy, eager);
         for (const auto &database : converted) {
             std::cout << static_cast<unsigned>(database.encoding) << '\t';
             write_hex(database.stem.text());

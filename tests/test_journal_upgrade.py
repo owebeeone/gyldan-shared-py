@@ -778,7 +778,52 @@ def test_converted_merge_requires_its_source_revision(tmp_path):
             database.get_handle("root")
 
 
-def test_records_four_nested_births_require_upgrade_and_rebuild(tmp_path):
+def test_eager_records_four_preserves_decode_limit_diagnostic(tmp_path, capfd):
+    source, _ = _closed_catalog(tmp_path, "journal-v4")
+    original = _catalog_bytes(source)
+    destination = tmp_path / "converted"
+    assert main([str(source), str(destination), "--rebuild-segments",
+                 "--max-decode-record-bytes", "8"]) == 1
+    assert "--max-decode-record-bytes" in capfd.readouterr().err
+    assert set(tmp_path.iterdir()) == {source}
+    assert _catalog_bytes(source) == original
+
+
+def test_records_four_recovery_fails_before_publication(tmp_path, monkeypatch, capsys):
+    source, _ = _closed_catalog(tmp_path, "journal-v4")
+    original = _catalog_bytes(source)
+    destination = tmp_path / "converted"
+
+    def fail(self, **kwargs):
+        assert not destination.exists()
+        raise OSError("recovery interrupted")
+
+    monkeypatch.setattr(Catalog, "open", fail)
+    assert main([str(source), str(destination), "--rebuild-segments"]) == 1
+    assert "No destination was published. recovery interrupted" in capsys.readouterr().err
+    assert set(tmp_path.iterdir()) == {source}
+    assert _catalog_bytes(source) == original
+
+
+def test_eager_upgrade_respects_destination_created_during_recovery(tmp_path, monkeypatch):
+    source, _ = _closed_catalog(tmp_path, "journal-v4")
+    destination = tmp_path / "converted"
+    original_open = Catalog.open
+
+    def create_destination(self, **kwargs):
+        destination.mkdir()
+        (destination / "sentinel").write_bytes(b"unchanged")
+        return original_open(self, **kwargs)
+
+    monkeypatch.setattr(Catalog, "open", create_destination)
+    assert main([str(source), str(destination), "--rebuild-segments"]) == 1
+    assert (destination / "sentinel").read_bytes() == b"unchanged"
+    assert not (destination / ".gyldan").exists()
+    assert set(tmp_path.iterdir()) == {source, destination}
+
+
+@pytest.mark.parametrize("rebuild", [False, True])
+def test_records_four_nested_births_require_upgrade_and_rebuild(tmp_path, rebuild):
     source, expected = _closed_catalog(tmp_path, "journal-v4")
     original = _catalog_bytes(source)
     for name, digest in expected["journal_files"].items():
@@ -789,11 +834,12 @@ def test_records_four_nested_births_require_upgrade_and_rebuild(tmp_path):
             Catalog(source).open(name="four", read_only=read_only)
         assert refusal.value.reason == "journal_upgrade_required"
     destination = tmp_path / "converted"
-    assert main([str(source), str(destination)]) == 0
+    options = ["--rebuild-segments"] if rebuild else []
+    assert main([str(source), str(destination), *options]) == 0
     assert _catalog_bytes(source) == original
     assert {_record_encoding(p.read_bytes())
             for p in (destination / ".gyldan").glob("*.jrnl")} == {5}
-    for read_only in (False, True):
+    for read_only in (rebuild, True):
         with Catalog(destination).open(name="four", read_only=read_only) as database:
             assert database.database_id() == expected["database_id"]
             root = database.get_handle("main")

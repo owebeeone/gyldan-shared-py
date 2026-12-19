@@ -30,7 +30,13 @@ copy-on-write handle registered directly under Main. For nested handles
 repeat the lookup on each parent. A missing, foreign or indirect child
 raises `NotThere`. The returned handle follows the open database session
 and its access mode. Use `child.snapshot(committed=True)` to pin a read.
-Use `iterator()` when you need to discover the entire tree.
+
+For navigation, `database.handle_relationships()` returns a tuple of
+`(handle_id, parent_ids)` pairs with Main first. IDs are UUID strings.
+The first parent of each child owns its registration. Follow that path with
+`child_by_id()` when a user selects a handle. Listing reads committed parent
+registries without opening every leaf. Refresh the list after structural
+changes. Use `iterator()` when you need the opened handles themselves.
 
 ### Live query notifications
 

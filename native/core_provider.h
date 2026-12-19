@@ -1082,6 +1082,15 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
             model_run(*owner, [] {});
             return PyBool_FromLong(owner->read_only);
         }
+        if (op == "handle_relationships") {
+            const auto rows = model_run(*owner, [&] { return owner->storage->handle_relationships(); });
+            return core_list(rows, [](const auto &row) {
+                PyOwner parents(core_list(row.parents, [](const auto &parent) {
+                    return model_text(parent.text());
+                }));
+                return Py_BuildValue("(sO)", row.id.text().c_str(), parents.get());
+            });
+        }
         if (op == "transaction_outcome") {
             const auto handle_id = id(0);
             const auto attempt = id(1);

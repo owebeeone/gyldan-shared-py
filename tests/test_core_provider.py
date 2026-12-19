@@ -935,6 +935,13 @@ def test_child_by_id_checks_ownership_and_session(native_catalog):
             key = first.create_record("Direct", {"count": 1})
         with catalog.open(database_id=identity, read_only=True) as database:
             reader = database.get_handle()
+            relationships = database.handle_relationships()
+            assert relationships == (
+                (main.get_id(), ()),
+                (first.get_id(), (main.get_id(),)),
+                (peer.get_id(), (main.get_id(),)),
+                (grandchild.get_id(), (first.get_id(),)),
+            )
             selected = reader.child_by_id(first.get_id())
             assert selected.database_identity() is reader.database_identity()
             snapshot = selected.snapshot(committed=True)
@@ -954,5 +961,8 @@ def test_child_by_id_checks_ownership_and_session(native_catalog):
             assert selected.snapshot(committed=True).record(key)["properties"]["count"] == 2
             late = main.create_handle(HandleEnum.OVERLAY)
             assert reader.child_by_id(late.get_id()).get_id() == late.get_id()
+            assert (late.get_id(), (main.get_id(),)) in database.handle_relationships()
+        with pytest.raises(NotAllowed):
+            database.handle_relationships()
         with pytest.raises(NotAllowed):
             reader.child_by_id(first.get_id())

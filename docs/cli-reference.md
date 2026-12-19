@@ -196,8 +196,8 @@ Pass the catalog directory that contains `.gyldan` as `SOURCE`, and choose a
 new directory outside the source catalog under an existing parent for
 `DESTINATION`. The command processes
 every database in that directory by default. Use `--database NAME` to select
-one database. The destination becomes available after every selected database's
-journals have been written.
+one database. By default, the destination becomes available after the converter
+validates and writes every selected database's journals.
 
 The upgrader attempts to sync destination directories on every filesystem.
 When directory sync is unavailable, it uses best-effort publication and still
@@ -217,10 +217,19 @@ the first writable open of the new catalog rebuilds the root handle from the
 converted journals. Child handles rebuild when first accessed in a writable
 session. Pass `--rebuild-segments` to rebuild every handle in every selected
 database before the command returns. A database that has never had a handle
-keeps its empty journal until the first handle access. If eager recovery
-fails, the destination still has the converted journals.
-Retry recovery by opening the destination for writing. If journal conversion
-itself is interrupted, use a new destination when retrying conversion.
+keeps its empty journal until the first handle access.
+
+When all selected databases use records 4, `--rebuild-segments` converts
+journals in a private directory beside the destination. It checks framing
+and reconstructs structural registrations during the copy. Recovery then
+validates the model while building the segments. Only a successful rebuild
+publishes the catalog. If recovery fails, the command discards its private
+copy. Resolve the reported issue and rerun the upgrade from the source.
+
+For other versions and mixed catalogs, conversion validates the model
+before publishing the journals. If eager recovery then fails, retry by
+opening the destination for writing. If journal conversion itself is
+interrupted, use a new destination when retrying conversion.
 
 The converter and journal recovery default to 500,000 decoded items per
 logical record or commit, 16 MiB for the encoded document, and 8 MiB per

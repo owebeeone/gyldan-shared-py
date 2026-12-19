@@ -155,6 +155,15 @@ class NativeDatabaseSession(StorageIf):
     def is_read_only(self):
         return self._core("is_read_only")
 
+    def handle_relationships(self) -> tuple[tuple[str, tuple[str, ...]], ...]:
+        """List registered handle IDs with ordered parents, starting at Main.
+
+        The first parent owns the child. No child versions or data are requested.
+        This is a discovery result, not a snapshot or a guarantee of future access.
+        """
+        reject_migration_reentry()
+        return tuple((identity, tuple(parents)) for identity, parents in self._core("handle_relationships"))
+
     def transaction_outcome(self, handle_uuid, transaction_uuid):
         result = self._core("transaction_outcome", _uuid(handle_uuid), _uuid(transaction_uuid))
         return TransactionOutcome(TransactionStatus(result[0]), result[1])

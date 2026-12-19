@@ -60,6 +60,7 @@ def test_owner_only_adoption_and_exact_frozen_subtree_survive_rebuild(native_cat
         frozen = right.get_version()
         child = left.create_handle(links=[(left, Mode.OVERLAY), (right, Mode.COW)])
         child_id = child.get_id()
+        assert dict(session.handle_relationships())[child_id] == (left_id, right_id)
         assert child.get_parent_ids() == (left_id, right_id)
         assert [h.get_id() for h in right.iterator()] == [right_id]
         with root.transaction():
