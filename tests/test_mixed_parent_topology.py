@@ -88,7 +88,7 @@ def test_owner_only_adoption_and_exact_frozen_subtree_survive_rebuild(native_cat
         assert tuple(sets[-1][0].glob(sets[-1][1]))
 
 
-def test_multi_link_busy_ancestor_and_single_link_lease_set(native_catalog):
+def test_busy_main_refuses_nested_births_until_its_writer_ends(native_catalog):
     path, identity, _, _ = native_catalog
     catalog = Catalog(path)
     with catalog.open(database_id=identity) as creator, catalog.open(database_id=identity) as other:
@@ -101,9 +101,14 @@ def test_multi_link_busy_ancestor_and_single_link_lease_set(native_catalog):
             with pytest.raises(WriterBusy) as refusal:
                 owner.create_handle(links=[(owner, Mode.OVERLAY), (secondary, Mode.OVERLAY)])
             assert refusal.value.unit == root.get_id()
+            # Every birth records a lifecycle intent in Main, so one parent
+            # needs Main's writer as well.
+            with pytest.raises(WriterBusy) as refusal:
+                owner.create_handle(Mode.OVERLAY)
+            assert refusal.value.unit == root.get_id()
             assert [h.get_id() for h in owner.iterator()] == [owner.get_id()]
-            only = owner.create_handle(Mode.OVERLAY)
         finally:
             busy.rollback()
+        only = owner.create_handle(Mode.OVERLAY)
         mixed = owner.create_handle(links=[(owner, Mode.OVERLAY), (secondary, Mode.OVERLAY)])
         assert [h.get_id() for h in owner.iterator()] == [owner.get_id(), only.get_id(), mixed.get_id()]

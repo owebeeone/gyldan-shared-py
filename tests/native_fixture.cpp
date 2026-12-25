@@ -300,6 +300,9 @@ void inspect_activation_recipes(const std::filesystem::path &path, c::Uuid datab
     namespace j = gyldan::journal;
     auto reader = j::JournalReader<f::DiskFile>::open(std::move(file));
     const auto ended = reader.for_each_committed([&](const j::CommittedTransaction &entry) {
+        if (entry.records.empty()) {
+            return; // Main lifecycle controls carry no model commit.
+        }
         const auto commit = c::decode_commit(entry.commit_body);
         for (const auto &encoded : commit.wire().map_activations) {
             const auto activation = c::RecordFields::activation(encoded);

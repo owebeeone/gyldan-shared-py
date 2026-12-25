@@ -361,7 +361,8 @@ def test_nonbootstrap_revision_requires_a_recorded_change(storage_factory):
 
 
 class TestNativeQuery(QueryCases):
-    pass
+    # Every merge records its lifecycle intent in Main's journal.
+    merges_need_root_writer = True
 
 
 class TestNativeLens(LensCases):

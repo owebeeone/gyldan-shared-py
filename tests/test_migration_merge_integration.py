@@ -319,6 +319,40 @@ def test_merge_with_no_authorized_output_preserves_receiving_receipt(native_cata
         assert root.transaction_info() is child.transaction_info() is None
 
 
+@pytest.mark.parametrize("approved", (False, True))
+def test_nested_merge_into_a_child_shares_the_held_main_writer(native_catalog, approved):
+    # A merge excludes every live ancestor. Its lifecycle record needs Main
+    # too, and must use that exclusion when the receiver is another child.
+    path, identity, _, _ = native_catalog
+    catalog = Catalog(path)
+    with catalog.open(database_id=identity) as storage:
+        root, objects, _, (original,) = _run_records(storage, 125)
+        record = instance_id(original)
+        subject = root.get_concept("MigrationRun").get_instance_id()
+        receiver = root.create_handle(HandleEnum.OVERLAY)
+        source = receiver.create_handle(HandleEnum.OVERLAY)
+        nested = ObjectHandle(source)
+        with nested.transaction():
+            nested.get(record).duration_seconds = 365
+        if approved:
+            _approve_split(objects, root, subject)
+        fields = ("whole_minutes", "remaining_seconds") if approved else ("duration_seconds",)
+
+        def output(handle):
+            return tuple(handle.reading(record, field).value.value for field in fields)
+
+        merged = (6, 5) if approved else (365,)
+        source.merge()
+        assert output(receiver) == merged
+        assert output(root) == ((2, 5) if approved else (125,))
+        with root.transaction():
+            root.set_store_property("after", PropertyValue(True, PropertyType.BOOLEAN))
+        receiver_id = receiver.get_id()
+    with catalog.open(database_id=identity, read_only=True) as reopened:
+        handles = {handle.get_id(): handle for handle in reopened.get_handle("root").iterator()}
+        assert output(handles[receiver_id]) == merged
+
+
 def test_same_edge_merge_uses_lazy_overlay_outputs_and_owned_legacy_input(native_catalog):
     path, identity, _, _ = native_catalog
     catalog = Catalog(path)
