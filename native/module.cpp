@@ -190,6 +190,10 @@ const char *refusal_name(s::Refusal reason) noexcept {
         return "unsupported_format";
     case s::Refusal::handle_deleted:
         return "handle_deleted";
+    case s::Refusal::handle_has_children:
+        return "handle_has_children";
+    case s::Refusal::main_handle:
+        return "main_handle";
     case s::Refusal::boot_unknown:
         return "boot_unknown";
     }
@@ -591,7 +595,8 @@ void translate() noexcept {
         reason_error("NotAcceptable", reason.c_str());
     } catch (const s::DatabaseRefused &error) {
         const bool explain = error.reason() == s::Refusal::journal_upgrade_required ||
-                             error.reason() == s::Refusal::journal_decode_limit;
+                             error.reason() == s::Refusal::journal_decode_limit ||
+                             error.reason() == s::Refusal::handle_has_children;
         reason_error("DatabaseRefused", refusal_name(error.reason()), explain ? error.what() : nullptr);
     } catch (const std::invalid_argument &error) {
         PyErr_SetString(PyExc_ValueError, error.what());

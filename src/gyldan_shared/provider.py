@@ -5,7 +5,9 @@ import os
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import Enum
 from threading import RLock
+import time
 from weakref import WeakValueDictionary
 
 from gyldan_core import (
@@ -16,6 +18,24 @@ from gyldan_core.migrations import in_migration_callback, reject_migration_reent
 from gyldan_core.values import _text, _uuid, _validate_tree_layout
 
 from . import _logging
+
+
+class HandleState(Enum):
+    """What Main records about a handle ID."""
+
+    ACTIVE = "active"
+    #: Permanently refused, while an open reader or writer still holds files.
+    WAITING = "waiting"
+    DELETED = "deleted"
+    UNKNOWN = "unknown"
+
+
+@dataclass(frozen=True)
+class HandleDeletion:
+    """The outcome of one deletion request. The ID stays the same on retry."""
+
+    operation_id: str
+    state: HandleState
 
 
 class _NativeLoggingControl(LoggingControl):
@@ -163,6 +183,50 @@ class NativeDatabaseSession(StorageIf):
         """
         reject_migration_reentry()
         return tuple((identity, tuple(parents)) for identity, parents in self._core("handle_relationships"))
+
+    def delete_handle(self, identity: str, *, wait: float = 0) -> HandleDeletion:
+        """Permanently delete one handle and its files. This cannot be undone.
+
+        The handle disappears for every session at once. Its files go when the
+        last open reader or writer releases them. ``wait`` is how many seconds
+        to stay for that. After it, the result is still ``WAITING`` and any
+        writable session finishes the work. Repeat the call at any time.
+
+        Main cannot be deleted. A handle with children is refused with the
+        reason ``handle_has_children``, because deletion never cascades. Values
+        already merged into other handles stay there.
+        """
+        reject_migration_reentry()
+        if isinstance(wait, bool) or not isinstance(wait, (int, float)) or not wait >= 0:
+            raise ValueError("wait must be a nonnegative number of seconds")
+        identity = _uuid(identity)
+        deadline = time.monotonic() + wait
+        while True:
+            operation, state = self._core("delete_handle", identity)
+            result = HandleDeletion(operation, HandleState(state))
+            remaining = deadline - time.monotonic()
+            if result.state is HandleState.DELETED or remaining <= 0:
+                return result
+            time.sleep(min(0.1, remaining))
+
+    def handle_state(self, identity: str) -> HandleState:
+        """Return a handle's state, including after its files are gone."""
+        reject_migration_reentry()
+        return HandleState(self._core("handle_state", _uuid(identity)))
+
+    def pending_deletions(self) -> dict[str, str]:
+        """Map each deleted handle whose files remain to its operation ID."""
+        reject_migration_reentry()
+        return dict(self._core("pending_deletions"))
+
+    def unused_handles(self) -> tuple[str, ...]:
+        """List handles that have no children and that no session has open.
+
+        This needs a writable session. It is a housekeeping hint, not a
+        reservation: another session can open a listed handle at any time.
+        """
+        reject_migration_reentry()
+        return tuple(self._core("unused_handles"))
 
     def transaction_outcome(self, handle_uuid, transaction_uuid):
         result = self._core("transaction_outcome", _uuid(handle_uuid), _uuid(transaction_uuid))

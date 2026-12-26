@@ -740,7 +740,7 @@ bool core_mutates_handle(std::string_view operation) {
         "create_typed_instance",
         "define_property", "use_property", "set_store", "create_handle", "merge_to_parent",
         "set_migration_runner", "install_migrations", "ensure_migrated", "stage_schema_change",
-        "run_migrations",
+        "run_migrations", "delete_handle",
     };
     return std::find(std::begin(mutations), std::end(mutations), operation) != std::end(mutations);
 }
@@ -1090,6 +1090,42 @@ PyObject *core_call(PyObject *, PyObject *arguments) {
                 }));
                 return Py_BuildValue("(sO)", row.id.text().c_str(), parents.get());
             });
+        }
+        const auto state_name = [](s::HandleState state) {
+            switch (state) {
+            case s::HandleState::active:
+                return "active";
+            case s::HandleState::waiting:
+                return "waiting";
+            case s::HandleState::deleted:
+                return "deleted";
+            case s::HandleState::unknown:
+                break;
+            }
+            return "unknown";
+        };
+        if (op == "delete_handle") {
+            const auto target = id(0);
+            const auto result =
+                model_run(*owner, [&] { return owner->storage->delete_handle(target); });
+            return Py_BuildValue("(ss)", result.operation.text().c_str(),
+                                 state_name(result.state));
+        }
+        if (op == "handle_state") {
+            const auto target = id(0);
+            return PyUnicode_FromString(state_name(
+                model_run(*owner, [&] { return owner->storage->handle_state(target); })));
+        }
+        if (op == "pending_deletions") {
+            const auto rows =
+                model_run(*owner, [&] { return owner->storage->pending_deletions(); });
+            return core_list(rows, [](const auto &row) {
+                return Py_BuildValue("(ss)", row.first.text().c_str(), row.second.text().c_str());
+            });
+        }
+        if (op == "unused_handles") {
+            const auto rows = model_run(*owner, [&] { return owner->storage->unused_handles(); });
+            return core_list(rows, [](const auto &row) { return model_text(row.text()); });
         }
         if (op == "transaction_outcome") {
             const auto handle_id = id(0);

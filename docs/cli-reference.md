@@ -37,6 +37,10 @@ and `max_pending_record_bytes` to `Catalog.create`, `Catalog.open`, or
 | `create` | `NAME [--bplus-node-size N] [--radix-node-size N] [--allow-best-effort-directory-creation] [--quiet-warnings]` | Create a database, initialize its root and return `database_id`, `name`, `version`. |
 | `databases` | None | Inventory array: `name`, `root_journal`, `database_id`, `problems`. |
 | `info` | None | Selected database's `database_id` and current handle `version`. |
+| `handles` | None | Every handle's `id` and `parents`, starting at Main. |
+| `handles-unused` | None | IDs of handles that have no children and that nothing has open. |
+| `handle-status` | `UUID` | `state` is `active`, `waiting`, `deleted` or `unknown`. `operation_id` is set while waiting. |
+| `handle-delete` | `UUID [--wait SECONDS]` | Permanently delete a handle and its files. `waiting` means something still has it open. Main and handles with children are refused. |
 | `versions` | None | Receiver-local committed change numbers, newest first. |
 | `concepts` | `[--at CHANGE_OR_PREVIOUS] [--limit N] [--offset N]` | Records belonging to builtin `concept`. |
 | `list` | `CONCEPT [--at CHANGE_OR_PREVIOUS] [--limit N] [--offset N]` | Records of the named concept, including inherited instances. |
@@ -302,15 +306,15 @@ then follow the current insertion-order rules for subsequent edits.
 
 
 Records 5 adds Main control transactions for structural publication and
-retirement. Conversion from records 1 through 4 reconstructs the registrations
+handle deletion. Conversion from records 1 through 4 reconstructs the registrations
 and outcomes of adopted births and merges, including nested publishers.
 Their original model transaction IDs and change numbers stay intact.
 Earlier readers cannot open these journals.
 
 If a records-5 source has an unsettled structural publication, open the
-original catalog for writing, close it and retry conversion. An unfinished
-retirement prevents conversion, even with `--offline-copy`. Preserve the
-source and its files. This milestone has no public purge or resume command.
+original catalog for writing, close it and retry conversion. Deleted handles
+stay deleted in the destination. Files left behind by an unfinished deletion
+are not copied.
 
 The converter marks merges from records 1 through 3 as supplying no source ordering evidence.
 Their source captures still identify revisions required by replay. Historical

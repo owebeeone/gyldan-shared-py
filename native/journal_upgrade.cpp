@@ -10,6 +10,7 @@
 #include <tuple>
 #include <vector>
 #include <gyldan/engine/database.h>
+#include <gyldan/shared/native_replay_plan.h>
 #include <gyldan/shared/native_replay.h>
 #include <gyldan/shared/unit_files.h>
 
@@ -227,9 +228,6 @@ History read_history(files::DiskFolder &folder, catalog::KnownFile known, Source
                     throw base::Damaged(base::Damage::inconsistent);
                 }
                 index.apply(transaction.commit_body);
-                if (!index.retiring().empty()) {
-                    throw std::runtime_error("Finish handle deletion in the source before upgrading.");
-                }
                 mark = {transaction.end, transaction.id};
                 return;
             }
@@ -736,7 +734,7 @@ struct DatabaseHistory {
 
 void retain_adopted_histories(
     const shared::DiscoverySelection<files::DiskFolder> &selected, core::Uuid root,
-    std::map<core::Uuid, History> &histories) {
+    std::map<core::Uuid, History> &histories, const shared::detail::StructuralIndex &index) {
     std::set<core::Uuid> adopted{root};
     std::vector pending{root};
     while (!pending.empty()) {
@@ -750,6 +748,9 @@ void retain_adopted_histories(
         for (const auto &commit : history.commits) {
             const auto &header = commit.header();
             if (header.kind != engine::ReplayKind::child) {
+                continue;
+            }
+            if (index.deleted(header.handle)) {
                 continue;
             }
             const auto child = histories.find(header.handle);
@@ -815,6 +816,38 @@ bool collect_definitions(files::DiskFolder &folder, const catalog::KnownFile &fi
     return committed;
 }
 
+// Main's evidence stands in for the journals of deleted handles. The model
+// conversion needs those journals, but current records are copied unchanged,
+// so this checks every surviving history against the same causal rules.
+void validate_survivors(files::DiskFolder &folder,
+                        const shared::DiscoverySelection<files::DiskFolder> &selected,
+                        catalog::UnitId root, const std::map<core::Uuid, History> &histories,
+                        const shared::detail::StructuralIndex &index,
+                        const shared::Options &options) {
+    const auto lifecycle = std::make_shared<const shared::detail::StructuralIndex>(index);
+    const auto lookup = [&](catalog::UnitId unit) {
+        auto known = selected.journal_chain(unit).front().journal;
+        auto file = folder.open(known.name, {files::FileAccess::read_only});
+        return shared::NativeReplayInput<files::DiskFile>{std::move(known), std::move(file),
+                                                          options.replay_decode_limits,
+                                                          options.journal_pending_limits};
+    };
+    const auto dependencies = [](const auto &header) {
+        return engine::replay_dependencies(header);
+    };
+    std::vector<catalog::UnitId> requested;
+    for (const auto &[id, history] : histories) {
+        if (id != root.uuid() && !history.header_only) {
+            requested.push_back(catalog::UnitId::from_uuid(id));
+        }
+    }
+    shared::NativeReplaySeeds seeds;
+    seeds.structural = lifecycle;
+    shared::NativeReplayPlan plan(root, std::span<const catalog::UnitId>(requested), lookup,
+                                  dependencies, std::move(seeds));
+    plan.validate();
+}
+
 DatabaseHistory read_database(files::DiskFolder &folder, const Discovery &discovery,
                               catalog::DatabaseId id, const shared::Options &options) {
     const auto selected = discovery.select(shared::DatabaseSelector::by_id(id));
@@ -858,6 +891,8 @@ DatabaseHistory read_database(files::DiskFolder &folder, const Discovery &discov
         if (!index.pending().empty()) {
             throw std::runtime_error("Reopen the source writable to settle structural publications.");
         }
+        // A journal left by an unfinished deletion stays behind.
+        std::erase_if(histories, [&](const auto &entry) { return index.deleted(entry.first); });
         shared::detail::StructuralSet published;
         for (const auto &[owner, history] : histories) {
             for (const auto &change : history.commits) {
@@ -875,8 +910,12 @@ DatabaseHistory read_database(files::DiskFolder &folder, const Discovery &discov
         }
         index.verify_publications(published);
     }
-    retain_adopted_histories(selected, root.header.unit.uuid(), histories);
-    ReplayConversion(id.uuid(), encoding, options).convert(histories, root.header.unit.uuid());
+    retain_adopted_histories(selected, root.header.unit.uuid(), histories, index);
+    if (index.deletions().empty()) {
+        ReplayConversion(id.uuid(), encoding, options).convert(histories, root.header.unit.uuid());
+    } else {
+        validate_survivors(folder, selected, root.header.unit, histories, index, options);
+    }
     const auto &commits = histories.at(root.header.unit.uuid()).commits;
     const auto label = commits.empty() ? std::nullopt : commits.front().header().root_name;
     return {{selected.naming_stem(), label, encoding}, std::move(histories)};

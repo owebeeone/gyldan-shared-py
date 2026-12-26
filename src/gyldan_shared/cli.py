@@ -22,6 +22,13 @@ def _nonnegative(text):
     return value
 
 
+def _seconds(text):
+    value = float(text)
+    if not (math.isfinite(value) and value >= 0):
+        raise argparse.ArgumentTypeError("must be a nonnegative number of seconds")
+    return value
+
+
 def _decode_limit_argument(text, *, name):
     try:
         return _validate_decode_limit(int(text), name)
@@ -81,6 +88,16 @@ def parser():
     audit = commands.add_parser("audit-structure", help="check live structural bindings in readable captures")
     audit.add_argument("--scope", action="append", default=[], metavar="UUID",
                        help="limit evidence to these handle IDs (repeatable)")
+    commands.add_parser("handles", help="list handles and their parents, starting at Main")
+    commands.add_parser("handles-unused",
+                        help="list handles that have no children and that nothing has open")
+    status = commands.add_parser("handle-status", help="show whether a handle is active, waiting or deleted")
+    status.add_argument("id")
+    delete = commands.add_parser("handle-delete",
+                                 help="permanently delete one handle and its files")
+    delete.add_argument("id", help="handle UUID; Main and handles with children are refused")
+    delete.add_argument("--wait", type=_seconds, default=0, metavar="SECONDS",
+                        help="how long to wait for open readers to release the files (default: 0)")
     commands.add_parser("versions", help="list committed changes in the selected handle, newest first")
     for command, help_text in (("concepts", "list concept definitions"), ("list", "list instances of a concept"),
                                ("show", "show one instance by UUID")):
@@ -209,7 +226,8 @@ def execute(args):
             return {"database_id": database.database_id(), "name": args.name,
                     "version": database.get_handle(args.handle).version.to_text()}
     write = args.command in {"define", "add", "set", "remove-property", "folders-install",
-                             "folder-create", "folder-add", "folder-remove"}
+                             "folder-create", "folder-add", "folder-remove",
+                             "handles-unused", "handle-delete"}
     # Validate caller JSON before opening native storage or starting an attempt.
     values = None
     if args.command in {"add", "set"}:
@@ -227,6 +245,18 @@ def execute(args):
                       max_decode_record_bytes=args.max_decode_record_bytes,
                       max_decode_string_bytes=args.max_decode_string_bytes,
                       **pending_limits) as database:
+        if args.command == "handles":
+            return [{"id": identity, "parents": list(parents)}
+                    for identity, parents in database.handle_relationships()]
+        if args.command == "handles-unused":
+            return list(database.unused_handles())
+        if args.command == "handle-status":
+            return {"id": args.id, "state": database.handle_state(args.id).value,
+                    "operation_id": database.pending_deletions().get(args.id)}
+        if args.command == "handle-delete":
+            result = database.delete_handle(args.id, wait=args.wait)
+            return {"id": args.id, "state": result.state.value,
+                    "operation_id": result.operation_id}
         handle = database.get_handle(args.handle)
         at = getattr(args, "at", None)
         if at is not None:
