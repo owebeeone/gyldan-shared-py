@@ -7,6 +7,7 @@
 #include <deque>
 #include <filesystem>
 #include <iterator>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>

@@ -44,7 +44,7 @@ def _unvalue(value):
 
 
 def _key(key):
-    return QueryKey(key).value
+    return None if key is None else QueryKey(key).value
 
 
 def _version(value):
@@ -277,6 +277,7 @@ class CoreHandle(NativeHandle, Handle):
     """An owning Core Py handle with the existing scripting conveniences."""
 
     _schema_entry = None
+    _fixed_scalars = None
 
     def _owns_immutable_schema(self, graph):
         """Certify the exact converted graph for the typed facade's class cache."""
@@ -806,6 +807,7 @@ class NativeInstance(ConceptInstance):
     def __init__(self, handle, identity, *, concept_id=None, history=None):
         self._handle, self._identity = handle, identity
         self._concept_id, self._history = concept_id, history
+        self._fixed_scalar = None
 
     def get_handle(self):
         self._handle._database._check()
@@ -879,7 +881,25 @@ class NativeInstance(ConceptInstance):
         return _unvalue(self._handle._core("try_get", self._identity, name, key))
 
     def get_property_or(self, property_name, default=None):
+        # Only a committed, callback-free fixed view can reuse a scalar.
+        # Reading the version still enters the engine's handle admission
+        # path, so a deletion or lost Main takes effect on the next access.
+        cached = self._fixed_scalar
+        if (cached is not None and type(property_name) is str
+                and cached[0] == property_name and not in_migration_callback()):
+            database = self._handle._database
+            database._check()
+            database._extension.core_call(
+                database._capsule, self._handle._capsule, "get_version", (), False,
+            )
+            return cached[1]
         value = self._raw(property_name)
+        if self._history is None and value is not None and not in_migration_callback():
+            handle = self._handle
+            if handle._fixed_scalars is None:
+                handle._fixed_scalars = handle._begin_fixed_read_scope() is not None
+            if handle._fixed_scalars:
+                self._fixed_scalar = property_name, value
         return default if value is None else value
 
     def get_property(self, property_name):

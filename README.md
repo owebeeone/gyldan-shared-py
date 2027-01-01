@@ -40,6 +40,39 @@ changes. Use `iterator()` when you need the opened handles themselves.
 
 ### Live query notifications
 
+`gyldan_shared.live.watch_children(catalog, session, select)` watches a
+dynamic set of direct children. The selector takes a committed Main
+snapshot and returns an immutable selection key and child UUIDs. It can
+run on the monitor thread. The caller owns the session and keeps it open
+until the context ends.
+
+For a history projection, pass a selector returning `HistoryColumn` objects
+to `watch_history`. Each column names a direct child, an instance, a scalar
+marker and a scalar field. Set `first` to the local change that creates the
+record and both properties. Every marker transition contributes one field
+value, even when a reader receives several commits in one notification.
+
+```python
+from contextlib import closing
+from gyldan_shared.live import HistoryColumn, watch_history
+
+def select(head):
+    for item in head.records("PublishedMeter"):
+        fields = item["properties"]
+        yield HistoryColumn(fields["child"], fields["meter"], "sequence", "reading")
+
+with closing(watch_history(catalog, session, select, stop)) as results:
+    for result in results:
+        for column, rows in result:
+            display(column, rows)
+```
+
+`stop` is a threading event. Each result contains all selected columns
+with their ordered pairs of local change number and PropertyValue.
+Unchanged projections produce no new delivery. A change in Main can add
+or withdraw a column. Each child has its own committed version, with no
+cross-child transaction implied. Errors propagate to the consumer.
+
 `Catalog.open_changes` checks the handle's committed version after directory
 activity and on the configured interval. On macOS, native Shared writers
 also signal the handle after publication. A live query in the same process
@@ -246,6 +279,28 @@ bytes or bypass the production creation contract. Separate fresh-path tests
 call `Catalog.create` and run the books example with absent ancestors; local
 NTFS requires success and ReFS requires the precise unsupported refusal. See
 [validation](dev-docs/VALIDATION.md).
+
+### Fixed overlay read regression check
+
+The default suite runs `tests/test_overlay_read_cost.py`. It keeps two snapshots
+fixed while adding 100 unrelated commits to Main, then compares reads of the
+same scalar field on Main and an overlay. The median of five paired timing
+ratios must stay below 20. This broad limit catches severe regressions across
+different machines. JUnit reports include the initial overlay time, both final
+times in nanoseconds per read and the final ratio.
+
+For a release comparison, run the test with `--junitxml=reference.xml` on
+the reference build. Pass its `fixed_read_overlay_ns` value as
+`--fixed-read-baseline-ns=NS` on the candidate. This additional check fails
+above a 5% increase. Use the same host, volume, Python and build configuration
+with other heavy work stopped. The comparison uses the overlay after all
+100 commits in both builds.
+
+The default suite also reopens a catalog and reads 521 matching records
+out of 1,563 in 50-row pages, projecting 13 scalar fields. It checks all
+results and limits cold time to ten times the repeat time. For a same-host
+5% gate, pass the reference JUnit property `cold_projection_seconds` as
+`--cold-projection-baseline=SECONDS` to `tests/test_cold_projection.py`.
 
 ### Opt-in performance measurement
 

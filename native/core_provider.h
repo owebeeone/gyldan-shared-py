@@ -1003,20 +1003,30 @@ CoreCommittedPage core_read_committed_page(
         result.next_after = page.back();
     }
     result.rows.reserve(page.size());
+    // The lease fixes the schema for this page. Derived concepts may have
+    // different defaults, but every row of one concept shares a projection.
+    std::map<c::Uuid, std::vector<std::optional<c::Value>>> defaults;
     for (const auto &identity : page) {
         const auto actual = snapshot.concept_of(identity);
+        auto [entry, inserted] = defaults.try_emplace(actual);
+        if (inserted) {
+            entry->second.reserve(fields.size());
+            for (const auto &field : fields) {
+                const auto definition = snapshot.property_definition(actual, field);
+                if (!definition) {
+                    throw c::KeyError(c::KeyFault::unknown_property);
+                }
+                if (definition->shape && *definition->shape != "scalar") {
+                    throw std::invalid_argument("committed read projection requires scalar fields");
+                }
+                entry->second.push_back(definition->default_value);
+            }
+        }
         std::vector<std::optional<c::Value>> values;
         values.reserve(fields.size());
         for (const auto &field : fields) {
-            const auto definition = snapshot.property_definition(actual, field);
-            if (!definition) {
-                throw c::KeyError(c::KeyFault::unknown_property);
-            }
-            if (definition->shape && *definition->shape != "scalar") {
-                throw std::invalid_argument("committed read projection requires scalar fields");
-            }
             auto value = snapshot.try_get(identity, field);
-            values.push_back(value ? std::move(value) : definition->default_value);
+            values.push_back(value ? std::move(value) : entry->second[values.size()]);
         }
         result.rows.emplace_back(identity, std::move(values));
     }

@@ -23,6 +23,24 @@ from gyldan_core.conformance.query_cases import QueryCases
 import gyldan_shared as shared
 
 
+def test_scalar_reuse_respects_visibility_and_caller_default(native_catalog):
+    root, identity, _, _ = native_catalog
+    with shared.Catalog(root).open(database_id=identity) as database:
+        handle = database.get_handle()
+        with handle.transaction():
+            handle.define_concept("Item", {"text": "string", "optional": "string"})
+            key = handle.create_record("Item", {"text": "before"})
+        live = handle.get_instance(key)
+        fixed = handle.snapshot(committed=True).get_instance(key)
+        assert live.get_property_or("text").value == fixed.get_property_or("text").value == "before"
+        with handle.transaction():
+            handle.set(key, "text", "after")
+        assert live.get_property_or("text").value == "after"
+        assert fixed.get_property_or("text").value == "before"
+        for default in ("one", "two"):
+            assert fixed.get_property_or("optional", default) == default
+
+
 def test_committed_page_preserves_snapshot_visibility_and_cursor_order(native_catalog):
     root, identity, _, _ = native_catalog
     with shared.Catalog(root).open(database_id=identity) as database:

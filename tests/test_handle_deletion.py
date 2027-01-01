@@ -89,6 +89,26 @@ def test_refusals_name_the_reason(notes):
                 database.delete_handle(leaf.get_id(), wait=wait)
 
 
+@pytest.mark.parametrize("replace", [False, True])
+def test_held_read_checks_main_name_and_identity(notes, replace):
+    root, identity, catalog = notes
+    with catalog.open(database_id=identity) as database:
+        child = _merged_child(database.get_handle(), "held")
+        held = database.get_handle().child_by_id(child).snapshot(committed=True)
+        note = held.get_instance(held.records("Note")[0]["id"])
+        assert note.get_property_or("text").value == "held"
+        journal = root / ".gyldan" / "alpha.jrnl"
+        original = journal.rename(journal.with_suffix(".saved"))
+        try:
+            if replace:
+                shutil.copyfile(original, journal)
+            reason = "files_replaced" if replace else "journal_missing"
+            with pytest.raises(DatabaseRefused, match=reason):
+                note.get_property_or("text")
+        finally:
+            original.replace(journal)
+
+
 def test_open_reader_delays_removal(notes):
     root, identity, catalog = notes
     with catalog.open(database_id=identity) as database:
@@ -97,8 +117,13 @@ def test_open_reader_delays_removal(notes):
         with catalog.open(database_id=identity, read_only=True) as other:
             held = other.get_handle().child_by_id(child).snapshot(committed=True)
             assert _texts(held) == ["held"]
+            note = held.get_instance(held.records("Note")[0]["id"])
+            assert note.get_property_or("text").value == "held"
             result = database.delete_handle(child, wait=0.2)
             assert result.state is HandleState.WAITING
+            with pytest.raises(DatabaseRefused, match="handle_deleted"):
+                note.get_property_or("text")
+            del note
             assert database.pending_deletions() == {child: result.operation_id}
             assert _files(root, child)
             with pytest.raises(DatabaseRefused, match="handle_deleted"):

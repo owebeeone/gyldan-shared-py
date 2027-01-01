@@ -10,6 +10,14 @@ import gyldan_shared as shared
 
 def pytest_addoption(parser):
     parser.addoption(
+        "--cold-projection-baseline", type=float, metavar="SECONDS",
+        help="Fail cold projection more than 5%% above a same-host reference in seconds",
+    )
+    parser.addoption(
+        "--fixed-read-baseline-ns", type=float, metavar="NS",
+        help="Fail fixed overlay reads more than 5%% above a same-host reference in ns/read",
+    )
+    parser.addoption(
         "--run-performance", action="store_true", default=False,
         help="Run explicitly enabled native performance measurements",
     )
