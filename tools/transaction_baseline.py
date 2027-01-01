@@ -2,9 +2,14 @@
 
 Use disposable catalogs only. The full-row oracle deliberately targets small
 fixtures. Sampled RSS can miss short peaks and does not enforce a memory cap.
+On Windows the optional job limit applies to each worker's committed memory
+after interpreter startup and before importing Shared. File-backed resident
+pages, the system cache and total RSS can exceed it. The supervisor and venv
+launcher are outside the job. A worker failure fails the run.
 """
 
 import argparse
+from contextlib import nullcontext
 from importlib import metadata
 import json
 import os
@@ -80,36 +85,69 @@ def read(folder, case, rows, columns):
                           "open_s": opened - start, "first_read_s": elapsed}))
 
 
-def worker(mode, folder, case, rows, columns):
+def worker(mode, folder, case, rows, columns, cap=None):
     command = [sys.executable, __file__, mode, folder, case, str(rows), str(columns)]
     peak = 0
+    handles = 0
+    private = 0
     # Windows venv launchers can have a different PID from the interpreter.
-    with subprocess.Popen(command, stdout=subprocess.PIPE, text=True) as child:
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
         pid = int(child.stdout.readline())
-        try:
+        job = nullcontext()
+        if cap is not None:
+            from windows_process_cap import process_cap
+
+            job = process_cap(pid, cap)
+        with job:
             process = psutil.Process(pid)
-            while child.poll() is None:
-                peak = max(peak, process.memory_info().rss)
-                sleep(0.01)
-        except psutil.NoSuchProcess:
-            pass
-        output, _ = child.communicate()
-        if child.returncode != (73 if mode == "write" and case == "crash" else 0):
-            raise RuntimeError(f"{mode} exited {child.returncode}")
+            if cap is not None and process.memory_info().private >= cap:
+                raise RuntimeError(f"{mode} already at or above {cap} bytes before workload")
+            child.stdin.write("start\n")
+            child.stdin.flush()
+            try:
+                while child.poll() is None:
+                    memory = process.memory_info()
+                    peak = max(peak, memory.rss)
+                    if sys.platform == "win32":
+                        private = max(private, memory.private)
+                        handles = max(handles, process.num_handles())
+                    sleep(0.01)
+            except psutil.NoSuchProcess:
+                pass
+            output, _ = child.communicate()
+            if child.returncode != (73 if mode == "write" and case == "crash" else 0):
+                raise RuntimeError(f"{case} {mode} exited {child.returncode}, cap bytes={cap}, "
+                                   f"sampled RSS={peak}, output={output!r}")
     report = {f"{mode}_sampled_rss": peak or None}
+    if sys.platform == "win32":
+        report.update({f"{mode}_sampled_private": private or None,
+                       f"{mode}_sampled_handles": handles or None})
     for line in output.splitlines():
         report.update(json.loads(line))
     return report
 
 
-def run(case, rows, columns, expect):
+def check_windows_cap():
+    # Same allocation in fresh interpreters. An arbitrary crash cannot pass.
+    size = 80 * 1024**2
+    limit = 64 * 1024**2
+    for cap, expected in ((None, "allocated"), (limit, "MemoryError")):
+        result = worker("probe", "-", "allocation", size, 0, cap)
+        if result.get("allocation") != expected:
+            raise AssertionError((cap, expected, result))
+        print(json.dumps({"windows_process_commit_limit_bytes": cap,
+                          "requested_bytes": size, **result}), flush=True)
+
+
+def run(case, rows, columns, expect, cap=None):
     with TemporaryDirectory(prefix="gyldan-txn-") as folder:
-        report = worker("write", folder, case, rows, columns)
+        report = worker("write", folder, case, rows, columns, cap)
         if case == "crash":
             report["outcome"] = "crashed"
         committed = report["outcome"] == "committed"
-        report.update(worker("read", folder, case, rows if committed else 0, columns))
+        report.update(worker("read", folder, case, rows if committed else 0, columns, cap))
         print(json.dumps({"case": case, "rows": rows, "columns": columns,
+                          "windows_process_commit_limit_bytes": cap,
                           "python": sys.version.split()[0], **report}), flush=True)
         if report["staged"] != rows or report["after"] != report["before"] + int(committed):
             raise AssertionError("unexpected staged count or version transition")
@@ -118,15 +156,41 @@ def run(case, rows, columns, expect):
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] in (["write"], ["read"]):
+    if sys.argv[1:2] in (["write"], ["read"], ["probe"]):
         print(os.getpid(), flush=True)
+        if sys.stdin.readline() != "start\n":
+            sys.exit("supervisor did not authorize workload")
         _, mode, path, name, count, width = sys.argv
-        (write if mode == "write" else read)(Path(path), name, int(count), int(width))
+        if mode == "probe":
+            try:
+                bytearray(int(count))
+            except MemoryError:
+                print(json.dumps({"allocation": "MemoryError"}))
+            else:
+                print(json.dumps({"allocation": "allocated"}))
+        else:
+            (write if mode == "write" else read)(Path(path), name, int(count), int(width))
     else:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--expect-wide", choices=("committed", "value_too_large"),
                             default="value_too_large")
+        windows = parser.add_mutually_exclusive_group()
+        windows.add_argument("--windows-process-mib", type=int,
+                             help="Windows process commit limit per writer and reader in MiB "
+                                  "(default uncapped)")
+        windows.add_argument("--check-windows-cap", action="store_true",
+                             help="only verify an 80 MiB allocation with and without a 64 MiB cap")
         args = parser.parse_args()
+        cap = None
+        if args.check_windows_cap or args.windows_process_mib is not None:
+            if sys.platform != "win32":
+                parser.error("Windows Job Objects require Windows")
+            if args.check_windows_cap:
+                check_windows_cap()
+                sys.exit(0)
+            if args.windows_process_mib <= 0:
+                parser.error("--windows-process-mib must be positive")
+            cap = args.windows_process_mib * 1024**2
         versions = {}
         for package in ("gyldan", "gyldan-shared-py", "psutil"):
             try:
@@ -136,5 +200,5 @@ if __name__ == "__main__":
         print(json.dumps(versions), flush=True)
         for name, outcome in [("create", "committed"), ("hot", "committed"),
                               ("abort", "aborted"), ("crash", "crashed")]:
-            run(name, 64, 1, outcome)
-        run("wide", 1024, 128, args.expect_wide)
+            run(name, 64, 1, outcome, cap)
+        run("wide", 1024, 128, args.expect_wide, cap)
