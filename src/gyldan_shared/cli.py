@@ -39,7 +39,8 @@ def _decode_limit_argument(text, *, name):
 def _add_decode_limit_arguments(parser):
     parser.add_argument("--max-decode-items",
                         type=partial(_decode_limit_argument, name="max_decode_items"),
-                        help="journal reader item budget per document (default: 500,000)")
+                        help="CBOR tree items per document, excluding directly decoded "
+                             "decision rows (default: 500,000)")
     parser.add_argument("--max-decode-record-bytes",
                         type=partial(_decode_limit_argument, name="max_decode_record_bytes"),
                         help="journal reader document size limit in bytes (default: 16 MiB)")

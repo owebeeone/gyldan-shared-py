@@ -204,13 +204,33 @@ def check_windows_cap(timeout):
                           "requested_bytes": size, **result}), flush=True)
 
 
-def run(case, rows, columns, expect, cap=None, timeout=300):
+def run(case, rows, columns, expect, cap=None, timeout=300, rebuild=False):
     with TemporaryDirectory(prefix="gyldan-txn-") as folder:
         report = worker("write", folder, case, rows, columns, cap, timeout)
         if case == "crash":
             report["outcome"] = "crashed"
         committed = report["outcome"] == "committed"
+        if rebuild:
+            if not committed:
+                raise AssertionError("journal rebuild requires a committed change")
+            # Only this disposable, single-database catalog is in scope.
+            root = Path(folder)
+            members = list((root / ".gyldan").rglob("*.w*.gyldan"))
+            if not any(p.name.endswith(".root.gyldan") for p in members):
+                raise AssertionError("missing working set before rebuild")
+            saved = root / "displaced"
+            saved.mkdir()
+            for index, member in enumerate(members):
+                member.rename(saved / str(index))
+            report["displaced"] = len(members)
         report.update(worker("read", folder, case, rows if committed else 0, columns, cap, timeout))
+        if rebuild:
+            if not any((root / ".gyldan").rglob("*.w*.root.gyldan")):
+                raise AssertionError("no reconstructed root")
+            again = worker("read", folder, case, rows, columns, cap, timeout)
+            if again["after"] != report["after"] or again["visible"] != rows:
+                raise AssertionError("repeated restart diverged")
+            report["second_open_s"] = again["open_s"]
         print(json.dumps({"case": case, "rows": rows, "columns": columns,
                           "windows_process_commit_limit_bytes": cap,
                           "python": sys.version.split()[0], **report}), flush=True)
@@ -239,10 +259,12 @@ if __name__ == "__main__":
     else:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--timeout", type=int, default=300, help="seconds per worker")
+        parser.add_argument("--rebuild-wide", action="store_true",
+                            help="displace derived files, rebuild the wide case and reopen twice")
         parser.add_argument("--small-repeats", type=int,
                             help="only repeat the two small commits and report medians")
         parser.add_argument("--expect-wide", choices=("committed", "value_too_large"),
-                            default="value_too_large")
+                            default="committed", help="use value_too_large for the RC2 control")
         windows = parser.add_mutually_exclusive_group()
         windows.add_argument("--windows-process-mib", type=int,
                              help="Windows process commit limit per writer and reader in MiB "
@@ -282,4 +304,4 @@ if __name__ == "__main__":
         for name, outcome in [("create", "committed"), ("hot", "committed"),
                               ("abort", "aborted"), ("crash", "crashed")]:
             run(name, 64, 1, outcome, cap, args.timeout)
-        run("wide", 1024, 128, args.expect_wide, cap, args.timeout)
+        run("wide", 1024, 128, args.expect_wide, cap, args.timeout, args.rebuild_wide)

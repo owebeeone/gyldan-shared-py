@@ -320,8 +320,9 @@ def open_database(path, *, database_id=None, name=None, root_journal=None,
     a rebuild from journals alone. Working copies retain their recorded sizes.
 
     max_decode_items, max_decode_record_bytes, and max_decode_string_bytes
-    override the journal reader's per-document item and byte budgets during
-    open and recovery. Shared admits new writes under the default replay
+    override the journal reader's per-document tree item and byte budgets during
+    open and recovery. The encoding 5 decision array counts once. Its rows
+    decode directly. Shared admits new writes under the default replay
     budgets, regardless of these read settings.
 
     max_pending_transactions and max_pending_record_bytes control journal

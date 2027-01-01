@@ -17,7 +17,7 @@ Help does not open storage or load the native extension.
 | `--database NAME` | Unset | Select a database by name; omission requires an unambiguous catalog. Not used by `create` or `databases`. |
 | `--handle NAME_OR_UUID` | `main` | Root label or existing child UUID for model operations. |
 | `--log-level LEVEL` | Environment policy | `off`, `trace`, `debug`, `info`, `warning`, `error` or `critical`. Explicit settings override `GYLDAN_ENABLE_LOGS`. |
-| `--max-decode-items N` | 500,000 | Journal reader item budget per logical record or commit, including recovery in writable sessions. |
+| `--max-decode-items N` | 500,000 | General CBOR tree item budget per record or commit. Directly decoded encoding 5 decision rows are excluded. |
 | `--max-decode-record-bytes N` | 16 MiB | Encoded size limit per logical record or commit. |
 | `--max-decode-string-bytes N` | 8 MiB | Byte-string payload limit within a logical record or commit. |
 | `--max-pending-transactions N` | 1,000,000 | Maximum number of pending transactions in each journal reader or writer. |
@@ -235,7 +235,14 @@ before publishing the journals. If eager recovery then fails, retry by
 opening the destination for writing. If journal conversion itself is
 interrupted, use a new destination when retrying conversion.
 
-The converter and journal recovery default to 500,000 decoded items per
+Update all readers before writing wider transactions. The journal stays
+at encoding 5. Older alpha readers including RC2 may refuse a wide commit
+with their default item budget. This version reads the replay decision
+table directly. Its array counts once toward the tree budget. Other
+fields, including creation IDs and map activations, still count normally.
+The encoded byte limit and memory needed for typed decisions still apply.
+
+The converter and journal recovery default to 500,000 tree items per
 logical record or commit, 16 MiB for the encoded document, and 8 MiB per
 byte-string payload. Older alpha journals can exceed these budgets. If conversion
 or recovery reports a decode limit, retry with the reader flag named in the
