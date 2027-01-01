@@ -42,3 +42,32 @@ def test_disk_sample(tmp_path):
     assert allocated(tmp_path) > initial
     path.unlink()
     assert allocated(tmp_path) == initial
+
+
+def test_catchup_restores_only_the_previous_working_set(monkeypatch):
+    calls = []
+
+    def fixture(mode, folder, case, rows, columns, cap, timeout):
+        calls.append((mode, case))
+        root = transaction_baseline.Path(folder) / ".gyldan"
+        member = root / "probe.w1.root.gyldan"
+        journal = root / "probe.journal.gyldan"
+        if case == "seed":
+            root.mkdir()
+            member.write_bytes(b"old")
+            journal.write_bytes(b"prefix")
+            return {"seed": 2}
+        if mode == "write":
+            member.write_bytes(b"new")
+            journal.write_bytes(b"committed")
+            return {"before": 2, "staged": rows, "outcome": "committed"}
+        assert journal.read_bytes() == b"committed"
+        assert member.read_bytes() == (b"old" if len(calls) == 3 else b"new")
+        member.write_bytes(b"new")
+        return {"after": 3, "visible": 1, "open_s": 0}
+
+    monkeypatch.setattr(transaction_baseline, "worker", fixture)
+    report = transaction_baseline.run("catchup", 8, 1, "committed")
+    assert report["restored"] == 1
+    assert calls == [("write", "seed"), ("write", "catchup"),
+                     ("read", "catchup"), ("read", "catchup")]

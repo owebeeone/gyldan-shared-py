@@ -14,6 +14,7 @@ from importlib import metadata
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 from statistics import median
 import sys
@@ -61,16 +62,22 @@ def write(folder, case, rows, columns):
 
     catalog = Catalog(folder)
     policy = "allow_best_effort" if sys.platform == "win32" else "required"
-    with catalog.create("probe", directory_durability=policy) as db:
+    opening = (catalog.open(name="probe") if case == "catchup"
+               else catalog.create("probe", directory_durability=policy))
+    with opening as db:
         handle = db.get_handle()
-        with handle.transaction():
-            handle.define_concept("Sample", dict.fromkeys(values(0, columns), "string"))
+        if case != "catchup":
+            with handle.transaction():
+                handle.define_concept("Sample", dict.fromkeys(values(0, columns), "string"))
+            if case == "seed":
+                print(json.dumps({"seed": handle.change}))
+                return
         before = handle.change
         print(json.dumps({"before": before}), flush=True)
         start = perf_counter()
         handle.start_transaction()
         for index in range(rows):
-            if case == "rewrite":
+            if case in ("rewrite", "catchup"):
                 if index:
                     handle.set(key, "field0", rewrite_value(index))
                 else:
@@ -108,11 +115,11 @@ def read(folder, case, rows, columns):
         opened = perf_counter()
         records = handle.records("Sample")
         elapsed = perf_counter() - opened
-        expected = 1 if rows and case in ("hot", "rewrite") else rows
+        expected = 1 if rows and case in ("hot", "rewrite", "catchup") else rows
         if len(records) != expected:
             raise AssertionError((len(records), expected))
         # Compare all values without assuming a provider-specific row order.
-        if case == "rewrite" and rows:
+        if case in ("rewrite", "catchup") and rows:
             if next(iter(records))["properties"] != {"field0": rewrite_value(rows - 1)}:
                 raise AssertionError("wrong final rewrite")
         else:
@@ -219,7 +226,26 @@ def check_windows_cap(timeout):
 
 def run(case, rows, columns, expect, cap=None, timeout=300, rebuild=False):
     with TemporaryDirectory(prefix="gyldan-txn-") as folder:
+        if case == "catchup":
+            # Save a closed working set before the new journal commit.
+            seed = worker("write", folder, "seed", 0, columns, cap, timeout)
+            root = Path(folder)
+            saved = root / "prior"
+            saved.mkdir()
+            prior = {}
+            for index, path in enumerate((root / ".gyldan").rglob("*.w*.gyldan")):
+                prior[path] = shutil.copyfile(path, saved / str(index))
+            if not any(path.name.endswith(".root.gyldan") for path in prior):
+                raise AssertionError("missing seed root")
         report = worker("write", folder, case, rows, columns, cap, timeout)
+        if case == "catchup":
+            if seed["seed"] != report["before"] or report["outcome"] != "committed":
+                raise AssertionError("missing catch-up transition")
+            if set(prior) != set((root / ".gyldan").rglob("*.w*.gyldan")):
+                raise AssertionError("catch-up fixture requires unchanged file membership")
+            for member, snapshot in prior.items():
+                shutil.copyfile(snapshot, member)
+            report["restored"] = len(prior)
         if case == "crash":
             report["outcome"] = "crashed"
         committed = report["outcome"] == "committed"
@@ -237,7 +263,7 @@ def run(case, rows, columns, expect, cap=None, timeout=300, rebuild=False):
                 member.rename(saved / str(index))
             report["displaced"] = len(members)
         report.update(worker("read", folder, case, rows if committed else 0, columns, cap, timeout))
-        if rebuild:
+        if rebuild or case == "catchup":
             if not any((root / ".gyldan").rglob("*.w*.root.gyldan")):
                 raise AssertionError("no reconstructed root")
             again = worker("read", folder, case, rows, columns, cap, timeout)
@@ -274,6 +300,8 @@ if __name__ == "__main__":
         parser.add_argument("--timeout", type=int, default=300, help="seconds per worker")
         parser.add_argument("--rewrites", type=int,
                             help="only overwrite a single property N times with 64 KiB values")
+        parser.add_argument("--catch-up", action="store_true",
+                            help="restore a closed pre-write working set after --rewrites")
         parser.add_argument("--rebuild-wide", action="store_true",
                             help="displace derived files, rebuild the wide case and reopen twice")
         parser.add_argument("--small-repeats", type=int,
@@ -306,10 +334,13 @@ if __name__ == "__main__":
             except metadata.PackageNotFoundError:
                 continue
         print(json.dumps(versions), flush=True)
+        if args.catch_up and (args.rewrites is None or args.rebuild_wide):
+            parser.error("--catch-up requires --rewrites and excludes --rebuild-wide")
         if args.rewrites is not None:
             if args.rewrites < 1 or args.small_repeats is not None:
                 parser.error("--rewrites requires a positive count and excludes --small-repeats")
-            run("rewrite", args.rewrites, 1, "committed", cap, args.timeout, args.rebuild_wide)
+            run("catchup" if args.catch_up else "rewrite", args.rewrites, 1, "committed",
+                cap, args.timeout, args.rebuild_wide)
             sys.exit(0)
         if args.small_repeats is not None:
             if args.small_repeats < 1:
