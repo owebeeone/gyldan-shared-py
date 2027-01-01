@@ -37,7 +37,30 @@ def checked(result, function, args):
 
 
 kernel = c.WinDLL("kernel32", use_last_error=True)
+kernel.CreateFileW.argtypes = [LPCWSTR, DWORD, DWORD, c.c_void_p, DWORD, DWORD, HANDLE]
+kernel.CreateFileW.restype = HANDLE
+
+
+class StandardInfo(c.Structure):
+    _fields_ = [("allocation", c.c_int64), ("end", c.c_int64), ("links", DWORD),
+                ("pending", c.c_ubyte), ("directory", c.c_ubyte)]
+
+
+def allocated_size(path):
+    # Query metadata only. Allow concurrent reads, writes and deletion.
+    file = kernel.CreateFileW(str(path), 0, 7, None, 3, 0, None)
+    if file == HANDLE(-1).value:
+        raise c.WinError(c.get_last_error())
+    try:
+        info = StandardInfo()
+        kernel.GetFileInformationByHandleEx(file, 1, c.byref(info), c.sizeof(info))
+        return info.allocation
+    finally:
+        kernel.CloseHandle(file)
+
+
 for api, result, params in (
+    (kernel.GetFileInformationByHandleEx, BOOL, [HANDLE, c.c_int, c.POINTER(StandardInfo), DWORD]),
     (kernel.CreateJobObjectW, HANDLE, [c.c_void_p, LPCWSTR]),
     (kernel.SetInformationJobObject, BOOL, [HANDLE, c.c_int, c.POINTER(ExtendedLimits), DWORD]),
     (kernel.OpenProcess, HANDLE, [DWORD, BOOL, DWORD]),

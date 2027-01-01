@@ -9,17 +9,42 @@ launcher are outside the job. A worker failure fails the run.
 """
 
 import argparse
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from importlib import metadata
 import json
 import os
 from pathlib import Path
 import subprocess
+from statistics import median
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event, Timer
 from time import perf_counter, sleep
 
 import psutil
+
+
+def allocated(folder):
+    """Sample file allocation in the private catalog. Exclude filesystem metadata."""
+    if sys.platform == "win32":
+        from windows_process_cap import allocated_size
+    else:
+        def allocated_size(path):
+            return path.stat().st_blocks * 512
+
+    total = 0
+    for root, _, names in os.walk(folder, onerror=raise_walk_error):
+        for name in names:
+            try:
+                total += allocated_size(Path(root) / name)
+            except FileNotFoundError:
+                continue  # A temporary file disappeared during sampling.
+    return total
+
+
+def raise_walk_error(error):
+    if not isinstance(error, FileNotFoundError):
+        raise error
 
 
 def values(index, columns):
@@ -85,13 +110,49 @@ def read(folder, case, rows, columns):
                           "open_s": opened - start, "first_read_s": elapsed}))
 
 
-def worker(mode, folder, case, rows, columns, cap=None):
+@contextmanager
+def deadline(child, seconds):
+    """Cover the PID handshake as well as the workload and output drain."""
+    expired = Event()
+
+    def stop():
+        try:
+            descendants = psutil.Process(child.pid).children(recursive=True)
+        except psutil.NoSuchProcess:
+            descendants = []
+        for process in reversed(descendants):
+            try:
+                process.kill()
+            except psutil.NoSuchProcess:
+                pass
+        child.kill()
+
+    def expire():
+        expired.set()
+        stop()
+
+    timer = Timer(seconds, expire)
+    timer.start()
+    try:
+        yield
+    finally:
+        timer.cancel()
+        timer.join()
+        if child.poll() is None:
+            stop()
+        if expired.is_set():
+            raise subprocess.TimeoutExpired(child.args, seconds)
+
+
+def worker(mode, folder, case, rows, columns, cap=None, timeout=300):
     command = [sys.executable, __file__, mode, folder, case, str(rows), str(columns)]
     peak = 0
     handles = 0
     private = 0
+    disk = 0
     # Windows venv launchers can have a different PID from the interpreter.
-    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+    with (subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child,
+          deadline(child, timeout)):
         pid = int(child.stdout.readline())
         job = nullcontext()
         if cap is not None:
@@ -111,6 +172,8 @@ def worker(mode, folder, case, rows, columns, cap=None):
                     if sys.platform == "win32":
                         private = max(private, memory.private)
                         handles = max(handles, process.num_handles())
+                    if mode != "probe":
+                        disk = max(disk, allocated(folder))
                     sleep(0.01)
             except psutil.NoSuchProcess:
                 pass
@@ -119,6 +182,8 @@ def worker(mode, folder, case, rows, columns, cap=None):
                 raise RuntimeError(f"{case} {mode} exited {child.returncode}, cap bytes={cap}, "
                                    f"sampled RSS={peak}, output={output!r}")
     report = {f"{mode}_sampled_rss": peak or None}
+    if mode != "probe":
+        report[f"{mode}_sampled_disk"] = max(disk, allocated(folder))
     if sys.platform == "win32":
         report.update({f"{mode}_sampled_private": private or None,
                        f"{mode}_sampled_handles": handles or None})
@@ -139,13 +204,13 @@ def check_windows_cap():
                           "requested_bytes": size, **result}), flush=True)
 
 
-def run(case, rows, columns, expect, cap=None):
+def run(case, rows, columns, expect, cap=None, timeout=300):
     with TemporaryDirectory(prefix="gyldan-txn-") as folder:
-        report = worker("write", folder, case, rows, columns, cap)
+        report = worker("write", folder, case, rows, columns, cap, timeout)
         if case == "crash":
             report["outcome"] = "crashed"
         committed = report["outcome"] == "committed"
-        report.update(worker("read", folder, case, rows if committed else 0, columns, cap))
+        report.update(worker("read", folder, case, rows if committed else 0, columns, cap, timeout))
         print(json.dumps({"case": case, "rows": rows, "columns": columns,
                           "windows_process_commit_limit_bytes": cap,
                           "python": sys.version.split()[0], **report}), flush=True)
@@ -153,6 +218,7 @@ def run(case, rows, columns, expect, cap=None):
             raise AssertionError("unexpected staged count or version transition")
         if report["outcome"] != expect:
             raise AssertionError(f"expected {expect}")
+        return report
 
 
 if __name__ == "__main__":
@@ -172,6 +238,9 @@ if __name__ == "__main__":
             (write if mode == "write" else read)(Path(path), name, int(count), int(width))
     else:
         parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument("--timeout", type=int, default=300, help="seconds per worker")
+        parser.add_argument("--small-repeats", type=int,
+                            help="only repeat the two small commits and report medians")
         parser.add_argument("--expect-wide", choices=("committed", "value_too_large"),
                             default="value_too_large")
         windows = parser.add_mutually_exclusive_group()
@@ -181,6 +250,8 @@ if __name__ == "__main__":
         windows.add_argument("--check-windows-cap", action="store_true",
                              help="only verify an 80 MiB allocation with and without a 64 MiB cap")
         args = parser.parse_args()
+        if args.timeout <= 0:
+            parser.error("--timeout must be positive")
         cap = None
         if args.check_windows_cap or args.windows_process_mib is not None:
             if sys.platform != "win32":
@@ -198,7 +269,17 @@ if __name__ == "__main__":
             except metadata.PackageNotFoundError:
                 continue
         print(json.dumps(versions), flush=True)
+        if args.small_repeats is not None:
+            if args.small_repeats < 1:
+                parser.error("--small-repeats must be positive")
+            for name in ("create", "hot"):
+                runs = [run(name, 64, 1, "committed", cap, args.timeout)
+                        for _ in range(args.small_repeats)]
+                fields = ("stage_s", "end_s", "write_sampled_disk", "first_read_s")
+                print(json.dumps({"case": name, "medians": {
+                    field: median(row[field] for row in runs) for field in fields}}))
+            sys.exit(0)
         for name, outcome in [("create", "committed"), ("hot", "committed"),
                               ("abort", "aborted"), ("crash", "crashed")]:
-            run(name, 64, 1, outcome, cap)
-        run("wide", 1024, 128, args.expect_wide, cap)
+            run(name, 64, 1, outcome, cap, args.timeout)
+        run("wide", 1024, 128, args.expect_wide, cap, args.timeout)

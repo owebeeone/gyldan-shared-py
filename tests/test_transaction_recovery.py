@@ -5,6 +5,7 @@ from pathlib import Path
 from stat import S_IWRITE
 import subprocess
 import sys
+from time import perf_counter
 
 import pytest
 from gyldan import ObjectHandle
@@ -62,6 +63,43 @@ def test_map_transaction_from_journals(tmp_path, boundary, count):
             assert [key.value for key in scores.keys()] == expected
             assert [scores[key] for key in expected] == ["value-" + key for key in expected]
             assert not handle.at(before).record(row["id"])["keyed"]
+
+
+def test_competing_writer(tmp_path):
+    policy = "allow_best_effort" if sys.platform == "win32" else "required"
+    contender = """
+from gyldan_shared import Catalog
+from gyldan_core import WriterBusy
+from time import perf_counter
+import sys
+with Catalog(sys.argv[1]).open(name="contended") as db:
+    handle = db.get_handle()
+    start = perf_counter()
+    try:
+        handle.start_transaction()
+    except WriterBusy as error:
+        assert error.reason == "writer_busy"
+        print("busy", perf_counter() - start)
+    else:
+        handle.rollback()
+        print("available", perf_counter() - start)
+"""
+
+    def check(expected):
+        result = subprocess.run([sys.executable, "-c", contender, str(tmp_path)],
+                                timeout=30, text=True, stdout=subprocess.PIPE, check=True)
+        status, elapsed = result.stdout.split()
+        assert status == expected
+        print(status, float(elapsed))
+
+    with Catalog(tmp_path).create("contended", directory_durability=policy) as db:
+        handle = db.get_handle()
+        start = perf_counter()
+        with handle.transaction():
+            handle.define_concept("Contended", {"field": "string"})
+            check("busy")
+        print("writer held including contender startup", perf_counter() - start)
+        check("available")
 
 
 if __name__ == "__main__":
