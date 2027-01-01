@@ -51,6 +51,10 @@ def values(index, columns):
     return {f"field{i}": str(index) for i in range(columns)}
 
 
+def rewrite_value(index):
+    return f"{index}:" + "x" * 65536
+
+
 def write(folder, case, rows, columns):
     from gyldan_core.errors import NotAcceptable
     from gyldan_shared import Catalog
@@ -66,7 +70,12 @@ def write(folder, case, rows, columns):
         start = perf_counter()
         handle.start_transaction()
         for index in range(rows):
-            if case == "hot" and index:
+            if case == "rewrite":
+                if index:
+                    handle.set(key, "field0", rewrite_value(index))
+                else:
+                    key = handle.create_record("Sample", {"field0": rewrite_value(index)})
+            elif case == "hot" and index:
                 handle.set(key, "field0", str(index))
             else:
                 key = handle.create_record("Sample", values(index, columns))
@@ -99,13 +108,17 @@ def read(folder, case, rows, columns):
         opened = perf_counter()
         records = handle.records("Sample")
         elapsed = perf_counter() - opened
-        expected = 1 if case == "hot" else rows
+        expected = 1 if rows and case in ("hot", "rewrite") else rows
         if len(records) != expected:
             raise AssertionError((len(records), expected))
         # Compare all values without assuming a provider-specific row order.
-        for index, record in enumerate(sorted(records, key=lambda r: int(r["properties"]["field0"]))):
-            if record["properties"] != values(rows - 1 if case == "hot" else index, columns):
-                raise AssertionError(f"wrong properties at {index}")
+        if case == "rewrite" and rows:
+            if next(iter(records))["properties"] != {"field0": rewrite_value(rows - 1)}:
+                raise AssertionError("wrong final rewrite")
+        else:
+            for index, record in enumerate(sorted(records, key=lambda r: int(r["properties"]["field0"]))):
+                if record["properties"] != values(rows - 1 if case == "hot" else index, columns):
+                    raise AssertionError(f"wrong properties at {index}")
         print(json.dumps({"after": handle.change, "visible": len(records),
                           "open_s": opened - start, "first_read_s": elapsed}))
 
@@ -228,7 +241,7 @@ def run(case, rows, columns, expect, cap=None, timeout=300, rebuild=False):
             if not any((root / ".gyldan").rglob("*.w*.root.gyldan")):
                 raise AssertionError("no reconstructed root")
             again = worker("read", folder, case, rows, columns, cap, timeout)
-            if again["after"] != report["after"] or again["visible"] != rows:
+            if again["after"] != report["after"] or again["visible"] != report["visible"]:
                 raise AssertionError("repeated restart diverged")
             report["second_open_s"] = again["open_s"]
         print(json.dumps({"case": case, "rows": rows, "columns": columns,
@@ -259,6 +272,8 @@ if __name__ == "__main__":
     else:
         parser = argparse.ArgumentParser(description=__doc__)
         parser.add_argument("--timeout", type=int, default=300, help="seconds per worker")
+        parser.add_argument("--rewrites", type=int,
+                            help="only overwrite a single property N times with 64 KiB values")
         parser.add_argument("--rebuild-wide", action="store_true",
                             help="displace derived files, rebuild the wide case and reopen twice")
         parser.add_argument("--small-repeats", type=int,
@@ -291,6 +306,11 @@ if __name__ == "__main__":
             except metadata.PackageNotFoundError:
                 continue
         print(json.dumps(versions), flush=True)
+        if args.rewrites is not None:
+            if args.rewrites < 1 or args.small_repeats is not None:
+                parser.error("--rewrites requires a positive count and excludes --small-repeats")
+            run("rewrite", args.rewrites, 1, "committed", cap, args.timeout, args.rebuild_wide)
+            sys.exit(0)
         if args.small_repeats is not None:
             if args.small_repeats < 1:
                 parser.error("--small-repeats must be positive")
