@@ -298,7 +298,9 @@ with other heavy work stopped. The comparison uses the overlay after all
 
 The default suite also reopens a catalog and reads 521 matching records
 out of 1,563 in 50-row pages, projecting 13 scalar fields. It checks all
-results and limits cold time to ten times the repeat time. For a same-host
+results and limits cold time to ten times the repeat time. Together, both
+reads must take at most 1.5 times the time to write the records, so a
+regression affecting both reads cannot hide behind their ratio. For a same-host
 5% gate, pass the reference JUnit property `cold_projection_seconds` as
 `--cold-projection-baseline=SECONDS` to `tests/test_cold_projection.py`.
 

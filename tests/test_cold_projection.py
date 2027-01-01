@@ -16,11 +16,13 @@ def test_cold_projection(tmp_path, pytestconfig, record_testsuite_property):
             main.define_concept("Metric", {"active": "boolean", **dict.fromkeys(fields, "number")})
         child = main.create_handle(HandleEnum.OVERLAY)
         child_id = child.get_id()
+        start_write = perf_counter()
         with child.transaction():
             for index in range(521 * 3):
                 active = index % 3 == 0
                 values = dict.fromkeys(fields, index) if active else {}
                 child.create_record("Metric", {"active": active, **values})
+        write_time = perf_counter() - start_write
     condition = Condition.leaf("active", Predicate.equals(PropertyValue(True, PropertyType.BOOLEAN)))
     with catalog.open(name="cold") as db:
         fixed = db.get_handle().child_by_id(child_id).snapshot(committed=True)
@@ -49,6 +51,12 @@ def test_cold_projection(tmp_path, pytestconfig, record_testsuite_property):
     assert sorted(row[fields[0]] for _, row in rows) == list(range(0, 521 * 3, 3))
     assert all(len(set(row.values())) == 1 and len(row) == len(fields) for _, row in rows)
     record_testsuite_property("cold_projection_seconds", elapsed)
+    record_testsuite_property("projection_fixture_seconds", write_time)
+    # A repeated admission scan slows both reads and evades the warm ratio.
+    # Use an independent same-host operation to catch that failure as well.
+    assert elapsed + warm <= 1.5 * write_time, (
+        f"Two projections took {elapsed + warm:.3f}s vs {write_time:.3f}s to create the fixture"
+    )
     # The repeat pays for the same cursor scans, projections and Python
     # conversions. Bound the additional cost of cold storage lookups.
     assert elapsed <= 10 * warm, f"Cold projection {elapsed:.3f}s vs warm {warm:.3f}s"
