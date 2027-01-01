@@ -4,8 +4,21 @@ import subprocess
 import sys
 
 import pytest
+import transaction_baseline
 
 from transaction_baseline import allocated, deadline
+
+
+def test_cap_deadlines(monkeypatch):
+    seen = []
+
+    def probe(mode, folder, case, rows, columns, cap, timeout):
+        seen.append(timeout)
+        return {"allocation": "MemoryError" if cap else "allocated"}
+
+    monkeypatch.setattr(transaction_baseline, "worker", probe)
+    transaction_baseline.check_windows_cap(2)
+    assert seen == [2, 2]
 
 
 @pytest.mark.parametrize("announce", [False, True])

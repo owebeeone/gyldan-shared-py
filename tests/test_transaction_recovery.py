@@ -81,8 +81,9 @@ with Catalog(sys.argv[1]).open(name="contended") as db:
         assert error.reason == "writer_busy"
         print("busy", perf_counter() - start)
     else:
+        acquired = perf_counter() - start
         handle.rollback()
-        print("available", perf_counter() - start)
+        print("available", acquired)
 """
 
     def check(expected):

@@ -192,12 +192,12 @@ def worker(mode, folder, case, rows, columns, cap=None, timeout=300):
     return report
 
 
-def check_windows_cap():
+def check_windows_cap(timeout):
     # Same allocation in fresh interpreters. An arbitrary crash cannot pass.
     size = 80 * 1024**2
     limit = 64 * 1024**2
     for cap, expected in ((None, "allocated"), (limit, "MemoryError")):
-        result = worker("probe", "-", "allocation", size, 0, cap)
+        result = worker("probe", "-", "allocation", size, 0, cap, timeout)
         if result.get("allocation") != expected:
             raise AssertionError((cap, expected, result))
         print(json.dumps({"windows_process_commit_limit_bytes": cap,
@@ -257,7 +257,7 @@ if __name__ == "__main__":
             if sys.platform != "win32":
                 parser.error("Windows Job Objects require Windows")
             if args.check_windows_cap:
-                check_windows_cap()
+                check_windows_cap(args.timeout)
                 sys.exit(0)
             if args.windows_process_mib <= 0:
                 parser.error("--windows-process-mib must be positive")
