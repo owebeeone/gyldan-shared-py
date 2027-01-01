@@ -1,4 +1,5 @@
 #include "journal_legacy_catalog.h"
+#include "upgrade_spool.h"
 #include <charconv>
 #include <exception>
 #include <filesystem>
@@ -164,11 +165,52 @@ core::CommitBody convert_commit(const journal_v3::CommitBody &old,
     return core::CommitBody::from_wire(result, limits);
 }
 
+using Spool = journal_upgrade::UpgradeSpool<files::DiskFile>;
+struct SavedChange {
+    core::Uuid transaction;
+    shared::JournalPublication before;
+    Spool::Ticket bytes;
+    core::RecordKind kind;
+    std::optional<core::Uuid> merge_source;
+    std::optional<Spool::Ticket> replacement;
+};
+
 struct History {
     catalog::KnownFile file;
-    std::vector<engine::ValidatedChange<shared::NativeReplayTraits>> commits;
-    std::vector<core::CommitBody> converted_bodies;
+    Spool &spool;
+    std::vector<SavedChange> commits;
+    std::size_t applied = 0;
     bool header_only = false;
+
+    void save(const shared::NativeChangeRecords &change) {
+        const auto validated = engine::validate_change(change);
+        const auto &source = validated.header().source;
+        const auto ticket = spool.store([&](auto put) {
+            put(change.commit.encoded());
+            for (const auto &record : change.records) {
+                put(record.encoded());
+            }
+        });
+        commits.push_back({change.transaction, change.before, ticket,
+                           change.records.front().wire().kind,
+                           source ? std::optional(source->layers().front().handle) : std::nullopt,
+                           std::nullopt});
+    }
+
+    auto restore(const SavedChange &entry) const {
+        std::vector<core::Record> records;
+        std::optional<core::CommitBody> body;
+        spool.load(entry.bytes, [&](const auto &bytes, const auto &limits) {
+            if (!body) {
+                body = core::decode_commit(bytes, limits);
+            } else {
+                records.push_back(core::decode_record(bytes, limits));
+            }
+        });
+        return engine::validate_change(shared::NativeChangeRecords{
+            file.header.unit.uuid(), entry.transaction, entry.before, std::move(records),
+            std::move(body.value())});
+    }
 };
 
 static_assert(static_cast<unsigned>(SourceEncoding::current) ==
@@ -208,7 +250,8 @@ journal::JournalHeader source_format(files::DiskFolder &folder, const catalog::K
 
 History read_history(files::DiskFolder &folder, catalog::KnownFile known, SourceEncoding encoding,
                      const journal_upgrade::LegacyCatalog &catalog, LegacyRanks &ranks,
-                     const shared::Options &options, shared::detail::StructuralIndex &index) {
+                     const shared::Options &options, shared::detail::StructuralIndex &index,
+                     Spool &spool) {
     if (supported_encoding(source_format(folder, known)) != encoding) {
         throw std::runtime_error("Source database mixes journal record formats across its handles.");
     }
@@ -218,7 +261,7 @@ History read_history(files::DiskFolder &folder, catalog::KnownFile known, Source
     const auto &pending_limits = options.journal_pending_limits;
     auto reader = Reader::open(folder.open(known.name, {files::FileAccess::read_only}),
                                pending_limits);
-    History result{std::move(known), {}, {}};
+    History result{std::move(known), spool, {}};
     const auto beginning = reader.beginning_position();
     shared::JournalPublication mark{beginning, {}};
     const auto ended = reader.for_each_committed(
@@ -272,7 +315,7 @@ History read_history(files::DiskFolder &folder, catalog::KnownFile known, Source
                                                        transaction.id.uuid(), transaction.end);
                 }
             }();
-            result.commits.push_back(engine::validate_change(decoded));
+            result.save(decoded);
             mark = {transaction.end, transaction.id};
         },
         journal::OutcomeRetention::discard);
@@ -391,8 +434,8 @@ class ReplayConversion {
         for (const auto &[id, history] : units) {
             (void)id;
             for (const auto &commit : history.commits) {
-                if (const auto &source = commit.header().source) {
-                    ++pending_merges[source->layers().front().handle];
+                if (commit.merge_source) {
+                    ++pending_merges[*commit.merge_source];
                 }
             }
         }
@@ -401,11 +444,12 @@ class ReplayConversion {
             bool advanced = false;
             bool waiting = false;
             for (auto &[id, history] : units) {
-                if (history.converted_bodies.size() == history.commits.size()) {
+                if (history.applied == history.commits.size()) {
                     continue;
                 }
                 waiting = true;
-                const auto &commit = history.commits[history.converted_bodies.size()];
+                auto &saved = history.commits[history.applied];
+                const auto commit = history.restore(saved);
                 const auto &header = commit.header();
                 // A source's last numbered coordinate remains visible after
                 // Close, but every recorded merge used the source before Close.
@@ -426,7 +470,11 @@ class ReplayConversion {
                 if (header.source) {
                     --pending_merges.at(header.source->layers().front().handle);
                 }
-                history.converted_bodies.push_back(std::move(*converted_));
+                if (converted_->encoded() != commit.recorded_change().commit.encoded()) {
+                    saved.replacement = history.spool.store(
+                        [&](auto put) { put(converted_->encoded()); });
+                }
+                ++history.applied;
                 converted_.reset();
                 if (header.kind == engine::ReplayKind::root ||
                     header.kind == engine::ReplayKind::child) {
@@ -486,8 +534,9 @@ void write_history(files::DiskFolder &folder, const History &history,
             const auto kind = change.records.front().wire().kind;
             return kind == core::RecordKind::Child || kind == core::RecordKind::Merge;
         };
-        for (std::size_t index = 0; index != history.commits.size(); ++index) {
-            const auto &commit = history.commits[index].recorded_change();
+        for (const auto &saved : history.commits) {
+            const auto validated = history.restore(saved);
+            const auto &commit = validated.recorded_change();
             std::optional<shared::detail::StructuralIntent> intent;
             if (header.role == catalog::FileRole::root_journal && structural(commit)) {
                 intent = shared::detail::StructuralIntent::from(header.unit.uuid(), commit.transaction,
@@ -498,7 +547,13 @@ void write_history(files::DiskFolder &folder, const History &history,
             for (const auto &record : commit.records) {
                 attempt.add(record.encoded());
             }
-            (void)attempt.commit(history.converted_bodies[index].encoded());
+            auto body = commit.commit;
+            if (saved.replacement) {
+                history.spool.load(*saved.replacement, [&](const auto &bytes, const auto &limits) {
+                    body = core::decode_commit(bytes, limits);
+                });
+            }
+            (void)attempt.commit(body.encoded());
             if (intent) {
                 control(*intent, shared::detail::IntentState::committed);
             }
@@ -509,7 +564,11 @@ void write_history(files::DiskFolder &folder, const History &history,
                 if (owner == header.unit.uuid()) {
                     continue;
                 }
-                for (const auto &change : other.commits) {
+                for (const auto &saved : other.commits) {
+                    if (saved.kind != core::RecordKind::Child && saved.kind != core::RecordKind::Merge) {
+                        continue;
+                    }
+                    const auto change = other.restore(saved);
                     const auto &commit = change.recorded_change();
                     if (structural(commit)) {
                         const auto intent = shared::detail::StructuralIntent::from(
@@ -745,7 +804,11 @@ void retain_adopted_histories(
         if (id != root) {
             (void)selected.journal_chain(unit);
         }
-        for (const auto &commit : history.commits) {
+        for (const auto &saved : history.commits) {
+            if (saved.kind != core::RecordKind::Child) {
+                continue;
+            }
+            const auto commit = history.restore(saved);
             const auto &header = commit.header();
             if (header.kind != engine::ReplayKind::child) {
                 continue;
@@ -849,7 +912,7 @@ void validate_survivors(files::DiskFolder &folder,
 }
 
 DatabaseHistory read_database(files::DiskFolder &folder, const Discovery &discovery,
-                              catalog::DatabaseId id, const shared::Options &options) {
+                              catalog::DatabaseId id, const shared::Options &options, Spool &spool) {
     const auto selected = discovery.select(shared::DatabaseSelector::by_id(id));
     const auto root = selected.root_journal();
     const auto encoding = supported_encoding(source_format(folder, root));
@@ -885,7 +948,7 @@ DatabaseHistory read_database(files::DiskFolder &folder, const Discovery &discov
     shared::detail::StructuralIndex index;
     for (const auto &file : files) {
         histories.emplace(file.header.unit.uuid(), read_history(folder, file, encoding, legacy,
-                                                                ranks, options, index));
+                                                                ranks, options, index, spool));
     }
     if (encoding == SourceEncoding::current) {
         if (!index.pending().empty()) {
@@ -895,7 +958,11 @@ DatabaseHistory read_database(files::DiskFolder &folder, const Discovery &discov
         std::erase_if(histories, [&](const auto &entry) { return index.deleted(entry.first); });
         shared::detail::StructuralSet published;
         for (const auto &[owner, history] : histories) {
-            for (const auto &change : history.commits) {
+            for (const auto &saved : history.commits) {
+                if (saved.kind != core::RecordKind::Child && saved.kind != core::RecordKind::Merge) {
+                    continue;
+                }
+                const auto change = history.restore(saved);
                 const auto &commit = change.recorded_change();
                 const auto &record = commit.records.front();
                 if (record.wire().kind == core::RecordKind::Child ||
@@ -917,7 +984,8 @@ DatabaseHistory read_database(files::DiskFolder &folder, const Discovery &discov
         validate_survivors(folder, selected, root.header.unit, histories, index, options);
     }
     const auto &commits = histories.at(root.header.unit.uuid()).commits;
-    const auto label = commits.empty() ? std::nullopt : commits.front().header().root_name;
+    const auto label = commits.empty() ? std::nullopt :
+        histories.at(root.header.unit.uuid()).restore(commits.front()).header().root_name;
     return {{selected.naming_stem(), label, encoding}, std::move(histories)};
 }
 
@@ -963,13 +1031,20 @@ std::vector<ConvertedDatabase> upgrade(const fs::path &requested_source,
             leases.push_back(std::move(*lease));
         }
     }
+    std::optional<Spool> spool;
+    if (!eager) {
+        auto parent = folders.open(files::FolderPath::from_native(destination.parent_path()));
+        spool.emplace(parent.with_temporary_file(files::FileName::from_native("upgrade-scratch"),
+                          [](files::DiskFile &file) { return std::move(file); }),
+                      options.replay_decode_limits);
+    }
     std::vector<DatabaseHistory> input;
     const auto read_input = [&](catalog::DatabaseId id, files::DiskFolder *out) {
         try {
             if (out) {
                 input.push_back({stage_four(folder, *out, discovery, id, options), {}});
             } else {
-                input.push_back(read_database(folder, discovery, id, options));
+                input.push_back(read_database(folder, discovery, id, options, spool.value()));
             }
         } catch (const shared::JournalDecodeRefused &error) {
             const auto option = shared::decode_budget_option(error.budget().budget());

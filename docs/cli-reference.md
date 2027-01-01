@@ -203,6 +203,13 @@ every database in that directory by default. Use `--database NAME` to select
 one database. By default, the destination becomes available after the converter
 validates and writes every selected database's journals.
 
+Allow space on the destination volume for temporary copies of translated
+records and commits alongside the output journals. The converter uses a
+private scratch file under the destination parent during model validation.
+It discards that file on exit. The direct records-4 rebuild path skips
+this step. Memory still depends on the largest decoded change, number of
+changes, dependency metadata and replay model.
+
 The upgrader attempts to sync destination directories on every filesystem.
 When directory sync is unavailable, it uses best-effort publication and still
 flushes the journal files. Keep the source until you verify the new catalog.
