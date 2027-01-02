@@ -65,7 +65,7 @@ See the [CLI reference](cli-reference.md) for the matching command options.
 
 Pass `transaction_memory_bytes` to `Catalog.create`, `Catalog.open`,
 `create_database` or `open_database` to choose when streamed transaction
-scratch spills to disk. Omit it or pass `None` for the 8 MiB default. Use
+scratch spills to disk. Omit it or pass `None` for the 64 MiB default. Use
 `0` to force spill. The option accepts integers from `0` through `2**64 - 1`
 and excludes booleans. Each session chooses its own threshold.
 

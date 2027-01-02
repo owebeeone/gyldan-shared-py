@@ -14,7 +14,7 @@ def test_transaction_memory_bytes_is_a_native_session_setting(tmp_path):
         with pytest.raises(AttributeError):
             database.transaction_memory_bytes = 1
     with catalog.open(identity) as database:
-        assert database.transaction_memory_bytes == 8 << 20
+        assert database.transaction_memory_bytes == 64 << 20
     with shared.open_database(tmp_path, read_only=True, transaction_memory_bytes=8193) as database:
         assert database.transaction_memory_bytes == 8193
     with catalog.open(transaction_memory_bytes=0) as database:
@@ -26,7 +26,7 @@ def test_transaction_memory_bytes_direct_create_and_reopen(tmp_path):
                                 transaction_memory_bytes=2**32 + 1) as database:
         assert database.transaction_memory_bytes == 2**32 + 1
     with shared.open_database(tmp_path, transaction_memory_bytes=None) as database:
-        assert database.transaction_memory_bytes == 8 << 20
+        assert database.transaction_memory_bytes == 64 << 20
 
 
 @pytest.mark.parametrize("value, error", [

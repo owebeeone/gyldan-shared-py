@@ -346,7 +346,7 @@ def open_database(path, *, database_id=None, name=None, root_journal=None,
     1,000,000 pending transactions and 2 GiB of charged records.
 
     transaction_memory_bytes sets the streamed scratch spill threshold for
-    this session. None uses 8 MiB and zero forces spill. Encoding 5 journal
+    this session. None uses 64 MiB and zero forces spill. Encoding 5 journal
     assembly and decode limits remain independent.
     """
     if max_decode_items is not None:
@@ -410,7 +410,7 @@ def create_database(path, name, *, log_level=None, log_directory=None, segment_s
     """Create a database with session-specific journal and scratch limits.
 
     transaction_memory_bytes sets the streamed scratch spill threshold.
-    None uses 8 MiB and zero forces spill. Reopening selects a new threshold.
+    None uses 64 MiB and zero forces spill. Reopening selects a new threshold.
     """
     from gyldan_core import validate_database_name
 
