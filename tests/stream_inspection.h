@@ -29,6 +29,32 @@ inline void print(const es::Change &change) {
     document(body);
 }
 
+// Deliberately bypass live default admission for a source written with
+// nondefault decode limits. Only invoked on an isolated fixture catalog.
+inline void oversized(files::DiskFolder &folder, core::Uuid database) {
+    const auto id = shared::DatabaseId::from_uuid(database);
+    const auto selected = shared::Discovery(folder).select(shared::DatabaseSelector::by_id(id));
+    const auto &root = selected.root_journal();
+    const auto unit = root.header.unit;
+    auto lease = shared::Authority(folder).unit(id, unit);
+    auto proof = lease.proof();
+    const files::SystemProcess process;
+    const auto reopen = [&] { return folder.open(root.name, {files::FileAccess::read_write}); };
+    using Traits = journal::JournalTraits<files::DiskFile, decltype(proof),
+                                         files::SystemProcess, decltype(reopen)>;
+    auto writer = journal::JournalWriter<Traits>::open(reopen(), proof, process, reopen);
+    const auto after = core::ChangeNumber::before_first();
+    const auto opening = core::Records::begin(unit.uuid(), core::Version::compose({unit.uuid(), after}));
+    const auto record = core::Records::set_store("large", core::Key::none(),
+        core::Value::string(std::string(8388609, 'a')));
+    const auto terminal = core::Commits::make(after.next(), after,
+        {{core::OperationNumber::first(), core::ReplayEffect::effective}}, {}, {});
+    auto tx = writer.begin(journal::TransactionId::from_uuid(files::SystemUuidSource{}.next()));
+    tx.add(opening.encoded());
+    tx.add(record.encoded());
+    tx.commit(terminal.encoded());
+}
+
 inline void inspect(files::DiskFolder &folder, bool candidate) {
     using Count = base::ByteCount;
     auto &pool = ss::ProcessBudget::process({Count::mebibytes(2048), Count::mebibytes(64),

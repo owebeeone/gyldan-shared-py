@@ -861,6 +861,7 @@ ConvertedDatabase stage_six(files::DiskFolder &source, files::DiskFolder &destin
                     return;
                 }
                 bool in_commit = true;
+                bool destination_limits = false;
                 try {
                     auto body = core::decode_commit(tx.commit_body, options.replay_decode_limits);
                     in_commit = false;
@@ -910,10 +911,15 @@ ConvertedDatabase stage_six(files::DiskFolder &source, files::DiskFolder &destin
                     auto converted = core::stream::from_encoding5(owner.uuid(),
                         std::make_shared<core::RecordedUnit>(tx.id.uuid(), std::move(change.records),
                                                              std::move(change.commit)));
+                    // Source overrides never relax candidate replay admission.
+                    // Use cached structural usage, without a second decode.
+                    destination_limits = true;
+                    converted->opening().require_decode_limits();
                     auto attempt = writer.begin(tx.id);
                     attempt.add(converted->opening().encoded());
                     auto operations = converted->operations().open();
                     while (auto op = operations->next()) {
+                        op->record.require_decode_limits();
                         attempt.add(op->record.encoded());
                     }
                     in_commit = true;
@@ -922,6 +928,13 @@ ConvertedDatabase stage_six(files::DiskFolder &source, files::DiskFolder &destin
                     attempt.commit(terminal);
                     mark = {tx.end, tx.id};
                 } catch (const core::DecodeBudgetExceeded &error) {
+                    if (destination_limits) {
+                        throw std::runtime_error(
+                            "Candidate v6 destination cannot replay transaction " +
+                            tx.id.uuid().text() + " within its " +
+                            shared::decode_budget_name(error) +
+                            ". No destination catalog was published.");
+                    }
                     throw shared::JournalDecodeRefused(error, in_commit, owner, tx.id.uuid(), tx.end);
                 }
             }));

@@ -371,6 +371,14 @@ int main(int argc, char **argv) {
             return 0;
         }
         const std::string_view command(argv[1]);
+        if (command == "oversized-v5") {
+            if (argc != 4 || !is_fixture_directory(root)) {
+                return 4;
+            }
+            auto folder = folders.open(f::FolderPath::from_native(path));
+            stream_inspection::oversized(folder, c::Uuid::parse(argv[3]));
+            return 0;
+        }
         if (command == "inspect-v5" || command == "inspect-v6") {
             if (argc != 3 || !is_fixture_directory(root)) {
                 return 4;

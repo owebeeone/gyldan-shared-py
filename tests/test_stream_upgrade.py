@@ -29,13 +29,13 @@ def _hex(path):
     return path.as_posix().encode("utf-8").hex()
 
 
-def _convert(source, target, items="-"):
+def _convert(source, target, items="-", strings="-"):
     suffix = ".exe" if os.name == "nt" else ""
     native = Path(journal_upgrade.__file__).with_name(f"gyldan-journal-upgrade-native{suffix}")
     layout = TreeLayout()
     return subprocess.run([
         str(native), _hex(source), _hex(target), items, "-", str(layout.bplus_node_size),
-        str(layout.radix_node_size), "1", "-", "-", "-", "-", "--candidate-v6",
+        str(layout.radix_node_size), "1", "-", "-", "-", strings, "--candidate-v6",
     ], check=False, capture_output=True, text=True, timeout=120)
 
 
@@ -95,3 +95,18 @@ def _chain(legacy):
     with _catalog() as source, _catalog() as target:
         assert journal_upgrade.main([str(legacy), str(source), "--offline-copy"]) == 0
         _compare(source, target)
+
+
+def test_candidate_rejects_unreadable_destination_record():
+    with _catalog() as source, _catalog() as target:
+        with Catalog(source).create("oversized") as database:
+            identity = database.database_id()
+        subprocess.run([os.environ["GYLDAN_SHARED_PY_FIXTURE"], "oversized-v5",
+                        _hex(source), identity], check=True, timeout=60)
+        before = _catalog_bytes(source)
+        result = _convert(source, target, strings="9000000")
+        assert result.returncode == 1
+        assert "Candidate v6 destination cannot replay" in result.stderr
+        assert "string limit" in result.stderr and "Retry" not in result.stderr
+        assert not (target / ".gyldan").exists()
+        assert _catalog_bytes(source) == before
