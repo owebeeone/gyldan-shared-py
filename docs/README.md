@@ -61,6 +61,26 @@ the `sync_folder` capability refusal. A final flush failure raises `OSError`
 with `published_database_id`. Check the catalog before retrying that error.
 See the [CLI reference](cli-reference.md) for the matching command options.
 
+## Transaction scratch memory
+
+Pass `transaction_memory_bytes` to `Catalog.create`, `Catalog.open`,
+`create_database` or `open_database` to choose when streamed transaction
+scratch spills to disk. Omit it or pass `None` for the 8 MiB default. Use
+`0` to force spill. The option accepts integers from `0` through `2**64 - 1`
+and excludes booleans. Each session chooses its own threshold.
+
+```python
+from gyldan_shared import Catalog
+
+with Catalog("./data").open(name="library", transaction_memory_bytes=0) as database:
+    assert database.transaction_memory_bytes == 0
+```
+
+The read-only property reports the effective threshold in bytes. It applies
+only to streamed scratch. Encoding 5 transactions still use their own
+in-memory paths. Journal assembly limits, decode limits, and the read index
+remain independent, so total process memory can exceed this threshold.
+
 ## Read index
 
 Each open database keeps a read index in process memory. It remembers what

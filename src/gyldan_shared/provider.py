@@ -137,6 +137,12 @@ class NativeDatabaseSession(StorageIf):
         self._check()
         return self._extension.database_id(self._capsule)
 
+    @property
+    def transaction_memory_bytes(self) -> int:
+        """Effective in-memory threshold for streamed transaction scratch in this session."""
+        self._check()
+        return self._extension.transaction_memory_bytes(self._capsule)
+
     def read_index_statistics(self) -> dict:
         """The engine read index of this open database.
 
@@ -289,6 +295,15 @@ def _validate_segment_size(size):
         raise ValueError("segment_size must be a positive byte count")
 
 
+def _validate_transaction_memory(count):
+    if count is None:
+        return
+    if type(count) is not int:
+        raise TypeError("transaction_memory_bytes must be a nonnegative integer")
+    if not 0 <= count < 1 << 64:
+        raise ValueError("transaction_memory_bytes must be between 0 and 2**64 - 1")
+
+
 def _validate_pending_limit(count, name):
     if type(count) is not int:
         raise TypeError(f"{name} must be a positive integer")
@@ -308,7 +323,8 @@ def open_database(path, *, database_id=None, name=None, root_journal=None,
                   read_only=False, log_level=None, log_directory=None,
                   default_tree_layout=None, replay_tree_layouts=None, max_decode_items=None,
                   segment_size=None, max_pending_transactions=None, max_pending_record_bytes=None,
-                  max_decode_record_bytes=None, max_decode_string_bytes=None):
+                  max_decode_record_bytes=None, max_decode_string_bytes=None,
+                  transaction_memory_bytes=None):
     """Open real Shared storage; environment logging is applied before recovery.
 
     GYLDAN_ENABLE_LOGS accepts a severity, a true value (warning), or a false
@@ -328,6 +344,10 @@ def open_database(path, *, database_id=None, name=None, root_journal=None,
     max_pending_transactions and max_pending_record_bytes control journal
     assembly limits for this session's reads and writes. The defaults are
     1,000,000 pending transactions and 2 GiB of charged records.
+
+    transaction_memory_bytes sets the streamed scratch spill threshold for
+    this session. None uses 8 MiB and zero forces spill. Encoding 5 journal
+    assembly and decode limits remain independent.
     """
     if max_decode_items is not None:
         _validate_decode_limit(max_decode_items, "max_decode_items")
@@ -336,6 +356,7 @@ def open_database(path, *, database_id=None, name=None, root_journal=None,
     if max_decode_string_bytes is not None:
         _validate_decode_limit(max_decode_string_bytes, "max_decode_string_bytes")
     _validate_segment_size(segment_size)
+    _validate_transaction_memory(transaction_memory_bytes)
     _validate_pending_limits(max_pending_transactions, max_pending_record_bytes)
     if sum(x is not None for x in (database_id, name, root_journal)) > 1:
         raise ValueError("specify only one database selector")
@@ -370,7 +391,8 @@ def open_database(path, *, database_id=None, name=None, root_journal=None,
                                       read_only, level, directory, in_migration_callback(),
                                       default_tree_layout, layouts, max_decode_items, segment_size,
                                       max_pending_transactions, max_pending_record_bytes,
-                                      max_decode_record_bytes, max_decode_string_bytes)
+                                      max_decode_record_bytes, max_decode_string_bytes,
+                                      transaction_memory_bytes)
     try:
         database = NativeDatabaseSession(extension, capsule)
         if level is not None:
@@ -384,8 +406,12 @@ def open_database(path, *, database_id=None, name=None, root_journal=None,
 def create_database(path, name, *, log_level=None, log_directory=None, segment_size=None,
                     bplus_node_size=14, radix_node_size=32,
                     directory_durability="required", max_pending_transactions=None,
-                    max_pending_record_bytes=None):
-    """Create a database and apply the journal assembly limits to the new session."""
+                    max_pending_record_bytes=None, transaction_memory_bytes=None):
+    """Create a database with session-specific journal and scratch limits.
+
+    transaction_memory_bytes sets the streamed scratch spill threshold.
+    None uses 8 MiB and zero forces spill. Reopening selects a new threshold.
+    """
     from gyldan_core import validate_database_name
 
     reject_migration_reentry()
@@ -401,6 +427,7 @@ def create_database(path, name, *, log_level=None, log_directory=None, segment_s
     if directory is not None and (not isinstance(directory, str) or not directory or "\0" in directory):
         raise ValueError("logging directory must be a nonempty text path without NUL")
     _validate_segment_size(segment_size)
+    _validate_transaction_memory(transaction_memory_bytes)
     _validate_pending_limits(max_pending_transactions, max_pending_record_bytes)
     if directory_durability not in ("required", "allow_best_effort"):
         raise ValueError("directory_durability must be 'required' or 'allow_best_effort'")
@@ -408,7 +435,8 @@ def create_database(path, name, *, log_level=None, log_directory=None, segment_s
     capsule = extension.create_database(path, name, level, directory, segment_size or 0,
                                         directory_durability == "allow_best_effort",
                                         bplus_node_size, radix_node_size,
-                                        max_pending_transactions, max_pending_record_bytes)
+                                        max_pending_transactions, max_pending_record_bytes,
+                                        transaction_memory_bytes)
     try:
         database = NativeDatabaseSession(extension, capsule)
         if level is not None:

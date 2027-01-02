@@ -671,6 +671,7 @@ struct Connection {
     ControlOwner control;
     std::string database;
     const std::vector<s::CreationWarning> creation_warnings;
+    const s::ByteCount transaction_memory_bytes;
     bool read_only = false;
     const std::uint64_t identity;
     std::mutex mutex;
@@ -684,8 +685,9 @@ struct Connection {
         : storage(std::move(opened.storage)),
           control(std::make_shared<Control>(storage->logging_owner())),
           database(opened.database.uuid().text()),
-          creation_warnings(std::move(opened.creation_warnings)), read_only(read_only_access),
-          identity(next_identity()) {}
+          creation_warnings(std::move(opened.creation_warnings)),
+          transaction_memory_bytes(storage->transaction_memory_bytes()),
+          read_only(read_only_access), identity(next_identity()) {}
 
     static std::uint64_t next_identity() {
         static std::atomic<std::uint64_t> next{1};
@@ -789,6 +791,22 @@ std::optional<gyldan::base::TreeLayout> read_tree_layout(PyObject *object) {
     return gyldan::base::TreeLayout{.bplus_node_size = bplus_size, .radix_node_size = radix_size};
 }
 
+bool read_transaction_memory(PyObject *object, s::ByteCount &limit) {
+    if (object == Py_None) {
+        return true;
+    }
+    if (!PyLong_Check(object) || PyBool_Check(object)) {
+        PyErr_SetString(PyExc_TypeError, "transaction_memory_bytes must be a nonnegative integer");
+        return false;
+    }
+    const auto count = PyLong_AsUnsignedLongLong(object);
+    if (PyErr_Occurred()) {
+        return false;
+    }
+    limit = s::ByteCount::bytes(count);
+    return true;
+}
+
 bool read_pending_limit(PyObject *object, const char *name, std::size_t &limit) {
     if (object == Py_None) {
         return true;
@@ -844,13 +862,14 @@ PyObject *open_database(PyObject *, PyObject *args) {
     PyObject *segment_size = Py_None;
     PyObject *pending_transactions = Py_None;
     PyObject *pending_record_bytes = Py_None;
+    PyObject *transaction_memory = Py_None;
     PyObject *decode_record_bytes = Py_None;
     PyObject *decode_string_bytes = Py_None;
-    if (!PyArg_ParseTuple(args, "szzzpzzpOO!|OOOOOO", &path, &database_id, &name, &journal,
+    if (!PyArg_ParseTuple(args, "szzzpzzpOO!|OOOOOOO", &path, &database_id, &name, &journal,
                           &read_only, &level, &directory, &in_callback, &default_layout,
                           &PyDict_Type, &layouts, &decode_items, &segment_size,
                           &pending_transactions, &pending_record_bytes, &decode_record_bytes,
-                          &decode_string_bytes)) {
+                          &decode_string_bytes, &transaction_memory)) {
         return nullptr;
     }
     try {
@@ -862,7 +881,8 @@ PyObject *open_database(PyObject *, PyObject *args) {
             gyldan::core::require_outside_migration_callback();
         }
         s::Options options{};
-        if (!read_pending_limit(pending_transactions, "max_pending_transactions",
+        if (!read_transaction_memory(transaction_memory, options.transaction_memory_bytes) ||
+            !read_pending_limit(pending_transactions, "max_pending_transactions",
                                 options.journal_pending_limits.transactions) ||
             !read_pending_limit(pending_record_bytes, "max_pending_record_bytes",
                                 options.journal_pending_limits.record_bytes)) {
@@ -968,15 +988,17 @@ PyObject *create_database(PyObject *, PyObject *args) {
     int best_effort = 0;
     PyObject *pending_transactions = Py_None;
     PyObject *pending_record_bytes = Py_None;
-    if (!PyArg_ParseTuple(args, "sszzKpKK|OO", &path, &stem, &level, &directory, &capacity,
+    PyObject *transaction_memory = Py_None;
+    if (!PyArg_ParseTuple(args, "sszzKpKK|OOO", &path, &stem, &level, &directory, &capacity,
                           &best_effort, &bplus_node_size, &radix_node_size, &pending_transactions,
-                          &pending_record_bytes)) {
+                          &pending_record_bytes, &transaction_memory)) {
         return nullptr;
     }
     try {
         gyldan::core::require_outside_migration_callback();
         s::Options options{};
-        if (!read_pending_limit(pending_transactions, "max_pending_transactions",
+        if (!read_transaction_memory(transaction_memory, options.transaction_memory_bytes) ||
+            !read_pending_limit(pending_transactions, "max_pending_transactions",
                                 options.journal_pending_limits.transactions) ||
             !read_pending_limit(pending_record_bytes, "max_pending_record_bytes",
                                 options.journal_pending_limits.record_bytes)) {
@@ -1151,6 +1173,14 @@ PyObject *get_control(PyObject *, PyObject *capsule) {
 PyObject *database_id(PyObject *, PyObject *capsule) {
     auto *owner = connection(capsule);
     return owner ? PyUnicode_FromString(owner->database.c_str()) : nullptr;
+}
+
+PyObject *transaction_memory_bytes(PyObject *, PyObject *capsule) {
+    const auto *owner = connection(capsule);
+    if (!owner) {
+        return nullptr;
+    }
+    return PyLong_FromUnsignedLongLong(gyldan::base::NumberAccess::raw(owner->transaction_memory_bytes));
 }
 
 PyObject *creation_warnings(PyObject *, PyObject *capsule) {
@@ -1423,6 +1453,8 @@ PyMethodDef methods[] = {
      "Open Shared storage with optional pre-recovery logging."},
     {"control", get_control, METH_O, "Retain logging state independently of model storage."},
     {"database_id", database_id, METH_O, "Logical database UUID."},
+    {"transaction_memory_bytes", transaction_memory_bytes, METH_O,
+     "Effective streamed transaction scratch threshold in bytes."},
     {"creation_warnings", creation_warnings, METH_O, "Warnings from this creation attempt."},
     {"is_closed", is_closed, METH_O, "Whether native storage is closed."},
     {"read_index_statistics", read_index_statistics, METH_O,
