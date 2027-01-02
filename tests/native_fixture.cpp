@@ -10,6 +10,7 @@
 #include <gyldan/shared/discovery.h>
 #include <gyldan/shared/authority.h>
 #include <gyldan/shared/database.h>
+#include "stream_inspection.h"
 
 namespace s = gyldan::shared;
 namespace f = gyldan::files;
@@ -370,6 +371,14 @@ int main(int argc, char **argv) {
             return 0;
         }
         const std::string_view command(argv[1]);
+        if (command == "inspect-v5" || command == "inspect-v6") {
+            if (argc != 3 || !is_fixture_directory(root)) {
+                return 4;
+            }
+            auto folder = folders.open(f::FolderPath::from_native(path));
+            stream_inspection::inspect(folder, command == "inspect-v6");
+            return 0;
+        }
         if (command == "activation-recipes") {
             if (argc != 6 || !is_fixture_directory(root)) {
                 return 4;

@@ -11,6 +11,7 @@
 #include <tuple>
 #include <vector>
 #include <gyldan/engine/database.h>
+#include <gyldan/core/transaction_stream_legacy.h>
 #include <gyldan/shared/native_replay_plan.h>
 #include <gyldan/shared/native_replay.h>
 #include <gyldan/shared/unit_files.h>
@@ -498,13 +499,12 @@ class ReplayConversion {
 template <class Write>
 void with_writer(files::DiskFolder &folder, const catalog::CommonHeader &header,
                  catalog::DatabaseStem stem, const journal::PendingLimits &pending_limits,
-                 Write write) {
+                 Write write, journal::JournalHeader format = shared::application_journal_header()) {
     const catalog::NamingContext name{std::move(stem),
                                       {header.database, header.unit, header.parents}};
     catalog::Catalog<catalog::CatalogTraits<files::DiskFolder>> catalog(
         folder, shared::discovery_kind_readers());
-    auto created = journal::create_journal(catalog, name, header,
-                                           shared::application_journal_header());
+    auto created = journal::create_journal(catalog, name, header, format);
     if (created.outcome != files::Creation::created) {
         throw std::runtime_error("Destination journal name already exists.");
     }
@@ -786,6 +786,164 @@ ConvertedDatabase stage_four(files::DiskFolder &source, files::DiskFolder &desti
     return {stem, label, SourceEncoding::v4};
 }
 
+// Internal conversion gate only. Keep the v5 source unit resident until its
+// streamed destination terminal is durable. No physical pending payload vectors.
+ConvertedDatabase stage_six(files::DiskFolder &source, files::DiskFolder &destination,
+                            const Discovery &discovery, catalog::DatabaseId id,
+                            const shared::Options &options) {
+    const auto selected = discovery.select(shared::DatabaseSelector::by_id(id));
+    const auto root = selected.root_journal();
+    const auto stem = selected.naming_stem();
+    auto target = shared::application_journal_header();
+    target.records = journal::RecordEncoding::of(6);
+    std::map<catalog::UnitId, catalog::KnownFile> units;
+    for (const auto &file : selected.database().files()) {
+        if (file.header.role != catalog::FileRole::root_journal &&
+            file.header.role != catalog::FileRole::unit_journal) {
+            continue;
+        }
+        if (!units.emplace(file.header.unit, file).second) {
+            throw shared::DatabaseRefused(shared::Refusal::role_conflict, file.header.unit);
+        }
+        if (source_format(source, file) != shared::application_journal_header()) {
+            throw std::runtime_error("--candidate-v6 requires encoding 5 on every journal.");
+        }
+    }
+    const auto open = [&](const catalog::KnownFile &known) {
+        auto file = source.open(known.name, {files::FileAccess::read_only});
+        if (file.physical() != known.physical) {
+            throw shared::DatabaseRefused(shared::Refusal::files_replaced, known.header.unit,
+                                          known.header.file);
+        }
+        return Reader::open(std::move(file), options.journal_pending_limits);
+    };
+    const auto clean = [](const journal::JournalEnded &end) {
+        if (end.end == journal::JournalEnd::damaged) {
+            throw journal::JournalDamaged(end.found, end.good_end);
+        }
+        if (end.end != journal::JournalEnd::clean) {
+            throw std::runtime_error("Reopen the source writable to settle its journal tail.");
+        }
+    };
+    shared::detail::StructuralIndex index;
+    shared::detail::StructuralSet published;
+    clean(open(root).for_each_commit_summary([&](const auto &tx) {
+        if (!tx.has_records) {
+            index.apply(tx.commit_body);
+        }
+    }));
+    if (!index.pending().empty()) {
+        throw std::runtime_error("Reopen the source writable to settle structural publications.");
+    }
+    std::optional<std::string> label;
+    std::vector pending{root.header.unit};
+    std::set adopted{root.header.unit};
+    for (std::size_t i = 0; i < pending.size(); ++i) {
+        const auto owner = pending[i];
+        const auto &known = units.at(owner);
+        const bool main = owner == root.header.unit;
+        if (!main) {
+            (void)selected.journal_chain(owner);
+        }
+        auto reader = open(known);
+        shared::JournalPublication mark{reader.beginning_position(), {}};
+        with_writer(destination, known.header, stem, options.journal_pending_limits,
+                    [&](auto &writer, const auto &) {
+            clean(reader.for_each_record_stream([&](const journal::CommitSummary &tx,
+                                                     const auto &range) {
+                if (!tx.has_records) {
+                    if (!main) {
+                        throw base::Damaged(base::Damage::inconsistent);
+                    }
+                    index.require_control(tx.commit_body);
+                    writer.begin(tx.id).commit(tx.commit_body);
+                    mark = {tx.end, tx.id};
+                    return;
+                }
+                bool in_commit = true;
+                try {
+                    auto body = core::decode_commit(tx.commit_body, options.replay_decode_limits);
+                    in_commit = false;
+                    std::vector<core::Record> records;
+                    range.located([&](base::ByteView bytes, base::ByteOffset) {
+                        records.push_back(core::decode_record(bytes, options.replay_decode_limits));
+                    });
+                    if (records.empty()) {
+                        throw base::Damaged(base::Damage::missing);
+                    }
+                    shared::require_journal_owner(records.front(), owner, tx.end);
+                    shared::NativeChangeRecords change{owner.uuid(), tx.id.uuid(), mark,
+                                                        std::move(records), std::move(body)};
+                    (void)engine::validate_change(change);
+                    const auto &first = change.records.front();
+                    const auto kind = first.wire().kind;
+                    if (kind == core::RecordKind::Root) {
+                        if (!main || label || mark.previous) {
+                            throw base::Damaged(base::Damage::inconsistent, "root publication");
+                        }
+                        label = std::string(first.wire().root->name);
+                    }
+                    if (kind == core::RecordKind::Child || kind == core::RecordKind::Merge) {
+                        if (!published.insert(tx.id.uuid()).second) {
+                            throw base::Damaged(base::Damage::inconsistent);
+                        }
+                        index.require_adoptable(shared::detail::StructuralIntent::from(
+                            owner.uuid(), tx.id.uuid(), first));
+                    }
+                    if (kind == core::RecordKind::Child) {
+                        const auto &birth = *first.wire().child;
+                        const auto child = catalog::UnitId::from_uuid(core::RecordFields::uuid(birth.handle));
+                        if (!index.deleted(child.uuid())) {
+                            if (!units.contains(child)) {
+                                throw shared::DatabaseRefused(shared::Refusal::journal_missing, child);
+                            }
+                            std::vector<catalog::UnitId> parents;
+                            for (const auto &link : birth.links) {
+                                parents.push_back(catalog::UnitId::from_uuid(core::RecordFields::uuid(link.parent)));
+                            }
+                            if (parents != units.at(child).header.parents || !adopted.insert(child).second) {
+                                throw base::Damaged(base::Damage::inconsistent, "committed child adoption");
+                            }
+                            pending.push_back(child);
+                        }
+                    }
+                    auto converted = core::stream::from_encoding5(owner.uuid(),
+                        std::make_shared<core::RecordedUnit>(tx.id.uuid(), std::move(change.records),
+                                                             std::move(change.commit)));
+                    auto attempt = writer.begin(tx.id);
+                    attempt.add(converted->opening().encoded());
+                    auto operations = converted->operations().open();
+                    while (auto op = operations->next()) {
+                        attempt.add(op->record.encoded());
+                    }
+                    in_commit = true;
+                    auto terminal = core::stream::encode_metadata(converted->commit(),
+                        converted->metadata(), [&](base::ByteView page) { attempt.add(page); });
+                    attempt.commit(terminal);
+                    mark = {tx.end, tx.id};
+                } catch (const core::DecodeBudgetExceeded &error) {
+                    throw shared::JournalDecodeRefused(error, in_commit, owner, tx.id.uuid(), tx.end);
+                }
+            }));
+        }, target);
+        if (main && mark.previous && !label) {
+            throw base::Damaged(base::Damage::missing, "root publication");
+        }
+    }
+    index.verify_publications(published);
+    for (const auto &[unit, file] : units) {
+        if (!adopted.contains(unit) && !index.deleted(unit.uuid())) {
+            auto reader = open(file);
+            auto end = reader.for_each_commit_summary([](const auto &) {});
+            clean(end);
+            if (end.good_end != reader.beginning_position()) {
+                throw base::Damaged(base::Damage::missing, "adoption for child journal history");
+            }
+        }
+    }
+    return {stem, label, SourceEncoding::current};
+}
+
 struct DatabaseHistory {
     ConvertedDatabase database;
     std::map<core::Uuid, History> histories;
@@ -1011,7 +1169,8 @@ fs::path distinct_destination(const fs::path &source, const fs::path &storage,
 std::vector<ConvertedDatabase> upgrade(const fs::path &requested_source,
                                       const fs::path &requested_destination,
                                       const std::optional<catalog::DatabaseStem> &stem,
-                                      const shared::Options &options, bool offline_copy, bool eager) {
+                                      const shared::Options &options, bool offline_copy, bool eager,
+                                      bool candidate) {
     (void)shared::tree_layout(options);
     const auto source = fs::canonical(requested_source);
     const auto storage = fs::canonical(source / ".gyldan");
@@ -1026,13 +1185,17 @@ std::vector<ConvertedDatabase> upgrade(const fs::path &requested_source,
         // lock files in an unknown or damaged database.
         const auto selected = discovery.select(shared::DatabaseSelector::by_id(id));
         const auto format = supported_encoding(source_format(folder, selected.root_journal()));
+        if (candidate && format != SourceEncoding::current) {
+            throw UpgradeStopped("--candidate-v6 requires encoding 5.");
+        }
         eager = eager && format == SourceEncoding::v4;
         if (auto lease = lock_source(folder, id, storage, offline_copy)) {
             leases.push_back(std::move(*lease));
         }
     }
+    const bool direct = eager || candidate;
     std::optional<Spool> spool;
-    if (!eager) {
+    if (!direct) {
         auto parent = folders.open(files::FolderPath::from_native(destination.parent_path()));
         spool.emplace(parent.with_temporary_file(files::FileName::from_native("upgrade-scratch"),
                           [](files::DiskFile &file) { return std::move(file); }),
@@ -1042,7 +1205,8 @@ std::vector<ConvertedDatabase> upgrade(const fs::path &requested_source,
     const auto read_input = [&](catalog::DatabaseId id, files::DiskFolder *out) {
         try {
             if (out) {
-                input.push_back({stage_four(folder, *out, discovery, id, options), {}});
+                input.push_back({candidate ? stage_six(folder, *out, discovery, id, options)
+                                           : stage_four(folder, *out, discovery, id, options), {}});
             } else {
                 input.push_back(read_database(folder, discovery, id, options, spool.value()));
             }
@@ -1068,12 +1232,12 @@ std::vector<ConvertedDatabase> upgrade(const fs::path &requested_source,
             throw UpgradeStopped(detail);
         }
     };
-    if (!eager) {
+    if (!direct) {
         for (const auto id : ids) {
             read_input(id, nullptr);
         }
     }
-    if (!eager && databases(discovery, stem) != ids) {
+    if (!direct && databases(discovery, stem) != ids) {
         throw std::runtime_error("The source database inventory changed. Retry with a closed catalog.");
     }
     if (!fs::create_directory(destination)) {
@@ -1083,7 +1247,7 @@ std::vector<ConvertedDatabase> upgrade(const fs::path &requested_source,
     constexpr auto directory_policy = files::DirectoryCreationPolicy::best_effort_all_filesystems;
     {
         auto out = folders.prepare(files::FolderPath::from_native(staging), directory_policy);
-        if (eager) {
+        if (direct) {
             for (const auto id : ids) {
                 read_input(id, &out.folder);
             }
@@ -1166,8 +1330,9 @@ UInt positive_number(std::string_view input, std::string_view option) {
 } // namespace
 
 int main(int argc, const char **argv) {
+    const bool candidate = argc >= 13 && std::string_view(argv[argc - 1]) == "--candidate-v6";
     const bool eager = argc >= 13 && std::string_view(argv[argc - 1]) == "--stage-rebuild";
-    if (eager) {
+    if (candidate || eager) {
         --argc;
     }
     if (argc != 12 && argc != 13) {
@@ -1214,7 +1379,7 @@ int main(int argc, const char **argv) {
                   std::string_view(reinterpret_cast<const char *>(name.data()), name.size())))
             : std::nullopt;
         const auto converted = upgrade(fs::path(decode(argv[1])), fs::path(decode(argv[2])), stem,
-                                       options, offline_copy, eager);
+                                       options, offline_copy, eager, candidate);
         for (const auto &database : converted) {
             std::cout << static_cast<unsigned>(database.encoding) << '\t';
             write_hex(database.stem.text());
