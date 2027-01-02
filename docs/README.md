@@ -76,10 +76,12 @@ with Catalog("./data").open(name="library", transaction_memory_bytes=0) as datab
     assert database.transaction_memory_bytes == 0
 ```
 
-The read-only property reports the effective threshold in bytes. It applies
-only to streamed scratch. Encoding 5 transactions still use their own
-in-memory paths. Journal assembly limits, decode limits, and the read index
-remain independent, so total process memory can exceed this threshold.
+The read-only property reports the configured threshold in bytes. Writable
+native recovery uses it per replay plan for slot checks and journal record
+locations. Overflow needs temporary space in the database folder. Read-only
+opens do not create scratch. Multiple plans can coexist. Encoding 5 commit
+decoding, model application, live writes and the read index use additional
+memory. This option does not cap total process memory.
 
 ## Read index
 

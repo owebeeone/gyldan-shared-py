@@ -346,7 +346,8 @@ def open_database(path, *, database_id=None, name=None, root_journal=None,
     1,000,000 pending transactions and 2 GiB of charged records.
 
     transaction_memory_bytes sets the streamed scratch spill threshold for
-    this session. None uses 64 MiB and zero forces spill. Encoding 5 journal
+    this session, including each writable recovery plan's effect directory.
+    None uses 64 MiB and zero forces spill. Encoding 5 journal
     assembly and decode limits remain independent.
     """
     if max_decode_items is not None:
